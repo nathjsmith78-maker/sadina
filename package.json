@@ -1,0 +1,22 @@
+{
+  "name": "sadina-assistant",
+  "version": "0.20.4",
+  "description": "Voice/text/receipt capture for MPL timesheet, petty cash and reimbursements, powered by Claude or open VLMs",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "share": "SHARE=1 node --env-file-if-exists=.env server.js",
+    "share:new": "SHARE=1 SHARE_NEW=1 node --env-file-if-exists=.env server.js",
+    "test": "node test/run.js && node test/api.js",
+    "whisper": "bash scripts/whisper.sh",
+    "voice": "bash scripts/voice.sh",
+    "keep-data": "node scripts/keep-data.js",
+    "backup": "node --no-warnings scripts/backup.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.1",
+    "sharp": "^0.35.5"
+  }
+}

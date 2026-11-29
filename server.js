@@ -1,0 +1,2178 @@
+import express from 'express';
+import multer from 'multer';
+import sharp from 'sharp';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { placeFromModel } from './lib/providers.js';
+import { readPlace, placeFromAnswer, withPlace } from './lib/place.js';
+import { parseNote, readReceipt, describeProviders, transcribe, speak, replyIntent, langIntent, translate, readDaily, isSovereign, roleConfig, extractActions, similarTo } from './lib/providers.js';
+import { verifyReceipt, noReceiptChecks } from './lib/verify.js';
+import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
+import { authApi, can, ROLES, PROFILES, LANGS, normEmail, validEmail, normPhone, validPhone, DEFAULT_ROLES, roleLabelOf, splitName, checkPassword, levelOf } from './lib/auth.js';
+import { readPlan, readSchedule, sayScheduleBack, readBreak, sayBreak } from './lib/when.js';
+import { setupOf, cleanSetup, cleanLog, buildReport, vatSoFar, quickRead, LOG_KINDS, PAY_METHODS } from './lib/daily.js';
+import { smsReady, sendSms } from './lib/sms.js';
+import { mailReady, sendMail } from './lib/mail.js';
+import { CLOCK_KINDS, LABEL as CLOCK_LABEL, allowedNext, summarise, fmtHours } from './lib/clock.js';
+import * as vat from './lib/vat.js';
+import { computeFlags } from './lib/flags.js';
+import { readbackEn, readbackReceipt } from './lib/readback.js';
+import { prepareImages, draftFromReceipt, missingFor, promptFor, mergeSpoken } from './lib/receipt.js';
+import { currencyFor, okCurrency, currencyName, currencyFromWords, CUR_SHORT } from './lib/currency.js';
+import { makeTools } from './lib/agent/tools.js';
+import { runAgent, SYSTEM, LIMITS, claudeModel, openaiModel, mockModel } from './lib/agent/loop.js';
+import { runNudges } from './lib/agent/nudges.js';
+import { readWhen, readDays, readTimes } from './lib/when.js';
+import { toPdf, toCsv } from './lib/pdf.js';
+import { linkBase, lanAddress, startTunnel, stopTunnel, shareUrl, REACH_NOTE } from './lib/share.js';
+import { runBackup, readBackupState } from './lib/backup.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+process.env.TZ = process.env.TZ || 'Pacific/Fiji';
+// V0.15.3: one fixed home for the data, so a new version never starts empty. If a folder called SaDina-data is in the home folder,
+// SaDina uses it (and its .env), whatever folder the new version was unzipped to. Make it once with: npm run keep-data
+const HOME_DATA = path.join(os.homedir(), 'SaDina-data');
+if (fs.existsSync(path.join(HOME_DATA, '.env'))) { try { process.loadEnvFile(path.join(HOME_DATA, '.env')); } catch (e) { console.error('Could not read SaDina-data/.env: ' + e.message); } }
+const DATA = process.env.DATA_DIR || (fs.existsSync(path.join(HOME_DATA, 'mpl.sqlite')) ? HOME_DATA : path.join(__dirname, 'data'));
+// Starting with no data while there is data in another SaDina folder is almost always a mistake (the data folder was not copied).
+// Stop and say where it is, rather than make a new, empty one. FRESH_START=1 starts empty on purpose.
+if (!process.env.DATA_DIR && !process.env.FRESH_START && !fs.existsSync(path.join(DATA, 'mpl.sqlite'))) {
+  const parent = path.dirname(__dirname), found = [];
+  try { for (const d of fs.readdirSync(parent)) { const f = path.join(parent, d, 'data', 'mpl.sqlite'); if (d !== path.basename(__dirname) && fs.existsSync(f)) { const db0 = new DatabaseSync(f, { readOnly: true }); let n = 0; try { n = db0.prepare('SELECT COUNT(*) n FROM users').get().n; } catch {} db0.close(); const at = Math.max(...['', '-wal'].map(x => { try { return fs.statSync(f + x).mtimeMs; } catch { return 0; } })); found.push({ dir: path.join(parent, d), at: new Date(at), n }); } } } catch {}
+  if (found.length) {
+    found.sort((a, b) => (b.n > 1) - (a.n > 1) || b.at - a.at);   // V0.16: a folder with people in it first (not one that started empty), then the newest
+    console.error(`\n  SaDina did NOT start: there is no data in this folder, so it would start empty.\n\n  Your data is in another SaDina folder. The newest is:\n    ${found[0].dir}  (${found[0].n} people, last used ${found[0].at.toLocaleString('en-GB')})\n\n  Easiest, once and for all: go to that folder in Terminal and run   npm run keep-data\n  That puts your data in one place (SaDina-data in your home folder) that every new version uses by itself.\n  Or copy its "data" folder into this folder. To really start empty, run:  FRESH_START=1 npm start\n`);
+    process.exit(1);
+  }
+}
+const RECEIPTS = path.join(DATA, 'receipts'), VOICE = path.join(DATA, 'voice'), PHOTOS = path.join(DATA, 'photos'), LOGOS = path.join(DATA, 'logos');
+for (const d of [RECEIPTS, VOICE, PHOTOS, LOGOS]) fs.mkdirSync(d, { recursive: true });
+// V0.14: the version shown in Account, General ("sadinaOS 0.14.0"). It comes from package.json, so it changes with every update.
+const VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
+const db = openDb(DATA);
+// V0.18 (review 10): the secret that signs file keys, kept next to the data so keys still work after a restart
+const FILE_SECRET = (() => { const f = path.join(DATA, 'filekey.secret'); try { const b = fs.readFileSync(f); if (b.length >= 32) return b; } catch {} const b = crypto.randomBytes(32); fs.writeFileSync(f, b, { mode: 0o600 }); return b; })();
+const auth = authApi(db, FILE_SECRET);
+console.log(`Data: ${DATA}`);
+
+// First start: create the workspace and the first administrator (the CEO) from ADMIN_NAME / ADMIN_PIN.
+if (!db.get('SELECT id FROM workspaces LIMIT 1')) db.run('INSERT INTO workspaces(id,name,settings) VALUES(?,?,?)', 'default', process.env.ORGANISATION || 'Matanataki Pte Ltd', '{}');
+const WS0 = db.get('SELECT id FROM workspaces LIMIT 1').id;
+// V0.14: ADMIN_PASSWORD (or the older ADMIN_PIN). A short one still works for the first sign-in; the app then asks for a proper password.
+const ADMIN_SECRET = process.env.ADMIN_PASSWORD || process.env.ADMIN_PIN;
+if (!db.get('SELECT id FROM users LIMIT 1') && process.env.ADMIN_NAME && ADMIN_SECRET) {
+  auth.createUser({ workspaceId: WS0, name: process.env.ADMIN_NAME, role: 'admin', profile: 'full', lang: 'en', pin: ADMIN_SECRET, legacyPin: String(ADMIN_SECRET).length < 8, title: process.env.ADMIN_TITLE || '', org: db.get('SELECT name FROM workspaces WHERE id=?', WS0).name });
+  console.log(`Created first administrator: ${process.env.ADMIN_NAME}`);
+}
+// V3 upgrade: the person named in ADMIN_NAME was set up as CEO in V1/V2. Make them the admin, once, if there is no admin yet.
+if (process.env.ADMIN_NAME && !db.get("SELECT id FROM users WHERE role='admin' LIMIT 1")) {
+  const a = db.get("SELECT id FROM users WHERE workspace_id=? AND name=? AND role='ceo'", WS0, process.env.ADMIN_NAME.trim());
+  if (a) { db.run("UPDATE users SET role='admin' WHERE id=?", a.id); console.log(`${process.env.ADMIN_NAME} is now the admin (was CEO).`); }
+}
+// V4: give the first administrator an email address from ADMIN_EMAIL, if set and they have none yet.
+if (process.env.ADMIN_NAME && validEmail(process.env.ADMIN_EMAIL)) {
+  const a = db.get("SELECT id,email FROM users WHERE workspace_id=? AND name=?", WS0, process.env.ADMIN_NAME.trim());
+  if (a && !a.email && !db.get('SELECT id FROM users WHERE email=?', normEmail(process.env.ADMIN_EMAIL))) db.run('UPDATE users SET email=? WHERE id=?', normEmail(process.env.ADMIN_EMAIL), a.id);
+}
+// V1.0 upgrade: shifts are calendar events in the "Shift" category; make sure the category exists.
+{ const S0 = db.getSettings(WS0); if (!S0.calendarCategories.includes('Shift')) db.setSettings(WS0, { ...S0, calendarCategories: ['Shift', ...S0.calendarCategories] }); }
+// V3 upgrade: people from V1/V2 have no organisation yet. Put them all in this workspace's organisation once; change any with Edit.
+if (!db.get("SELECT id FROM users WHERE org<>'' LIMIT 1")) db.run('UPDATE users SET org=? WHERE workspace_id=?', db.get('SELECT name FROM workspaces WHERE id=?', WS0).name, WS0);
+// V0.12 upgrade, once each: split names into first and last; the roles list; anyone without an organisation joins the main one;
+// chat "Whole team" messages become the sender's organisation group; the VAT replay belongs to the main organisation; a "To-do" calendar category.
+const ORG0 = db.get('SELECT name FROM workspaces WHERE id=?', WS0).name;
+for (const u of db.all("SELECT id,name FROM users WHERE first_name='' AND last_name=''")) { const n = splitName(u.name); db.run('UPDATE users SET first_name=?, last_name=? WHERE id=?', n.first, n.last, u.id); }
+if (!db.get('SELECT 1 FROM roles WHERE workspace_id=?', WS0)) for (const [name, base] of DEFAULT_ROLES) db.run('INSERT INTO roles(workspace_id,name,base) VALUES(?,?,?)', WS0, name, base);
+db.run("UPDATE users SET org=? WHERE workspace_id=? AND org=''", ORG0, WS0);
+db.run("UPDATE chat_messages SET org=(SELECT org FROM users WHERE users.id=chat_messages.from_id) WHERE to_id IS NULL AND org=''");
+db.run('UPDATE vat_lines SET workspace_id=? WHERE workspace_id=?', `${WS0}|${ORG0}`, WS0);
+db.run('UPDATE vat_imports SET workspace_id=? WHERE workspace_id=?', `${WS0}|${ORG0}`, WS0);
+{ const S0 = db.getSettings(WS0); if (!S0.calendarCategories.includes('To-do')) db.setSettings(WS0, { ...S0, calendarCategories: [...S0.calendarCategories, 'To-do'] }); }
+// V0.13 upgrade (review note 9): the role "CEO" is now called "C-suite". Same permissions; people who had it keep it under the new name.
+if (!db.get("SELECT 1 FROM roles WHERE workspace_id=? AND name='C-suite'", WS0)) db.run("UPDATE roles SET name='C-suite' WHERE workspace_id=? AND name='CEO'", WS0);
+db.run("UPDATE users SET role_label='C-suite' WHERE role_label='CEO'");
+
+const app = express();
+// V0.18 (review 4): the secure link (cloudflared) runs on this Mac, so only a proxy on this machine is trusted.
+// Online hosting: the host's own proxy sits in front, so set TRUST_PROXY=1 (the Dockerfile does) to trust exactly one hop.
+const TRUST_PROXY = process.env.TRUST_PROXY ? (/^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY) : 'loopback';
+app.set('trust proxy', TRUST_PROXY);
+app.disable('x-powered-by');
+// V0.18 (review 10): the usual protective headers, as SaDina is on the open internet with "npm run share"
+app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cross-origin-opener-policy': 'same-origin' }); next(); });
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });   // V0.19 (review 22): newer iPhones make photos over 15 MB
+// V0.19 (review 22): a photo SaDina can read. iPhone photos may come as HEIC, which the picture library here cannot open: on the Mac,
+// macOS's own "sips" turns them into JPEG first. Anything else that cannot be read gets a plain message instead of nothing happening.
+async function readablePhoto(buf) {
+  try { const m = await sharp(buf).metadata(); if (m.width && m.height) return buf; } catch {}
+  const heic = buf.length > 12 && /^ftyp(heic|heix|hevc|hevx|mif1|msf1)/.test(buf.subarray(4, 12).toString('latin1'));
+  if (heic && process.platform === 'darwin') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heic-')), a = path.join(dir, 'in.heic'), b = path.join(dir, 'out.jpg');
+    try { fs.writeFileSync(a, buf); await new Promise((ok, no) => execFile('/usr/bin/sips', ['-s', 'format', 'jpeg', a, '--out', b], (e) => (e ? no(e) : ok()))); return fs.readFileSync(b); }
+    catch {} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
+  throw bad(400, heic ? 'This photo is in the iPhone HEIC format, which SaDina cannot open here. On the iPhone: Settings, Camera, Formats, Most Compatible. Or take a screenshot of the photo and use that.' : 'SaDina cannot open that file as a photo. Try a JPEG or PNG photo.');
+}
+const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch(e => { console.error(e.message); const { status, code, ...extra } = e; res.status(status || 500).json({ error: e.message, ...extra }); });
+const bad = (status, message, extra) => Object.assign(new Error(message), { status, ...extra });
+
+const pad = (n) => String(n).padStart(2, '0');
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const snap15 = (t) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); if (!m) return null; const mins = Math.round((+m[1] * 60 + +m[2]) / 15) * 15; return `${pad(Math.floor(mins / 60) % 24)}:${pad(mins % 60)}`; };
+const num = (v) => (v === null || v === undefined || v === '' ? null : Number.isFinite(Number(v)) ? Math.round(Number(v) * 100) / 100 : null);
+const yn = (v) => (v === 'Y' || v === 'N' ? v : null);
+const MONEY = new Set(['petty_cash_out', 'reimbursement']);
+const KINDS = ['event', 'petty_cash_in', 'petty_cash_out', 'reimbursement'];
+
+function clean(kind, a, today) {
+  const base = { kind, date: /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') ? a.date : today, notes: a.notes || '' };
+  if (kind === 'event') { const ev = { ...base, start: snap15(a.start), end: snap15(a.end), title: a.title || '', category: a.category || '', done: yn(a.done), actual_start: snap15(a.actual_start), actual_end: snap15(a.actual_end) };
+    // V0.17.3: a shift can carry its break ("with a break at 12"): when it starts and how many minutes
+    const bs = /^\d{2}:\d{2}$/.test(a.break_start || '') && ev.start && ev.end && a.break_start > ev.start && a.break_start < ev.end ? a.break_start : null;
+    if (bs) { ev.break_start = bs; ev.break_min = Math.max(5, Math.min(180, Math.round(Number(a.break_min) || 30))); }
+    return ev; }
+  if (kind === 'petty_cash_in') return { ...base, party: a.party || 'MPL', description: a.description || 'Cash advanced', amount: num(a.amount) };
+  const money = { ...base, party: a.party || '', description: a.description || '', category: a.category || '', amount: num(a.amount), currency: okCurrency(a.currency), vat_charged: yn(a.vat_charged), vat_amount: num(a.vat_amount), receipt_no: a.receipt_no || '', claim_ref: a.claim_ref || '' };
+  if (kind === 'reimbursement') money.paid_with = a.paid_with || '';
+  return money;
+}
+
+function reverify(ws, entry) {
+  if (!MONEY.has(entry.kind)) return;
+  const rc = entry.receiptId && db.getReceipt(ws, entry.receiptId);
+  if (!rc) { entry.verification = noReceiptChecks(); return; }
+  const S = db.getSettings(ws);
+  const others = db.listEntries(ws).filter(e => e.receiptId && e.id !== entry.id).map(e => ({ ...e, receipt: db.getReceipt(ws, e.receiptId) }));
+  entry.verification = verifyReceipt({ entry, extracted: rc.extracted, file: rc, others, settings: { vatRate: S.vatRate, maxAgeDays: S.maxAgeDays, today: todayStr() } });
+}
+function refreshFlags(ws, entry) {
+  const settings = db.getSettings(ws);
+  entry.flags = computeFlags(entry, { settings, sameOwnerEvents: entry.kind === 'event' ? db.listEntries(ws, { ownerId: entry.ownerId, kind: 'event' }) : [] });
+  entry.needsReview = entry.flags.length > 0;
+}
+const userName = (id) => db.get('SELECT name FROM users WHERE id=?', id)?.name || 'unknown';
+// V0.12: each organisation is kept separate. Managers, bookkeepers and the CEO see only their own organisation's people and records;
+// the admin (who runs SaDina) sees everyone. Chat is the exception: anyone can message anyone, across organisations.
+const isAdmin = (u) => u.role === 'admin';
+const orgOf = (id) => db.get('SELECT org FROM users WHERE id=?', id)?.org || '';
+const inScope = (req, ownerId) => ownerId === req.user.id || (can.seeAll(req.user) && (isAdmin(req.user) || orgOf(ownerId) === (req.user.org || '')));
+const scopeIds = (req) => new Set(db.all('SELECT id, org FROM users WHERE workspace_id=?', req.ws).filter(u => isAdmin(req.user) || u.org === (req.user.org || '')).map(u => u.id));
+const reviewers = (ws, org) => db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager') AND org=?", ws, org || '');
+const decorate = (e) => ({ ...e, ownerName: userName(e.ownerId) });
+const decorateFor = (req) => (e) => ({ ...decorate(e), canDelete: e.state === 'submitted' && (e.ownerId === req.user.id || isAdmin(req.user)) });
+const visible = (req, e) => e && inScope(req, e.ownerId);
+// V0.18 (review 1 and 2): the two roles tied to a job (C-suite signs off the month, Bookkeeper marks paid) are given and taken away by
+// the admin only, and nobody but the admin changes their own role. A manager sets passwords and gets sign-in links only for people at
+// user level; for another manager the link goes straight to that person's own email or phone, never to the manager's screen.
+const JOB_ROLES = ['ceo', 'bookkeeper'], MANAGERS_LV = ['bookkeeper', 'manager', 'ceo', 'admin'];
+const JOB_ROLE_MSG = 'Only the admin can make someone C-suite or Bookkeeper, or take it away.';
+const guarded = (req, u) => !isAdmin(req.user) && u.id !== req.user.id && MANAGERS_LV.includes(u.role);
+// V0.18 (review 5): money in different currencies is never added together. Totals are kept per currency ({ FJD: 1240.5, NZD: 47.18 })
+// until SaDina converts with an exchange rate.
+const curOf = (e) => okCurrency(e.currency) || 'FJD';
+const byCurrency = (list) => { const t = {}; for (const e of list) { const c = curOf(e); t[c] = Math.round(((t[c] || 0) + (Number(e.amount) || 0)) * 100) / 100; } return t; };
+const sayMoney = (n, cur) => `${CUR_SHORT[cur] && cur !== 'FJD' ? CUR_SHORT[cur] : '$'}${(Number(n) || 0).toFixed(2)}`;
+const sayTotals = (t) => Object.keys(t).length ? Object.entries(t).sort(([a], [b]) => (a !== 'FJD') - (b !== 'FJD')).map(([c, n]) => sayMoney(n, c)).join(' and ') : '$0.00';
+// V0.18 (review 6): a signed-off month is closed. Its money records cannot be added, changed, unapproved or deleted, and its clock times
+// cannot be changed, until C-suite or the admin reopens it (with a reason, in the audit log). A sign-off by the admin closes the month
+// for everyone; one by C-suite closes it for their own organisation. Sign-offs made before 0.18 close it for everyone.
+const monthLocked = (ws, ownerId, date) => {
+  if (!/^\d{4}-\d{2}/.test(date || '')) return null;
+  const org = orgOf(ownerId);
+  return db.get("SELECT * FROM signoffs WHERE workspace_id=? AND month=? AND reopened_at IS NULL AND (org IN ('', '*') OR org=?) ORDER BY at DESC LIMIT 1", ws, String(date).slice(0, 7), org) || null;
+};
+const MONTH_SHUT = (date) => `${new Date(String(date).slice(0, 7) + '-15T12:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })} is signed off. Ask C-suite or the admin to reopen it first.`;
+const notLocked = (ws, ownerId, ...dates) => { for (const d of dates) if (monthLocked(ws, ownerId, d)) throw bad(409, MONTH_SHUT(d), { locked: String(d).slice(0, 7) }); };
+// V0.12: everyone's names (and the organisations) help the speech recogniser spell them right.
+const sttNames = (ws) => [...new Set([...db.all('SELECT name, org FROM users WHERE workspace_id=? AND active=1', ws).flatMap(u => [u.name, u.org]), 'SaDina', 'Matanataki', 'Naivuatolu'].filter(Boolean))];
+const rolesOf = (ws) => db.all('SELECT name, base FROM roles WHERE workspace_id=? ORDER BY rowid', ws);
+// V0.14: each organisation's logo, put at the top of its spreadsheets and PDFs. Kept as a JPEG on white (PDF needs that), at most 600 x 200.
+const logoKey = (org) => crypto.createHash('sha1').update(String(org || '')).digest('hex').slice(0, 16);
+function logoFor(org) {
+  const f = path.join(LOGOS, logoKey(org) + '.jpg'); if (!fs.existsSync(f)) return null;
+  try { const m = JSON.parse(fs.readFileSync(f.replace(/\.jpg$/, '.json'), 'utf8')); return { file: f, w: m.w, h: m.h, v: m.v }; } catch { return null; }
+}
+
+// ================= public =================
+app.get('/api/health', (_q, res) => res.json({ ok: true }));
+app.get('/api/public', (_q, res) => res.json({ sovereign: isSovereign(), needsSetup: !db.get('SELECT id FROM users LIMIT 1'), version: VERSION }));
+const loginLimiter = new Map(), nameLimiter = new Map();
+// V0.18 (review 4): count wrong tries by the phone's own address (Cloudflare passes it on), not by the secure link's, so one stranger
+// cannot lock everyone out; and by the name or email tried, so one account cannot be guessed at from many places.
+const clientIp = (req) => (req.ip === '127.0.0.1' || req.ip === '::1' || req.ip === '::ffff:127.0.0.1') && req.get('cf-connecting-ip') ? String(req.get('cf-connecting-ip')) : req.ip;
+const recent = (m, k, ms) => (m.get(k) || []).filter(t => Date.now() - t < ms);
+app.post('/api/login', wrap(async (req, res) => {
+  const login = req.body.login ?? req.body.email ?? req.body.name, k = clientIp(req), nk = String(login || '').trim().toLowerCase(), now = Date.now();
+  const rec = recent(loginLimiter, k, 15 * 60000), nrec = recent(nameLimiter, nk, 15 * 60000);
+  if (rec.length >= 10 || nrec.length >= 10) throw bad(429, 'Too many attempts. Wait 15 minutes.');
+  const r = auth.loginPin(WS0, login, req.body.password ?? req.body.pin);
+  if (!r) { rec.push(now); loginLimiter.set(k, rec); nrec.push(now); nameLimiter.set(nk, nrec); throw bad(401, 'Email or password is wrong'); }
+  res.json(r);
+}));
+// V4: Forgot PIN. Emails a one-time sign-in link (valid 1 hour) when email is set up; otherwise tells the admins in the app.
+// The answer is the same whether or not the address exists, so it cannot be used to find out who has an account.
+const forgotLimiter = new Map();
+app.post('/api/login/forgot', wrap(async (req, res) => {
+  const k = clientIp(req), now = Date.now(), rec = recent(forgotLimiter, k, 60 * 60000);
+  if (rec.length >= 5) throw bad(429, 'Too many requests. Try again in an hour.');
+  rec.push(now); forgotLimiter.set(k, rec);
+  const u = auth.findLogin(WS0, req.body.login), answer = { message: 'If that email is set up in SaDina, a link to set a new password is on its way. If nothing arrives in a few minutes, ask your admin to set a new password for you.' };
+  if (!u) return res.json(answer);
+  let sent = false;
+  if (u.email && (mailReady() || process.env.MOCK === '1')) {
+    const link = `${linkBase(req, PORT).base}/?reset=${auth.createInvite(u.id, 1)}`;   // V0.17.1: never a localhost link
+    try { await sendMail({ to: u.email, subject: 'Set a new SaDina password', text: `Bula ${u.name},\n\nOpen this link on your phone to sign in to SaDina and set a new password. It works once, for one hour:\n\n${link}\n\nIf you did not ask for this, you can ignore this email.` }); sent = true; }
+    catch (e) { console.error('Forgot PIN email failed:', e.message); }
+  }
+  if (!sent) for (const a of db.all("SELECT id FROM users WHERE workspace_id=? AND role IN ('admin','ceo') AND active=1", WS0)) db.notify(a.id, `${u.name} forgot their password. Set a new one in Settings, Users, Edit.`, 'pin');
+  db.audit(WS0, 'pin-forgot', u.id, { emailed: sent }, u.name);
+  res.json(answer);
+}));
+app.post('/api/login/invite', wrap(async (req, res) => {
+  const r = auth.redeemInvite(req.body.token);
+  if (!r) throw bad(401, 'This setup link has expired or was already used. Ask for a new one.');
+  res.json(r);
+}));
+
+// ================= everything below needs a signed-in user =================
+app.use('/api', auth.middleware);
+app.get('/api/filekey', (req, res) => res.json({ fileKey: auth.fileKey(req.token) }));   // V0.18: a fresh file key, asked for every hour
+app.post('/api/logout', (req, res) => { auth.logout(req.token); res.json({ ok: true }); });
+app.get('/api/me', (req, res) => {
+  const unread = db.get('SELECT COUNT(*) n FROM notifications WHERE user_id=? AND read_at IS NULL', req.user.id).n;
+  const openTodos = db.get("SELECT COUNT(*) n FROM todos WHERE user_id=? AND status='open'", req.user.id).n, rv = req.user.notes_reviewed_at || '';
+  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+  res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: db.getSettings(req.ws), providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
+    roleNames: rolesOf(req.ws), orgs: [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort(),
+    notes: { open: openTodos, reviewDue: openTodos >= 15 || (openTodos >= 3 && rv < weekAgo && !!db.get("SELECT 1 FROM todos WHERE user_id=? AND status='open' AND created_at<?", req.user.id, weekAgo)) },
+    version: VERSION, level: levelOf(req.user), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
+    perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
+});
+app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
+  const s = { ...db.getSettings(req.ws), ...req.body }; db.setSettings(req.ws, s); db.audit(req.ws, 'settings', 'settings', Object.keys(req.body), req.user.name); res.json(s);
+});
+
+// ---- users
+// V1.1: each person picks how they use SaDina (voice only, text only, or voice and text) and their usual language.
+app.post('/api/me/prefs', wrap(async (req, res) => {
+  const profile = req.body.profile ?? req.user.profile, lang = req.body.lang ?? req.user.lang;
+  if (!PROFILES.includes(profile) || !LANGS[lang]) throw bad(400, 'Bad value');
+  db.run('UPDATE users SET profile=?, lang=? WHERE id=?', profile, lang, req.user.id);
+  db.audit(req.ws, 'prefs', req.user.id, { profile, lang }, req.user.name); res.json({ ok: true, profile, lang });
+}));
+// V4: anyone can set their own PIN (after a Forgot PIN link, or any time from More).
+// V0.14: a password, at least 8 characters (/me/pin is the old name and still works).
+app.post(['/api/me/password', '/api/me/pin'], wrap(async (req, res) => {
+  try { auth.setPin(req.user.id, req.body.password ?? req.body.pin, req.token); } catch (e) { throw bad(400, e.message); }
+  db.audit(req.ws, 'password-change', req.user.id, {}, req.user.name); res.json({ ok: true });
+}));
+// V0.14: Account. Personal info (first and last name, date of birth, photo) and sign-in details (email, mobile) are the person's own to change.
+app.post('/api/me/account', wrap(async (req, res) => {
+  const u = req.user, b = req.body, out = {};
+  if (b.firstName !== undefined || b.lastName !== undefined) {
+    const nm = splitName('', b.firstName ?? u.first_name, b.lastName ?? u.last_name);
+    if (!nm.name) throw bad(400, 'Your name cannot be empty.');
+    if (nm.name.toLowerCase() !== u.name.toLowerCase() && db.get('SELECT id FROM users WHERE workspace_id=? AND lower(name)=lower(?) AND id<>?', req.ws, nm.name, u.id)) throw bad(409, 'Someone already has that name.');
+    db.run('UPDATE users SET name=?, first_name=?, last_name=? WHERE id=?', nm.name, nm.first, nm.last, u.id); out.name = nm.name;
+  }
+  if (b.dob !== undefined) {
+    const d = String(b.dob || '');
+    if (d && (!/^\d{4}-\d{2}-\d{2}$/.test(d) || d > todayStr() || d < '1900-01-01')) throw bad(400, 'That date of birth does not look right.');
+    db.run('UPDATE users SET dob=? WHERE id=?', d, u.id); out.dob = d;
+  }
+  if (b.email !== undefined) {
+    const e = normEmail(b.email);
+    if (e && !validEmail(e)) throw bad(400, 'That email address does not look right.');
+    if (e && db.get('SELECT id FROM users WHERE workspace_id=? AND email=? AND id<>?', req.ws, e, u.id)) throw bad(409, 'Someone already has that email.');
+    db.run('UPDATE users SET email=? WHERE id=?', e, u.id); out.email = e;
+  }
+  if (b.phone !== undefined) {
+    if (!validPhone(b.phone)) throw bad(400, 'That mobile number does not look right. Use numbers only, for example +679 912 3456.');
+    db.run('UPDATE users SET phone=? WHERE id=?', normPhone(b.phone), u.id); out.phone = normPhone(b.phone);
+  }
+  db.audit(req.ws, 'account-update', u.id, Object.keys(out), req.user.name);
+  res.json({ ok: true, user: auth.publicUser(db.get('SELECT * FROM users WHERE id=?', u.id)) });
+}));
+// V0.14: a photo of yourself, shown in chat instead of your initials. Kept small and square; anyone signed in can see it.
+app.post('/api/me/photo', upload.single('image'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'No photo');
+  const src = await readablePhoto(req.file.buffer);
+  let buf; try { buf = await sharp(src).rotate().resize(320, 320, { fit: 'cover', position: 'attention' }).jpeg({ quality: 82 }).toBuffer(); } catch { throw bad(400, 'That does not look like a photo.'); }
+  fs.writeFileSync(path.join(PHOTOS, `${req.user.id}.jpg`), buf);
+  const v = Date.now().toString(36); db.run('UPDATE users SET photo=? WHERE id=?', v, req.user.id);
+  db.audit(req.ws, 'photo', req.user.id, { bytes: buf.length }, req.user.name); res.json({ ok: true, photoV: v });
+}));
+app.delete('/api/me/photo', (req, res) => { fs.rmSync(path.join(PHOTOS, `${req.user.id}.jpg`), { force: true }); db.run("UPDATE users SET photo='' WHERE id=?", req.user.id); db.audit(req.ws, 'photo-remove', req.user.id, {}, req.user.name); res.json({ ok: true }); });
+app.get('/api/users/:id/photo', (req, res) => {
+  const u = db.get('SELECT id, photo FROM users WHERE workspace_id=? AND id=?', req.ws, req.params.id);
+  if (!u || !u.photo) return res.status(404).end();
+  res.set('cache-control', 'private, max-age=86400'); res.sendFile(path.join(PHOTOS, `${path.basename(u.id)}.jpg`));
+});
+app.get('/api/users', auth.require('review'), (req, res) => { const ids = scopeIds(req);
+  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
+    .filter(u => ids.has(u.id)).map(({ role_label, ...u }) => ({ ...u, roleLabel: roleLabelOf({ ...u, role_label }) }))); });
+// V0.12: a role name picks the permission level it works like (Associate works like Worker, and so on).
+function roleFrom(ws, body, cur) {
+  if (body.roleName) { const r = db.get('SELECT name, base FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', ws, String(body.roleName).trim()); if (!r) throw bad(400, 'Unknown role'); return { role: r.base, label: r.name }; }
+  if (body.role) return { role: body.role, label: roleLabelOf({ role: body.role }) };
+  return cur;
+}
+app.post('/api/users', auth.require('editPeople'), wrap(async (req, res) => {
+  const { profile, lang, title, pin } = req.body, email = normEmail(req.body.email), name = splitName(req.body.name, req.body.firstName, req.body.lastName).name;
+  const org = String(req.body.org || req.user.org || '').trim(), { role, label } = roleFrom(req.ws, req.body, { role: 'worker', label: 'Worker' });
+  if (!name) throw bad(400, 'Name required');
+  if (role === 'admin' && !isAdmin(req.user)) throw bad(403, 'Only the admin can make someone an admin.');
+  if (JOB_ROLES.includes(role) && !isAdmin(req.user)) throw bad(403, JOB_ROLE_MSG);   // V0.18 (review 1)
+  if (!isAdmin(req.user) && org !== (req.user.org || '')) throw bad(403, 'You can add users to your own organisation.');
+  if (!isAdmin(req.user) && MANAGERS_LV.includes(role) && (req.body.password || pin)) throw bad(403, 'Only the admin can set a password for a manager. SaDina sends them a sign-in link instead.');
+  if (email && !validEmail(email)) throw bad(400, 'That email address does not look right.');
+  if (!validPhone(req.body.phone)) throw bad(400, 'That mobile number does not look right. Use numbers only, for example +679 912 3456.');
+  if (email && db.get('SELECT id FROM users WHERE workspace_id=? AND email=?', req.ws, email)) throw bad(409, 'Someone already has that email.');
+  if (db.get('SELECT id FROM users WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, String(name).trim())) throw bad(409, 'Someone already has that name.');
+  let u; try { u = auth.createUser({ workspaceId: req.ws, name, firstName: req.body.firstName, lastName: req.body.lastName, roleLabel: label, role, profile, lang, title, pin: req.body.password || pin || null, org, email, phone: req.body.phone }); } catch (e) { throw bad(400, e.message); }
+  db.audit(req.ws, 'user-create', u.id, { name, role, profile }, req.user.name);
+  res.json({ user: auth.publicUser(u), ...(await sendInvite(req, u)) });
+}));
+// V0.13 (review note 8): "Add user" sends the new person their sign-in link by text message and by email, with a line saying what it is.
+// Email goes from the server when SMTP is set up; a text goes from the server when Twilio is set up. Whatever could not be sent
+// comes back to the app, which opens Messages or Mail on the admin's phone with the words filled in.
+// V0.17.1: the link uses an address a phone can reach (the secure share address, or this Mac's Wi-Fi address), never "localhost".
+async function sendInvite(req, u) {
+  const where = linkBase(req, PORT), invite = auth.createInvite(u.id), link = `${where.base}/?invite=${invite}`, first = u.first_name || splitName(u.name).first;
+  const text = `Bula ${first}! ${req.user.name} has added you to SaDina, the app for your hours, receipts and notes. Tap this link on your phone to sign in. It works once, within 7 days: ${link}`;
+  const out = { invite, link, text, subject: 'Your SaDina sign-in link', email: u.email || '', phone: u.phone || '', emailed: false, texted: false, problems: [], reach: where.reach, reachNote: REACH_NOTE[where.reach] || '' };
+  const hide = guarded(req, u);   // V0.18 (review 2): a manager never sees another manager's sign-in link
+  if (u.email && (mailReady() || process.env.MOCK === '1')) {
+    try { await sendMail({ to: u.email, subject: out.subject, text: `${text}\n\nIf you were not expecting this, you can ignore it.` }); out.emailed = true; } catch (e) { out.problems.push('Email: ' + e.message); }
+  }
+  if (u.phone && (smsReady() || process.env.MOCK === '1')) {
+    try { await sendSms({ to: u.phone, text }); out.texted = true; } catch (e) { out.problems.push('Text message: ' + e.message); }
+  }
+  db.audit(req.ws, 'invite', u.id, { emailed: out.emailed, texted: out.texted, withheld: hide }, req.user.name);
+  if (hide) {
+    const sent = out.emailed || out.texted;
+    return { withheld: true, emailed: out.emailed, texted: out.texted, email: out.email, phone: out.phone, problems: out.problems,
+      message: sent ? 'The link went to their own ' + [out.texted && 'phone', out.emailed && 'email'].filter(Boolean).join(' and ') + '.' : 'SaDina could not send it by itself (no email or text service set up, or no email or mobile number on their card). Ask the admin to send this invite.' };
+  }
+  return out;
+}
+// V0.18 (review 3): sign a person out on every phone (a lost phone, a leaked password). Setting a password does this by itself.
+app.post('/api/users/:id/signout', auth.require('editPeople'), wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', req.params.id, req.ws);
+  if (!u || !inScope(req, u.id)) throw bad(404, 'No such user');
+  if (u.role === 'admin' && !isAdmin(req.user) ) throw bad(403, 'Only the admin can do that for an admin.');
+  const n = auth.endSessions(u.id, u.id === req.user.id ? req.token : null);
+  db.audit(req.ws, 'signout-everywhere', u.id, { sessions: n }, req.user.name); res.json({ ok: true, sessions: n });
+}));
+app.post('/api/me/signout-others', (req, res) => { const n = auth.endSessions(req.user.id, req.token); db.audit(req.ws, 'signout-everywhere', req.user.id, { sessions: n }, req.user.name); res.json({ ok: true, sessions: n }); });
+app.post('/api/users/:id/invite', auth.require('editPeople'), wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', req.params.id, req.ws);
+  if (!u || !inScope(req, u.id)) throw bad(404, 'No such user');
+  if (u.role === 'admin' && !isAdmin(req.user)) throw bad(403, 'Only the admin can do that for an admin.');
+  res.json(await sendInvite(req, u));
+}));
+app.patch('/api/users/:id', auth.require('editPeople'), wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', req.params.id, req.ws);
+  if (!u || !inScope(req, u.id)) throw bad(404, 'No such user');
+  // V0.14: managers edit users too. The admin alone edits admins, makes someone an admin, switches a user off and sets the assistant.
+  if (!isAdmin(req.user)) {
+    if (u.role === 'admin') throw bad(403, 'Only the admin can change an admin.');
+    if (req.body.active !== undefined && !req.body.active !== !u.active) throw bad(403, 'Only the admin can remove a user.');
+    if (req.body.autonomy !== undefined && Number(req.body.autonomy) !== Number(u.autonomy || 0)) throw bad(403, 'Only the admin can switch the assistant on or off.');
+    if (req.body.org !== undefined && String(req.body.org).trim() !== (req.user.org || '')) throw bad(403, 'You can keep users in your own organisation only.');
+  }
+  const email = req.body.email === undefined ? u.email : normEmail(req.body.email);
+  if (email && !validEmail(email)) throw bad(400, 'That email address does not look right.');
+  if (email && db.get('SELECT id FROM users WHERE workspace_id=? AND email=? AND id<>?', req.ws, email, u.id)) throw bad(409, 'Someone already has that email.');
+  const phone = req.body.phone === undefined ? u.phone : normPhone(req.body.phone);
+  if (!validPhone(phone)) throw bad(400, 'That mobile number does not look right. Use numbers only, for example +679 912 3456.');
+  const nm = (req.body.firstName !== undefined || req.body.lastName !== undefined) ? splitName('', req.body.firstName ?? u.first_name, req.body.lastName ?? u.last_name) : req.body.name !== undefined ? splitName(req.body.name) : { name: u.name, first: u.first_name, last: u.last_name };
+  const rl = roleFrom(req.ws, req.body, { role: u.role, label: u.role_label });
+  const next = { name: nm.name, org: String(req.body.org ?? u.org ?? '').trim(), role: rl.role, profile: req.body.profile ?? u.profile, lang: req.body.lang ?? u.lang, active: req.body.active ?? u.active, title: req.body.title ?? u.title, autonomy: req.body.autonomy ?? u.autonomy };
+  if (![0, 1, 2, 3].includes(Number(next.autonomy))) throw bad(400, 'Autonomy must be 0, 1, 2 or 3');
+  if (!next.name) throw bad(400, 'Name required');
+  if (!ROLES.includes(next.role) || !PROFILES.includes(next.profile) || !LANGS[next.lang]) throw bad(400, 'Bad value');
+  if (next.role === 'admin' && u.role !== 'admin' && !isAdmin(req.user)) throw bad(403, 'Only the admin can make someone an admin.');
+  if (!isAdmin(req.user) && next.role !== u.role) {   // V0.18 (review 1)
+    if (u.id === req.user.id) throw bad(403, 'You cannot change your own role. Ask the admin.');
+    if (JOB_ROLES.includes(next.role) || JOB_ROLES.includes(u.role)) throw bad(403, JOB_ROLE_MSG);
+  }
+  if ((req.body.password || req.body.pin) && guarded(req, u)) throw bad(403, 'Only the admin can set a password for a manager. Send them an invite instead: it goes to their own email or phone.');   // V0.18 (review 2)
+  if (next.name.toLowerCase() !== u.name.toLowerCase() && db.get('SELECT id FROM users WHERE workspace_id=? AND lower(name)=lower(?) AND id<>?', req.ws, next.name, u.id)) throw bad(409, 'Someone already has that name.');
+  // Never leave the app without someone who can manage people.
+  if (u.role === 'admin' && (next.role !== 'admin' || !next.active) && !db.get("SELECT id FROM users WHERE workspace_id=? AND role='admin' AND active=1 AND id<>?", req.ws, u.id)) throw bad(409, 'Keep at least one admin.');
+  if (req.body.password || req.body.pin) { try { auth.setPin(u.id, req.body.password || req.body.pin, u.id === req.user.id ? req.token : null); } catch (e) { throw bad(400, e.message); } }
+  db.run('UPDATE users SET phone=? WHERE id=?', phone || '', u.id);
+  if (req.body.dob !== undefined) { const d = String(req.body.dob || ''); if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) throw bad(400, 'That date of birth does not look right.'); db.run('UPDATE users SET dob=? WHERE id=?', d, u.id); }
+  db.run('UPDATE users SET email=?,name=?,org=?,role=?,profile=?,lang=?,active=?,title=?,autonomy=?,first_name=?,last_name=?,role_label=? WHERE id=?', email, next.name, next.org, next.role, next.profile, next.lang, next.active ? 1 : 0, next.title, Number(next.autonomy), nm.first, nm.last, rl.label || '', u.id);
+  const { pin, password, ...logged } = req.body;
+  db.audit(req.ws, 'user-update', u.id, { ...logged, ...(pin || password ? { password: 'reset' } : {}), ...(next.name !== u.name ? { renamedFrom: u.name } : {}) }, req.user.name); res.json({ ok: true });
+}));
+
+// ================= capture =================
+const langOf = (req) => (LANGS[req.body.lang] ? req.body.lang : req.user.lang);
+async function interpret(req, text, lang, extra) {
+  const today = todayStr(), S = db.getSettings(req.ws);
+  const ctx = { today, weekday: new Date(today + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' }), employee: req.user.name, langName: LANGS[lang],
+    expenseCategories: S.expenseCategories, calendarCategories: S.calendarCategories, rocks: JSON.parse(db.get('SELECT data FROM rocks WHERE workspace_id=?', req.ws)?.data || '[]') };
+  const out = await parseNote(extra ? `${text}\n(${String(extra).slice(0, 400)})` : text, ctx);
+  const actions = out.actions.filter(a => ['event', 'petty_cash_in', 'petty_cash_out', 'reimbursement', 'rock_update'].includes(a.kind)).map(a => {
+    const c = a.kind === 'rock_update' ? { kind: 'rock_update', rock: a.rock ?? '', status: a.status || null, notes: a.notes || '' } : clean(a.kind, a, today);
+    const en = readbackEn(c, today);
+    // English read-back is always built from the saved fields, so it cannot disagree with them.
+    // For other languages the model writes it; the English version is kept alongside for the bookkeeper and as a fallback.
+    const missing = missingFor(c);
+    return { ...c, readback: lang === 'en' ? en : (typeof a.readback === 'string' && a.readback.trim() ? a.readback.trim() : en), readbackEn: en, missing, prompt: promptFor(missing) };
+  });
+  // V0.14: a sentence with several times in it is several schedule items, read back together (the voice screen asks once for all)
+  if (!actions.some(a => MONEY.has(a.kind) || a.kind === 'petty_cash_in')) {
+    const plan = readPlan(text, today);
+    if (plan.length > 1 && plan.length > actions.filter(a => a.kind === 'event').length) {
+      const evs = plan.map(p => { const c = clean('event', { ...p, category: 'To-do' }, today), en = readbackEn(c, today); return { ...c, readback: en, readbackEn: en, missing: [], prompt: null, plan: true }; });
+      return { actions: [...actions.filter(a => a.kind !== 'event'), ...evs], questions: [], plan: true };
+    }
+  }
+  return { actions, questions: out.questions };
+}
+// ================= V0.13: spoken commands =================
+// Review note 20: "Message Jody that the house weeding is all complete" is a message to Jody, not a to-do. Review note 19: "Read my
+// notes", "What are my shifts" asks for what is saved. These are recognised before a note or a voice record is made from the words.
+// Nothing is sent here: the app reads the message back and asks "Send it?" first.
+const nameKey = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/y/g, 'i').replace(/[^a-z]/g, '').replace(/(.)\1+/g, '$1');
+function near(a, b) {   // equal, or one letter apart (Jody / Jodi / Jodie)
+  if (a === b) return true; if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, d = 0;
+  while (i < a.length && j < b.length) { if (a[i] === b[j]) { i++; j++; continue; } if (++d > 1) return false; if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; } }
+  return d + (a.length - i) + (b.length - j) <= 1;
+}
+const MSG_VERB = /^\s*(?:please\s+)?(?:can you\s+)?(?:send\s+(?:a\s+)?(?:message|text|msg)\s+to|send\s+(?:a\s+)?(?:message|text|msg)|write\s+to|message|msg|text|tell|send)\s+(.+)$/i;
+const MSG_JOIN = /^(?:that|to say|saying|and say|and tell (?:her|him|them)|say|:|,|-)\s*/i;
+function messageIntent(req, text) {
+  const m = MSG_VERB.exec(String(text || '').replace(/[“”"]/g, '')); if (!m) return null;
+  const words = m[1].replace(/^(?:to|the)\s+/i, '').split(/\s+/);
+  const people = db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1 AND id<>?', req.ws, req.user.id);
+  const team = /^(?:the\s+)?(?:team|everyone|everybody|all|group|whole team)$/i;
+  for (let n = Math.min(3, words.length - 1); n >= 1; n--) {
+    const said = words.slice(0, n).join(' ').replace(/[,:.!?]+$/, ''), key = nameKey(said);
+    let to = team.test(said) ? { id: 'team', name: `${req.user.org || 'Team'} group` } : null;
+    if (!to) {
+      const hits = people.filter(u => nameKey(u.name) === key || near(nameKey(u.first_name || splitName(u.name).first), key) || (n > 1 && near(nameKey(u.name), key)));
+      if (hits.length === 1) to = { id: hits[0].id, name: hits[0].name };
+      else if (hits.length > 1) to = { many: hits.map(h => h.name) };
+    }
+    if (!to) continue;
+    if (to.many) return { type: 'message', ambiguous: to.many, said };
+    const body = words.slice(n).join(' ').replace(/^[,:\s-]+/, '').replace(MSG_JOIN, '').trim();
+    if (!body) return null;
+    return { type: 'message', toId: to.id, toName: to.name, text: body.charAt(0).toUpperCase() + body.slice(1) };
+  }
+  return null;
+}
+const LIST_ASK = /^\s*(?:please\s+)?(?:read|what(?:'s| is| are)?|tell me|list|show|play|say|check|how many)\b/i;
+function listIntent(text) {
+  const t = String(text || '').trim(); if (!LIST_ASK.test(t) || t.split(/\s+/).length > 12) return null;
+  const what = /\b(?:receipt|money|claim|petty|spent|reimburs)/i.test(t) ? 'receipts' : /\b(?:hour|timesheet|worked|clock)/i.test(t) ? 'hours'
+    : /\b(?:shift|schedule|roster|week|working (?:on|tomorrow|today))/i.test(t) ? 'shifts' : /\b(?:message|chat)/i.test(t) ? 'messages' : /\b(?:note|to-?do|list|things to do|jobs|tasks)/i.test(t) ? 'todos' : null;
+  return what ? { type: 'list', what } : null;
+}
+// intents=1: messages and "read my ..." (Voice only). intents=message: messages only (the Notes page on Voice and text).
+const commandIn = (req, text) => { const k = String(req.body.intents ?? ''); return k === '1' || k === 'true' ? (messageIntent(req, text) || listIntent(text)) : k === 'message' ? messageIntent(req, text) : null; };
+
+app.post('/api/capture/text', wrap(async (req, res) => {
+  const text = String(req.body.text || '').trim(); if (!text) throw bad(400, 'Empty note');
+  res.json({ transcript: text, ...(await interpret(req, text, langOf(req), req.body.context)) });
+}));
+const AUDIO_EXT = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/aac': 'aac' };
+const audioExt = (mime) => AUDIO_EXT[String(mime).split(';')[0]] || 'webm';
+app.post('/api/capture/voice', upload.single('audio'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'No audio');
+  const lang = langOf(req), id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
+  fs.writeFileSync(path.join(VOICE, file), req.file.buffer);           // the original recording is kept so a bookkeeper can check a flagged record
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) });
+  db.putVoice({ id, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: t.text, createdAt: new Date().toISOString() });
+  db.audit(req.ws, 'voice-note', id, { bytes: req.file.size, lang }, req.user.name);
+  if (!t.text) return res.json({ voiceId: id, transcript: '', actions: [], questions: ['I could not hear anything. Please try again.'] });
+  const cmd = commandIn(req, t.text); if (cmd) return res.json({ voiceId: id, transcript: t.text, actions: [], questions: [], command: { ...cmd, voiceId: id } });
+  res.json({ voiceId: id, transcript: t.text, ...(await interpret(req, t.text, lang, req.body.context)) });
+}));
+// V0.12.2: write a recording down without saving anything else. preview=1: the words so far, while the person is still
+// talking (not kept, quick). Otherwise the recording is kept (like any voice note) and its id comes back with the words.
+app.post('/api/transcribe', upload.single('audio'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'No audio');
+  const lang = langOf(req), preview = req.body.preview === '1';
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, lang, req.body.mockTranscript, { names: sttNames(req.ws), quick: preview });
+  if (preview || !t.text) return res.json({ text: t.text || '' });
+  const id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
+  fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+  db.putVoice({ id, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: t.text, createdAt: new Date().toISOString() });
+  db.audit(req.ws, 'voice-note', id, { bytes: req.file.size, lang }, req.user.name);
+  res.json({ text: t.text, voiceId: id });
+}));
+const REPLY_HINT = { en: 'Yes, it is correct. No, it is not correct.', fj: 'Io, sa dina. Io, e donu. Sega. Yes, it is correct. No.', hif: 'Haan, sahi hai. Nahi. Yes, it is correct. No.', rtm: 'Yes, it is correct. No.' };
+app.post('/api/voice/reply', upload.single('audio'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'No audio');                              // short yes/no answers are not stored
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws), prompt: REPLY_HINT[langOf(req)] || REPLY_HINT.en });
+  res.json({ transcript: t.text, intent: replyIntent(t.text), lang: langIntent(t.text) });
+}));
+// V0.13.2: the same words in the same voice are made once and kept for a while (SaDina says the same prompts again and again).
+const ttsCache = new Map();
+app.post('/api/tts', wrap(async (req, res) => {
+  const text = String(req.body.text || '').slice(0, 600); if (!text) throw bad(400, 'No text');
+  const lang = langOf(req), choice = String(req.body.voice || ''), k = `${choice}|${lang}|${text}`;
+  let a = ttsCache.get(k);
+  if (!a) {
+    try { a = await speak(text, lang, choice); } catch (e) { console.error('voice:', e.message); a = null; }   // the Mac's voice is not running: the phone speaks
+    if (a) { ttsCache.set(k, a); if (ttsCache.size > 300) ttsCache.delete(ttsCache.keys().next().value); }
+  }
+  if (!a) return res.status(501).json({ error: 'No speech service for this voice; use the phone voice.' });
+  res.type(a.mime).send(a.buffer);
+}));
+
+// ---- receipt photo/scan
+app.post('/api/receipt', upload.array('image', 8), wrap(async (req, res) => {
+  const files = req.files || [];
+  if (!files.length) throw bad(400, 'No image');
+  const raws = await Promise.all(files.map(f => readablePhoto(f.buffer))), meta = await sharp(raws[0]).metadata();   // V0.19 (review 22)
+  const { display, model, cut } = await prepareImages(raws);
+  const tiny = await sharp(raws[0]).rotate().resize(8, 8, { fit: 'fill' }).grayscale().raw().toBuffer();
+  const avg = tiny.reduce((a, b) => a + b, 0) / tiny.length;
+  const ahash = [...tiny].map(v => (v > avg ? 1 : 0)).join('').match(/.{4}/g).map(b => parseInt(b, 2).toString(16)).join('');
+  const id = crypto.randomUUID();
+  display.forEach((buf, i) => fs.writeFileSync(path.join(RECEIPTS, id + (i ? `-${i + 1}` : '') + '.jpg'), buf));
+  let hint = {}; try { hint = JSON.parse(req.body.hint || '{}'); } catch {}
+  const S = db.getSettings(req.ws), today = todayStr();
+  const extracted = await readReceipt(model.map(b => ({ mime: 'image/jpeg', base64: b.toString('base64') })), hint, S.expenseCategories);
+  const sha = crypto.createHash('sha256'); for (const r of raws) sha.update(r);
+  const rec = { id, workspaceId: req.ws, ownerId: req.user.id, sha256: sha.digest('hex'), ahash, hasExif: !!meta.exif, uploadedAt: new Date().toISOString(), pages: display.length, extracted };
+  db.putReceipt(rec); db.audit(req.ws, 'receipt-upload', id, { sha256: rec.sha256, bytes: raws.reduce((n, r) => n + r.length, 0), photos: raws.length, parts: model.length }, req.user.name);
+  if (extracted.error) return res.json({ receiptId: id, extracted, readback: 'That does not look like a receipt. Please take the photo again.' });
+  // V0.17.3: the currency, from the shop's location. sure:false means the app asks "Fiji dollars or New Zealand dollars?"
+  const cur = currencyFor(extracted);
+  const draft = { ...draftFromReceipt(extracted, S, today, cur.currency), receiptId: id }, missing = missingFor(draft);
+  const notes = [];
+  if (cut) notes.push('This receipt is very long, so only the first part was read. Check the total.');
+  if (extracted.parts_missing) notes.push('Part of the receipt looks cut off. If it is long, add another photo of the rest.');
+  if (extracted.legibility === 'poor') notes.push('The photo is hard to read. Retake it flat, in good light.');
+  res.json({ receiptId: id, extracted, draft, missing, prompt: promptFor(missing), notes, pages: display.length, hasTotal: draft.amount != null,
+    currency: { code: cur.currency, sure: cur.sure, why: cur.why, name: currencyName(cur.currency) },
+    readback: readbackReceipt(extracted, today, cur.sure ? cur.currency : null), draftReadback: readbackEn(draft, today) });
+}));
+// A voice or typed note that adds to a draft (usually one started from a receipt): sets category, how it was paid, what it was for.
+app.post('/api/capture/fill', upload.single('audio'), wrap(async (req, res) => {
+  let draft = req.body.draft; if (typeof draft === 'string') { try { draft = JSON.parse(draft); } catch { draft = null; } }
+  if (!draft || !MONEY.has(draft.kind)) throw bad(400, 'Nothing to add to');
+  const lang = langOf(req); let text = String(req.body.text || '').trim(), voiceId = null;
+  // V0.13: a note spoken into the Receipts box and checked there comes with the id of its kept recording
+  if (!req.file && req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id)) voiceId = String(req.body.voiceId);
+  if (req.file) {
+    voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text;
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+    db.audit(req.ws, 'voice-note', voiceId, { bytes: req.file.size, lang, via: 'fill' }, req.user.name);
+  }
+  if (!text) return res.json({ draft, transcript: '', missing: missingFor(draft), prompt: 'I could not hear anything. Please try again.', changed: [] });
+  const known = ['kind', 'date', 'party', 'description', 'category', 'paid_with', 'amount', 'receipt_no'].map(k => `${k}: ${draft[k] ?? 'unknown'}`).join(', ');
+  const out = await interpret(req, `${text}\n(This adds to an existing record: ${known}. Return ONE money action with the fields this note gives; null for anything it does not mention.)`, lang);
+  const said = out.actions.find(a => MONEY.has(a.kind)) || {};
+  const merged = mergeSpoken(draft, said), changed = Object.keys(merged).filter(k => merged[k] !== draft[k]);
+  if (voiceId && !merged.voiceId) merged.voiceId = voiceId;
+  const missing = missingFor(merged);
+  res.json({ draft: merged, transcript: text, changed, missing, prompt: promptFor(missing), readback: readbackEn(merged, todayStr()) });
+}));
+const fileFor = (dir, id, ext) => path.join(dir, path.basename(id) + ext);
+app.get('/api/receipts/:id/image', (req, res) => {
+  const r = db.getReceipt(req.ws, req.params.id);
+  if (!r || !inScope(req, r.ownerId)) return res.status(404).end();
+  const n = Math.max(1, Math.min(Number(req.query.n) || 1, r.pages || 1));
+  res.sendFile(fileFor(RECEIPTS, r.id, n > 1 ? `-${n}.jpg` : '.jpg'));
+});
+app.get('/api/receipts/:id', (req, res) => {   // V2: full details read from a receipt, for the "Receipt details" panel
+  const r = db.getReceipt(req.ws, req.params.id);
+  if (!r || !inScope(req, r.ownerId)) return res.status(404).json({ error: 'Not found' });
+  res.json({ id: r.id, pages: r.pages || 1, extracted: r.extracted, uploadedAt: r.uploadedAt });
+});
+app.get('/api/voice/:id/audio', (req, res) => {
+  const v = db.getVoice(req.ws, req.params.id);
+  const inChat = v && db.get('SELECT 1 FROM chat_messages WHERE workspace_id=? AND voice_id=? AND ((to_id IS NULL AND group_id IS NULL AND org=?) OR to_id=? OR from_id=? OR group_id IN (SELECT group_id FROM chat_members WHERE user_id=?))', req.ws, v.id, req.user.org || '', req.user.id, req.user.id, req.user.id);   // team mates can play a voice message sent to them
+  if (!v || !(inScope(req, v.owner_id) || inChat)) return res.status(404).end();
+  res.sendFile(path.join(VOICE, path.basename(v.file)));
+});
+app.post('/api/preview-verify', (req, res) => {
+  const { receiptId, ...rest } = req.body;
+  const entry = { id: 'preview', ownerId: req.user.id, ...clean(rest.kind, rest, todayStr()), receiptId: receiptId || null };
+  reverify(req.ws, entry); res.json(entry.verification || null);
+});
+
+// ================= entries =================
+app.get('/api/entries', (req, res) => {
+  const ownerId = can.seeAll(req.user) ? (req.query.owner || undefined) : req.user.id, ids = scopeIds(req);
+  res.json(db.listEntries(req.ws, { ownerId, kind: req.query.kind || undefined }).filter(e => e.ownerId === req.user.id || ids.has(e.ownerId)).map(decorateFor(req)));
+});
+// Saving a record. Used by the person's own form (POST /entries) and by the agent's confirm step. Nothing else saves records.
+function createEntry(ws, user, body) {
+  const { kind, receiptId, voiceId, clientId, ...rest } = body;
+  if (!KINDS.includes(kind)) throw bad(400, 'Bad kind');
+  const cid = String(clientId || crypto.randomUUID());
+  const existing = db.getEntryByClientId(ws, cid);
+  if (existing) return { ...decorate(existing), duplicate: true };   // a retried upload: return the first copy, never make a second
+  if (receiptId && db.getReceipt(ws, receiptId)?.ownerId !== user.id) throw bad(400, 'Unknown receipt');   // V0.18 (review 7): your own receipt only
+  if (MONEY.has(kind) || kind === 'petty_cash_in') notLocked(ws, user.id, clean(kind, rest, todayStr()).date);   // V0.18 (review 6)
+  const entry = { id: crypto.randomUUID(), workspaceId: ws, ownerId: user.id, clientId: cid, ...clean(kind, rest, todayStr()), receiptId: receiptId || null, voiceId: voiceId || null,
+    state: 'submitted', approval: null, createdAt: new Date().toISOString(), language: LANGS[rest.language] ? rest.language : user.lang };
+  reverify(ws, entry); refreshFlags(ws, entry);
+  db.insertEntry(entry);
+  db.audit(ws, 'entry-create', entry.id, { kind, amount: entry.amount ?? null, flags: entry.flags.map(f => f.id), via: body.via || 'form' }, user.name);
+  if (entry.needsReview) for (const r of reviewers(ws, user.org)) if (r.id !== user.id) db.notify(r.id, `${user.name} has a record to check`, 'review');
+  return decorate(entry);
+}
+app.post('/api/entries', wrap(async (req, res) => { res.json(createEntry(req.ws, req.user, { ...req.body, via: 'form' })); }));
+app.patch('/api/entries/:id', wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || e.ownerId !== req.user.id) throw bad(404, 'Not found');
+  if (e.state !== 'submitted') throw bad(409, 'Already approved. Ask an approver to unapprove it first.');
+  const { clientId, ownerId, id, state, approval, ...fields } = req.body;
+  const wasDate = e.date;
+  Object.assign(e, clean(e.kind, { ...e, ...fields }, todayStr()));
+  if (e.kind !== 'event') notLocked(req.ws, e.ownerId, wasDate, e.date);   // V0.18 (review 6)
+  if ('receiptId' in req.body) { if (req.body.receiptId && db.getReceipt(req.ws, req.body.receiptId)?.ownerId !== req.user.id) throw bad(400, 'Unknown receipt'); e.receiptId = req.body.receiptId || null; }   // V0.18 (review 7)
+  e.reviewed = null; reverify(req.ws, e); refreshFlags(req.ws, e);
+  if (e.query?.open) { e.query = { ...e.query, open: false, answer: { text: 'Resubmitted (changed: ' + Object.keys(fields).join(', ') + ')', at: new Date().toISOString() } }; if (e.query.byId) db.notify(e.query.byId, `${req.user.name} resubmitted ${e.party || 'a receipt'} ${sayMoney(e.amount, curOf(e))}.`, 'review'); }
+  db.saveEntry(e);
+  db.audit(req.ws, 'entry-update', e.id, Object.keys(fields), req.user.name); res.json(decorate(e));
+}));
+// V0.13 (review note 14): the admin and C-suite can also delete someone else's record that is not approved yet (for example a
+// wrong receipt waiting in "To check"). It is kept in the audit log and the owner is told.
+const canDelete = (req, e) => e.ownerId === req.user.id || isAdmin(req.user);   // V0.14: only the admin deletes someone else's
+app.delete('/api/entries/:id', wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || !visible(req, e) || !canDelete(req, e)) throw bad(404, 'Not found');
+  if (e.state !== 'submitted') throw bad(409, 'Approved entries cannot be deleted');
+  if (e.kind !== 'event') notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
+  db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '' }, req.user.name); db.deleteEntry(req.ws, e.id);
+  if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} deleted your ${e.party ? e.party + ' ' : ''}record from ${e.date}.`, 'review');
+  res.json({ ok: true });
+}));
+
+// ---- review queue: only records the agent was unsure about
+app.get('/api/review-queue', auth.require('review'), (req, res) => {
+  const ids = scopeIds(req);
+  res.json(db.listEntries(req.ws, { needsReview: true }).filter(e => ids.has(e.ownerId)).map(e => {
+    const v = e.voiceId && db.getVoice(req.ws, e.voiceId);
+    return { ...decorateFor(req)(e), transcript: v?.transcript || null, hasAudio: !!v };
+  }));
+});
+app.post('/api/entries/:id/review', auth.require('review'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id); if (!e || !inScope(req, e.ownerId)) throw bad(404, 'Not found');
+  e.reviewed = { by: req.user.name, at: new Date().toISOString(), note: String(req.body.note || '') };
+  db.saveEntry(e); db.audit(req.ws, 'review', e.id, { note: e.reviewed.note }, req.user.name); res.json(decorate(e));
+}));
+app.post('/api/entries/:id/approve', auth.require('approve'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || !MONEY.has(e.kind) || !inScope(req, e.ownerId)) throw bad(404, 'Not found');
+  if (e.ownerId === req.user.id && !['ceo', 'admin'].includes(req.user.role)) throw bad(403, 'You cannot approve your own record.');
+  if (e.verification?.status === 'rejected' && !req.body.override) throw bad(409, 'Receipt failed verification. Approve with an override and a reason.', { needsOverride: true, flags: e.flags || [] });
+  if (e.needsReview && !e.reviewed) {
+    // V2: the approver sees why it was flagged and confirms they checked it, in one step.
+    if (!req.body.checked) throw bad(409, 'This record is flagged. Check the reasons, then approve.', { flagged: true, flags: e.flags || [] });
+    e.reviewed = { by: req.user.name, at: new Date().toISOString(), note: String(req.body.note || 'Checked when approving') };
+    db.audit(req.ws, 'review', e.id, { note: e.reviewed.note, flags: (e.flags || []).map(f => f.id) }, req.user.name);
+  }
+  e.approval = { by: req.user.name, at: new Date().toISOString(), override: req.body.override ? String(req.body.override) : null, receiptSha256: db.getReceipt(req.ws, e.receiptId)?.sha256 || null, self: e.ownerId === req.user.id };
+  if (e.query?.open) e.query = { ...e.query, open: false };
+  e.state = 'approved'; db.saveEntry(e); db.audit(req.ws, 'approve', e.id, { override: e.approval.override, self: e.approval.self }, req.user.name);
+  if (e.ownerId !== req.user.id) db.notify(e.ownerId, `Your ${e.kind === 'reimbursement' ? 'reimbursement' : 'claim'} of ${sayMoney(e.amount, curOf(e))} was approved.`, 'approved');
+  res.json(decorate(e));
+}));
+// V0.16: send a receipt back to the person: "resubmit" (a new photo or fixed details) or "explain" (a question to answer).
+// It stays "submitted"; the request shows on their receipt, they are told, and the manager's words go to them in Chat too.
+app.post('/api/entries/:id/return', auth.require('approve'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || !MONEY.has(e.kind) || !inScope(req, e.ownerId)) throw bad(404, 'Not found');
+  if (e.state !== 'submitted') throw bad(409, 'It is already approved. Unapprove it first.');
+  const why = req.body.why === 'explain' ? 'explain' : 'resubmit', note = String(req.body.note || '').trim().slice(0, 500);
+  if (!note) throw bad(400, why === 'explain' ? 'What do you want explained?' : 'Say what needs fixing.');
+  e.query = { why, note, by: req.user.name, byId: req.user.id, at: new Date().toISOString(), open: true, answer: null };
+  db.saveEntry(e); db.audit(req.ws, 'return-' + why, e.id, { note }, req.user.name);
+  // V0.17.3: the question names the receipt ("your New World Newmarket receipt, NZ$47.18, Wednesday 25 November: is this New Zealand dollars?")
+  const what = `${e.party || 'your'} receipt, ${CUR_SHORT[e.currency] && e.currency !== 'FJD' ? CUR_SHORT[e.currency] : '$'}${(e.amount ?? 0).toFixed(2)}, ${new Date(e.date + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}`;
+  const q = /[.?!]$/.test(note) ? note : note + (/^(is|are|was|were|did|do|does|can|could|why|what|when|where|who|how|which)\b/i.test(note) ? '?' : '.');
+  const msg = why === 'explain' ? `A question about your ${what}: ${q} Tap the arrow on it to answer.` : `Please check your ${what}: ${q} Tap the arrow on it to answer, or take a new photo.`;
+  db.notify(e.ownerId, `${req.user.name}: ${msg}`, 'review');
+  if (e.ownerId !== req.user.id) postChat(req, e.ownerId, { text: msg });
+  res.json(decorate(e));
+}));
+// The owner answers ("explain"), or says what they fixed. Fixing the receipt itself (PATCH) also closes a "resubmit".
+app.post('/api/entries/:id/answer', wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || e.ownerId !== req.user.id || !e.query?.open) throw bad(404, 'Nothing to answer');
+  const text = String(req.body.text || '').trim().slice(0, 1000); if (!text) throw bad(400, 'Type or say your answer.');
+  e.query = { ...e.query, open: false, answer: { text, at: new Date().toISOString() } };
+  db.saveEntry(e); db.audit(req.ws, 'answer', e.id, { text }, req.user.name);
+  if (e.query.byId) db.notify(e.query.byId, `${req.user.name} answered about ${e.party || 'a receipt'} ${sayMoney(e.amount, curOf(e))}: ${text}`, 'review');
+  res.json(decorate(e));
+}));
+// V0.17.3: "correct" (the pencil) on a receipt still waiting. Say what is wrong ("the amount is 47 dollars 18", "it was New Zealand dollars");
+// SaDina works out the changes and reads the receipt back. Nothing is changed here: after yes, the phone saves it with PATCH /entries/:id.
+app.post('/api/entries/:id/correct', upload.single('audio'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || e.ownerId !== req.user.id || !MONEY.has(e.kind)) throw bad(404, 'Not found');
+  if (e.state !== 'submitted') throw bad(409, 'It is accepted already, so it cannot be changed.');
+  const lang = langOf(req); let text = String(req.body.text || '').trim();
+  if (req.file) {
+    const voiceId = crypto.randomUUID(), file = `${voiceId}.${audioExt(req.file.mimetype)}`; fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+  }
+  if (!text) return res.json({ transcript: '', changes: {} });
+  const F = ['amount', 'date', 'party', 'description', 'category', 'paid_with', 'vat_amount', 'receipt_no'], known = F.map(k => `${k}: ${e[k] ?? 'unknown'}`).join(', ');
+  let said = {};
+  try { said = (await interpret(req, `${text}\n(This CORRECTS an existing record: kind: ${e.kind}, ${known}. Return ONE money action with only the fields this sentence changes; null for everything else.)`, lang)).actions.find(a => MONEY.has(a.kind)) || {}; } catch {}
+  const changes = {};
+  for (const k of F) if (said[k] !== null && said[k] !== undefined && said[k] !== '' && String(said[k]) !== String(e[k] ?? '') && !(k === 'party' && said[k] === 'Mock vendor')) changes[k] = said[k];
+  const cur = currencyFromWords(text); if (cur && cur !== (e.currency || 'FJD')) changes.currency = cur;
+  res.json({ transcript: text, changes, readback: readbackEn({ ...e, ...changes }, todayStr()) });
+}));
+app.post('/api/entries/:id/unapprove', auth.require('approve'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id); if (!e || !inScope(req, e.ownerId)) throw bad(404, 'Not found');
+  if (e.state === 'paid') throw bad(409, 'Already paid');
+  notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
+  db.audit(req.ws, 'unapprove', e.id, { was: e.approval }, req.user.name); e.approval = null; e.state = 'submitted'; db.saveEntry(e); res.json(decorate(e));
+}));
+app.post('/api/entries/:id/paid', auth.require('markPaid'), wrap(async (req, res) => {
+  const e = db.getEntry(req.ws, req.params.id);
+  if (!e || e.kind !== 'reimbursement' || !inScope(req, e.ownerId)) throw bad(404, 'Not found');
+  if (e.state !== 'approved') throw bad(409, 'Approve it before marking it paid.');
+  e.state = 'paid'; e.paidOn = /^\d{4}-\d{2}-\d{2}$/.test(req.body.date || '') ? req.body.date : todayStr();
+  db.saveEntry(e); db.audit(req.ws, 'paid', e.id, { paidOn: e.paidOn }, req.user.name);
+  db.notify(e.ownerId, `Your reimbursement of ${sayMoney(e.amount, curOf(e))} has been paid.`, 'paid');
+  res.json(decorate(e));
+}));
+
+// ---- notifications (the voice profile speaks these when the app opens)
+app.get('/api/notifications', (req, res) => res.json(db.all('SELECT id,text,kind,created_at FROM notifications WHERE user_id=? AND read_at IS NULL ORDER BY created_at', req.user.id)));
+app.post('/api/notifications/read', (req, res) => {
+  const now = new Date().toISOString();
+  if (Array.isArray(req.body.ids)) for (const id of req.body.ids) db.run('UPDATE notifications SET read_at=? WHERE id=? AND user_id=?', now, id, req.user.id);
+  else db.run('UPDATE notifications SET read_at=? WHERE user_id=? AND read_at IS NULL', now, req.user.id);
+  res.json({ ok: true });
+});
+
+// ---- rocks
+const getRocks = (ws) => JSON.parse(db.get('SELECT data FROM rocks WHERE workspace_id=?', ws)?.data || '[]');
+const putRocks = (ws, r) => db.run('INSERT INTO rocks(workspace_id,data) VALUES(?,?) ON CONFLICT(workspace_id) DO UPDATE SET data=excluded.data', ws, JSON.stringify(r));
+app.get('/api/rocks', (req, res) => res.json(getRocks(req.ws)));
+app.put('/api/rocks', wrap(async (req, res) => {
+  if (!can.review(req.user)) throw bad(403, 'Only a manager or the admin can set Rocks.');
+  const r = (req.body || []).slice(0, 7).map(k => ({ title: k.title || '', owner: k.owner || req.user.name, due: k.due || '', status: k.status || 'Not started', notes: k.notes || '' }));
+  putRocks(req.ws, r); db.audit(req.ws, 'rocks', 'rocks', { n: r.length }, req.user.name); res.json(r);
+}));
+app.post('/api/rocks/update', wrap(async (req, res) => {
+  const rocks = getRocks(req.ws), { rock, status, notes } = req.body;
+  const i = Number.isInteger(+rock) && +rock > 0 ? +rock - 1 : rocks.findIndex(r => r.title.toLowerCase().includes(String(rock).toLowerCase()));
+  if (i < 0 || !rocks[i]) throw bad(404, 'Rock not found');
+  if (status) rocks[i].status = status; if (notes) rocks[i].notes = notes;
+  putRocks(req.ws, rocks); db.audit(req.ws, 'rock-update', String(i + 1), { status, notes }, req.user.name); res.json(rocks[i]);
+}));
+
+// ---- month-end sign-off (CEO)
+app.post('/api/signoff', auth.require('signOff'), wrap(async (req, res) => {
+  const month = String(req.body.month || '');
+  if (!/^\d{4}-\d{2}$/.test(month)) throw bad(400, 'Month must look like 2026-11');
+  const ids = scopeIds(req), money = db.listEntries(req.ws).filter(e => MONEY.has(e.kind) && e.date.startsWith(month) && ids.has(e.ownerId));
+  const open = money.filter(e => e.state === 'submitted'), unreviewed = money.filter(e => e.needsReview && !e.reviewed);
+  if ((open.length || unreviewed.length) && !req.body.force) throw bad(409, `${open.length} record(s) not yet approved and ${unreviewed.length} flagged record(s) not yet reviewed.`, { open: open.length, unreviewed: unreviewed.length });
+  const already = monthLocked(req.ws, req.user.id, month + '-01');   // V0.18: once is enough (the admin may still sign off for everyone)
+  if (already && (!isAdmin(req.user) || ['', '*'].includes(already.org))) throw bad(409, 'This month is already signed off. Reopen it first to sign it off again.', { signedOff: true });
+  // V0.18 (review 5): one total per currency; "total" is the Fiji dollar total (all of it, when everything is in Fiji dollars)
+  const totals = byCurrency(money), summary = { month, records: money.length, total: totals.FJD || 0, totals, totalText: sayTotals(totals), notApproved: open.length, forced: !!req.body.force };
+  const at = new Date().toISOString(), id = crypto.randomUUID();
+  const hash = crypto.createHash('sha256').update(JSON.stringify([id, month, req.user.id, at, summary, money.map(e => [e.id, e.amount, e.state])])).digest('hex');
+  db.run('INSERT INTO signoffs(id,workspace_id,month,by_user,at,summary,hash,org) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, month, req.user.name, at, JSON.stringify(summary), hash, isAdmin(req.user) ? '*' : (req.user.org || ''));
+  db.audit(req.ws, 'signoff', id, summary, req.user.name); res.json({ id, at, summary, hash });
+}));
+// V0.18 (review 6): reopen a signed-off month, with a reason. It then needs signing off again.
+app.post('/api/signoff/reopen', auth.require('signOff'), wrap(async (req, res) => {
+  const month = String(req.body.month || ''), reason = String(req.body.reason || '').trim().slice(0, 300);
+  if (!/^\d{4}-\d{2}$/.test(month)) throw bad(400, 'Month must look like 2026-11');
+  if (!reason) throw bad(400, 'Say why the month is being reopened.');
+  const rows = db.all("SELECT * FROM signoffs WHERE workspace_id=? AND month=? AND reopened_at IS NULL", req.ws, month).filter(s => isAdmin(req.user) || s.org === (req.user.org || '') || (s.org === '' ));
+  if (!rows.length) throw bad(404, 'That month is not signed off.');
+  if (!isAdmin(req.user) && rows.some(s => s.org === '*')) throw bad(403, 'The admin signed off this month for everyone, so only the admin can reopen it.');
+  const at = new Date().toISOString();
+  for (const s of rows) db.run('UPDATE signoffs SET reopened_at=?, reopened_by=?, reopen_reason=? WHERE id=?', at, req.user.name, reason, s.id);
+  db.audit(req.ws, 'signoff-reopen', month, { reason, signoffs: rows.map(s => s.id) }, req.user.name);
+  res.json({ ok: true, month, reopened: rows.length });
+}));
+app.get('/api/signoffs', auth.require('review'), (req, res) => res.json(db.all('SELECT * FROM signoffs WHERE workspace_id=? ORDER BY at DESC', req.ws).map(s => ({ ...s, summary: JSON.parse(s.summary) }))));
+app.get('/api/audit', auth.require('adminOnly'), (req, res) => res.json({ intact: db.auditIntact(req.ws), records: db.all('SELECT at,action,ref,detail,who FROM audit WHERE workspace_id=? ORDER BY seq DESC LIMIT 200', req.ws) }));
+
+// ================= export: one workbook per person =================
+app.get('/api/export', wrap(async (req, res) => {
+  const ownerId = can.seeAll(req.user) && req.query.user ? req.query.user : req.user.id;
+  const owner = db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', ownerId, req.ws);
+  if (!owner || !inScope(req, owner.id)) throw bad(404, 'No such user');
+  const S = db.getSettings(req.ws), entries = db.listEntries(req.ws, { ownerId }), receipts = {};
+  for (const e of entries) if (e.receiptId) receipts[e.receiptId] = db.getReceipt(req.ws, e.receiptId);
+  const tmp = path.join(DATA, `export-${Date.now()}`); fs.mkdirSync(tmp, { recursive: true });
+  const payload = path.join(tmp, 'payload.json'), out = path.join(tmp, 'out.xlsx');
+  const org = db.get('SELECT name FROM workspaces WHERE id=?', req.ws).name;
+  fs.writeFileSync(payload, JSON.stringify({ settings: { ...S, employee: owner.name, title: owner.title, organisation: org }, entries, rocks: getRocks(req.ws), receipts }));
+  const args = ['-I', path.join(__dirname, 'export', 'export_xlsx.py'), path.join(__dirname, 'template', 'MPL_template.xlsx'), payload, out];
+  let lastErr = null;
+  for (const py of [process.env.PYTHON, 'python3', 'python', 'py'].filter(Boolean)) {   // Windows calls it "python" or "py"
+    try { await new Promise((ok, no) => execFile(py, args, (err, _so, se) => (err ? no(Object.assign(new Error(se || err.message), { code: err.code })) : ok()))); lastErr = null; break; }
+    catch (e) { lastErr = e; if (e.code !== 'ENOENT') break; }
+  }
+  if (lastErr) throw bad(500, lastErr.code === 'ENOENT' ? 'Python was not found. Install Python 3 and run: pip install openpyxl' : lastErr.message);
+  db.audit(req.ws, 'export', ownerId, {}, req.user.name);
+  res.download(out, `MPL_Schedule_Timesheet_Reimbursement_${owner.name.replace(/\s+/g, '_')}.xlsx`, () => fs.rmSync(tmp, { recursive: true, force: true }));
+}));
+
+// ================= agent (off by default: every person starts at autonomy 0) =================
+// Levels: 0 off | 1 asks questions and looks things up | 2 also remembers habits | 3 also sends reminders.
+// The agent can only PROPOSE a record. It is saved by /agent/confirm after the person says yes.
+const agentTools = makeTools({ db, clean, reverify, refreshFlags, todayStr, readbackEn });
+function agentModel() {
+  if (process.env.MOCK === '1') return mockModel();
+  const c = roleConfig('parse');
+  if (!c.apiKey) throw bad(503, 'The assistant is not configured (no model key).');
+  return c.provider === 'claude' ? claudeModel(c) : openaiModel(c);
+}
+function loadSession(req) {
+  if (req.body.sessionId) {
+    const r = db.get('SELECT * FROM agent_sessions WHERE id=? AND user_id=?', String(req.body.sessionId), req.user.id);
+    if (!r) throw bad(404, 'No such conversation');
+    return { id: r.id, messages: JSON.parse(r.messages), state: JSON.parse(r.state), fresh: false };
+  }
+  return { id: crypto.randomUUID(), messages: [], state: {}, fresh: true };
+}
+const saveSession = (ws, user, s) => db.run('INSERT INTO agent_sessions(id,workspace_id,user_id,messages,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET messages=excluded.messages,state=excluded.state,updated_at=excluded.updated_at',
+  s.id, ws, user.id, JSON.stringify(s.messages), JSON.stringify(s.state), new Date().toISOString(), new Date().toISOString());
+const pending = (s) => (s.state.proposals || []).filter(p => p.status === 'pending');
+
+async function agentTurn(req, text, extra = {}) {
+  const level = Number(req.user.autonomy || 0);
+  if (level < 1) throw bad(403, 'The assistant is switched off for you. Ask an administrator to turn it on.');
+  const day = todayStr(), used = db.get('SELECT turns FROM agent_usage WHERE user_id=? AND day=?', req.user.id, day)?.turns || 0;
+  if (used >= LIMITS.dailyTurns) throw bad(429, 'Daily limit for the assistant reached. You can still use the normal forms.');
+  const model = agentModel();
+  const s = loadSession(req);
+  for (const p of s.state.proposals || []) if (p.status === 'pending') p.status = 'superseded';   // a new message replaces anything not yet confirmed
+  s.state.question = null; if (extra.receiptId) s.state.receiptId = extra.receiptId; if (extra.voiceId) s.state.voiceId = extra.voiceId;
+  s.messages.push({ role: 'user', text });
+  const lang = langOf(req), today = todayStr(), S = db.getSettings(req.ws);
+  const ctx = { user: req.user, sessionId: s.id, state: s.state };
+  const out = await runAgent({ model, tools: agentTools, level, ctx, messages: s.messages, audit: (a, d) => db.audit(req.ws, a, s.id, d, req.user.name),
+    system: SYSTEM({ name: req.user.name.split(' ')[0], org: S.organisation || process.env.ORGANISATION || 'the company', langName: LANGS[lang], today, weekday: new Date(today + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' }) }) });
+  db.run('INSERT INTO agent_usage(user_id,day,turns,steps) VALUES(?,?,1,?) ON CONFLICT(user_id,day) DO UPDATE SET turns=turns+1, steps=steps+excluded.steps', req.user.id, day, out.steps);
+  db.audit(req.ws, 'agent-turn', s.id, { steps: out.steps, calls: out.calls, log: out.log }, req.user.name);
+  const props = pending(s), q = s.state.question;
+  // What is spoken: a question wins; for English a proposal is always read back from the template (never from the model's own words).
+  let say = out.text;
+  if (q) say = q.text;
+  else if (props.length && lang === 'en') say = props.map(p => p.readbackEn).join(' ').replace(/(\s*Is that right\?)+$/, '') + ' Is that right?';
+  else if (!say) say = props.length ? 'Is that right?' : 'Sorry, I did not get that. Please try again.';
+  saveSession(req.ws, req.user, s);
+  return { sessionId: s.id, say, question: q || null, proposals: props.map(p => ({ id: p.id, record: p.record, readbackEn: p.readbackEn, flags: p.flags.map(f => f.msg || f) })), steps: out.steps, transcript: text };
+}
+app.post('/api/agent/turn', wrap(async (req, res) => {
+  const text = String(req.body.text || '').trim(); if (!text) throw bad(400, 'Empty message');
+  res.json(await agentTurn(req, text.slice(0, 1000), { receiptId: req.body.receiptId }));
+}));
+app.post('/api/agent/voice-turn', upload.single('audio'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'No audio');
+  if (Number(req.user.autonomy || 0) < 1) throw bad(403, 'The assistant is switched off for you. Ask an administrator to turn it on.');
+  const lang = langOf(req), id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
+  fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) });
+  db.putVoice({ id, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: t.text, createdAt: new Date().toISOString() });
+  db.audit(req.ws, 'voice-note', id, { bytes: req.file.size, lang, via: 'agent' }, req.user.name);
+  if (!t.text) return res.json({ sessionId: req.body.sessionId || null, say: 'I could not hear anything. Please try again.', question: null, proposals: [], transcript: '' });
+  res.json(await agentTurn(req, (t.text + (req.body.context ? ` (${String(req.body.context).slice(0, 400)})` : '')).slice(0, 1200), { voiceId: id, receiptId: req.body.receiptId }));
+}));
+// The only way an agent proposal becomes a record: the person's own yes, with their own sign-in.
+app.post('/api/agent/confirm', wrap(async (req, res) => {
+  const r = db.get('SELECT * FROM agent_sessions WHERE id=? AND user_id=?', String(req.body.sessionId || ''), req.user.id);
+  if (!r) throw bad(404, 'No such conversation');
+  const s = { id: r.id, messages: JSON.parse(r.messages), state: JSON.parse(r.state) };
+  const p = (s.state.proposals || []).find(x => x.id === req.body.proposalId);
+  if (!p) throw bad(404, 'No such proposal');
+  if (p.status === 'saved') return res.json({ saved: true, entry: decorate(db.getEntryByClientId(req.ws, p.id)), duplicate: true });
+  if (p.status !== 'pending') throw bad(409, 'That proposal is no longer open.');
+  if (req.body.answer !== 'yes') { p.status = 'dismissed'; saveSession(req.ws, req.user, s); db.audit(req.ws, 'agent-proposal-dismissed', p.id, {}, req.user.name); return res.json({ saved: false }); }
+  const entry = createEntry(req.ws, req.user, { ...p.record, kind: p.record.kind, receiptId: p.receiptId, voiceId: p.voiceId, clientId: p.id, via: 'agent' });
+  p.status = 'saved'; saveSession(req.ws, req.user, s);
+  res.json({ saved: true, entry });
+}));
+app.get('/api/agent/memory', (req, res) => res.json(db.all('SELECT id,key,value,created_at FROM memories WHERE user_id=? ORDER BY key', req.user.id)));
+app.delete('/api/agent/memory/:id', (req, res) => { db.run('DELETE FROM memories WHERE id=? AND user_id=?', req.params.id, req.user.id); db.audit(req.ws, 'memory-forget', req.params.id, {}, req.user.name); res.json({ ok: true }); });
+app.delete('/api/agent/memory', (req, res) => { db.run('DELETE FROM memories WHERE user_id=?', req.user.id); db.audit(req.ws, 'memory-forget-all', req.user.id, {}, req.user.name); res.json({ ok: true }); });
+app.post('/api/agent/nudges/run', auth.require('manageUsers'), (req, res) => res.json({ made: runNudges(db, req.body.now ? new Date(req.body.now) : new Date()) }));
+if (!process.env.NO_NUDGES) setInterval(() => { try { runNudges(db); } catch (e) { console.error('nudges:', e.message); } }, 15 * 60 * 1000).unref();
+
+const PORT = process.env.PORT || 3000;
+// ================= V1.0: clock in and out =================
+const nowLocal = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const dayEvents = (ws, userId, day) => db.all('SELECT id, kind, local, at, by_user AS byUser, note FROM clock_events WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day);
+const shiftsFor = (ws, userId, day) => db.listEntries(ws, { ownerId: userId, kind: 'event' }).filter(e => e.date === day && e.category === 'Shift').map(e => ({ start: e.start, end: e.end, title: e.title, id: e.id }));
+// V0.20.1: the place goes in front of the words ("Kitchen: made the bread") everywhere the note is shown or exported
+const workNotes = (ws, userId, day) => db.all('SELECT text, at, place FROM clock_notes WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day).map(n => ({ text: withPlace(n.text, n.place), at: n.at, place: n.place || null }));
+const clockSummary = (ws, userId, day) => ({ ...summarise(dayEvents(ws, userId, day), shiftsFor(ws, userId, day), day === todayStr() ? nowLocal() : null, db.getSettings(ws)), notes: workNotes(ws, userId, day) });
+app.get('/api/clock', (req, res) => {
+  const day = todayStr(), sm = clockSummary(req.ws, req.user.id, day);
+  res.json({ day, now: nowLocal(), ...sm, next: allowedNext(sm.events) });
+});
+app.post('/api/clock', wrap(async (req, res) => {
+  const kind = String(req.body.kind || ''); if (!CLOCK_KINDS.includes(kind)) throw bad(400, 'Unknown clock action');
+  const day = todayStr(), events = dayEvents(req.ws, req.user.id, day);
+  if (!allowedNext(events).includes(kind)) throw bad(409, { in: 'You are already clocked in.', break_start: 'Clock in first.', break_end: 'You are not on a break.', out: 'You are not clocked in.' }[kind] || 'Not allowed now.');
+  const local = nowLocal();
+  db.run('INSERT INTO clock_events(id,workspace_id,user_id,day,kind,at,local,by_user) VALUES(?,?,?,?,?,?,?,?)', crypto.randomUUID(), req.ws, req.user.id, day, kind, new Date().toISOString(), local, req.user.name);
+  db.audit(req.ws, 'clock-' + kind, req.user.id, { day, local }, req.user.name);
+  const sm = clockSummary(req.ws, req.user.id, day);
+  res.json({ day, now: local, ...sm, next: allowedNext(sm.events), said: `${CLOCK_LABEL[kind]} at ${local}.`, askWork: kind === 'out' || kind === 'break_start' });
+}));
+// Manager view: everyone's status today (or another day), hours against the schedule, and anything to look at.
+app.get('/api/clock/team', auth.require('review'), (req, res) => {
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.day || '') ? req.query.day : todayStr();
+  const ids = scopeIds(req);
+  const people = db.all('SELECT id,name,title,org,profile FROM users WHERE workspace_id=? AND active=1 ORDER BY name', req.ws).filter(u => ids.has(u.id)).map(u => {
+    const sm = clockSummary(req.ws, u.id, day); return { id: u.id, name: u.name, title: u.title, org: u.org, ...sm, worked: fmtHours(sm.workedMinutes), openTodos: db.get("SELECT COUNT(*) n FROM todos WHERE user_id=? AND status='open'", u.id).n };
+  }).filter(p => p.events.length || p.shift);
+  res.json({ day, now: day === todayStr() ? nowLocal() : null, people });
+});
+// A manager puts a shift on someone's schedule (a "Shift" event owned by that person).
+app.post('/api/shifts', wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, req.body.userId || req.user.id); if (!u) throw bad(404, 'No such person');
+  if (u.id !== req.user.id && !(can.review(req.user) && inScope(req, u.id))) throw bad(403, 'Only a manager can set someone else\'s shifts.');   // V1.1: anyone can set their own schedule
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(req.body.date || '') || !/^\d{2}:\d{2}$/.test(req.body.start || '') || !/^\d{2}:\d{2}$/.test(req.body.end || '')) throw bad(400, 'Give a date, a start and an end time.');
+  if (req.body.end <= req.body.start) throw bad(400, 'The shift must end after it starts.');
+  const e = createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: req.body.date, start: req.body.start, end: req.body.end, break_start: req.body.break_start, break_min: req.body.break_min, title: req.body.title || 'Shift', category: 'Shift', via: 'shift' });
+  if (u.id !== req.user.id) { const s2 = db.getEntry(req.ws, e.id); s2.confirmed = { by: req.user.name, at: new Date().toISOString() }; db.saveEntry(s2); e.confirmed = s2.confirmed; }   // V0.18: a manager's shift is confirmed, as a manager's change is
+  db.audit(req.ws, 'shift-add', e.id, { for: u.name, date: req.body.date, start: req.body.start, end: req.body.end }, req.user.name);
+  res.json(e);
+}));
+// V0.13.2: many shifts at once (the list from "every weekday in December, 9 to 2", checked by the person). A day that already has
+// the same shift is skipped, so saving twice does not double up.
+app.post('/api/shifts/bulk', wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, req.body.userId || req.user.id); if (!u) throw bad(404, 'No such person');
+  if (u.id !== req.user.id && !(can.review(req.user) && inScope(req, u.id))) throw bad(403, 'Only a manager can set someone else\'s shifts.');
+  const { start, end } = req.body, days = [...new Set(Array.isArray(req.body.days) ? req.body.days : [])].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  if (!days.length || days.length > 62) throw bad(400, 'Pick between 1 and 62 days.');
+  if (!/^\d{2}:\d{2}$/.test(start || '') || !/^\d{2}:\d{2}$/.test(end || '') || end <= start) throw bad(400, 'Give a start and an end time; the shift must end after it starts.');
+  const have = new Set(db.listEntries(req.ws, { ownerId: u.id, kind: 'event' }).filter(e => e.category === 'Shift').map(e => `${e.date} ${e.start} ${e.end}`));
+  let added = 0, skipped = 0;
+  for (const d of days) {
+    if (have.has(`${d} ${start} ${end}`)) { skipped++; continue; }
+    createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: d, start, end, title: 'Shift', category: 'Shift', via: 'shift' }); added++;
+  }
+  db.audit(req.ws, 'shift-add-many', null, { for: u.name, from: days[0], to: days[days.length - 1], start, end, added, skipped }, req.user.name);
+  res.json({ added, skipped });
+}));
+// Timesheet as CSV: one row per person per day, for the wages and time record.
+app.get('/api/clock/timesheet.csv', auth.require('review'), (req, res) => {
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(req.query.from || '') ? req.query.from : todayStr().slice(0, 8) + '01', to = /^\d{4}-\d{2}-\d{2}$/.test(req.query.to || '') ? req.query.to : todayStr();
+  const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`, rows = [['Date', 'Name', 'Shift start', 'Shift end', 'First in', 'Last out', 'Break (min)', 'Worked (h:mm)', 'Worked (decimal h)', 'Work done', 'Flags']];
+  const ids = scopeIds(req), days = db.all('SELECT DISTINCT user_id, day FROM clock_events WHERE workspace_id=? AND day BETWEEN ? AND ? ORDER BY day', req.ws, from, to).filter(d => ids.has(d.user_id));
+  for (const { user_id, day } of days) {
+    const u = db.get('SELECT name FROM users WHERE id=?', user_id), sm = clockSummary(req.ws, user_id, day);
+    rows.push([day, u?.name, sm.shift?.start, sm.shift?.end, sm.firstIn, sm.lastOut, sm.breakMinutes, fmtHours(sm.workedMinutes), (sm.workedMinutes / 60).toFixed(2), sm.notes.map(n => n.text).join(' / '), sm.flags.map(f => f.msg).join(' ')]);
+  }
+  db.audit(req.ws, 'timesheet-export', null, { from, to }, req.user.name);
+  res.setHeader('content-type', 'text/csv; charset=utf-8'); res.setHeader('content-disposition', `attachment; filename="SaDina_timesheet_${from}_to_${to}.csv"`);
+  res.send('﻿' + rows.map(r => r.map(q).join(',')).join('\r\n'));
+});
+
+// V1.1: "What did you do with the time?" A short note on the day's work, typed or spoken, saved with the timesheet.
+// V0.20.1 (review 0.20): the question is "Tell me about your shift." Where they worked is read from it; when it is not there,
+// the answer says askPlace, and the app asks "Where were you working?" (answered with /clock/note/:id/place).
+app.post('/api/clock/note', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim(), voiceId = null;
+  // V0.12.2: a note spoken on the Notes page and checked in the box comes with the id of its kept recording
+  if (!req.file && req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id)) voiceId = String(req.body.voiceId);
+  if (req.file) {
+    const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text;
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+  }
+  if (!text) throw bad(400, 'Say or type what you worked on.');
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') ? req.body.day : todayStr();
+  const place = String(req.body.place || '').trim().slice(0, 60) || readPlace(text) || await placeFromModel(text) || '', id = crypto.randomUUID();
+  db.run('INSERT INTO clock_notes(id,workspace_id,user_id,day,text,at,voice_id,place) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, text.slice(0, 1000), new Date().toISOString(), voiceId, place);
+  db.audit(req.ws, 'work-note', req.user.id, { day, chars: text.length, voice: !!voiceId, place: place || null }, req.user.name);
+  res.json({ ok: true, id, text, day, place: place || null, askPlace: !place });
+}));
+// V0.20.1: the answer to "Where were you working?", said or typed. The person's own note only.
+app.post('/api/clock/note/:id/place', upload.single('audio'), wrap(async (req, res) => {
+  const n = db.get('SELECT * FROM clock_notes WHERE id=? AND workspace_id=? AND user_id=?', String(req.params.id), req.ws, req.user.id); if (!n) throw bad(404, 'No such note');
+  let text = String(req.body.text || '').trim();
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  const place = (placeFromAnswer(text) || '').slice(0, 60);
+  if (!place) return res.json({ ok: false, transcript: text, place: null });
+  db.run('UPDATE clock_notes SET place=? WHERE id=?', place, n.id);
+  db.audit(req.ws, 'work-note-place', req.user.id, { day: n.day, place }, req.user.name);
+  res.json({ ok: true, transcript: text, place, text: withPlace(n.text, place) });
+}));
+// V1.1: my own timesheet and schedule: the last 14 days and the next 14.
+app.get('/api/clock/mine', (req, res) => {
+  const today = todayStr(), days = [], ahead = [];
+  // V0.13.1: the Week and Month views ask for their own days (from/to, at most 62 days, nothing after today). Otherwise the last 14 days.
+  const okDay = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x || ''), from = okDay(req.query.from) ? req.query.from : '', to = okDay(req.query.to) ? (req.query.to < today ? req.query.to : today) : '';
+  if (from && to && from <= to) { for (let d = new Date(to + 'T12:00:00'), n = 0; n < 62; n++, d.setDate(d.getDate() - 1)) { const x = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; if (x < from) break; days.unshift(x); } }
+  else if (!from) for (let i = 13; i >= 0; i--) { const d = new Date(today + 'T12:00:00'); d.setDate(d.getDate() - i); days.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`); }   // local dates, not UTC
+  const past = days.map(day => ({ day, ...clockSummary(req.ws, req.user.id, day) })).filter(d => d.events.length || d.shift).reverse();
+  const shifts = db.listEntries(req.ws, { ownerId: req.user.id, kind: 'event' }).filter(e => e.category === 'Shift' && e.date >= today).sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start)).slice(0, 20).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end }));
+  // V0.13: hours asked for and waiting for a manager, and the total for the 14 days
+  const asks = days.length ? db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status IN ('open','declined') AND day>=? ORDER BY created_at", req.ws, req.user.id, days[0]) : [];
+  for (const r of asks) if (!past.some(d => d.day === r.day) && (!days.length || r.day <= days[days.length - 1])) past.push({ day: r.day, ...clockSummary(req.ws, req.user.id, r.day) });
+  past.sort((a, b) => b.day.localeCompare(a.day));
+  const total = past.reduce((n, d) => n + (d.workedMinutes || 0), 0);
+  res.json({ today, totalWorked: fmtHours(total), totalHours: Math.round(total / 60 * 100) / 100,
+    past: past.map(d => ({ day: d.day, firstIn: d.firstIn, lastOut: d.lastOut, worked: fmtHours(d.workedMinutes), minutes: d.workedMinutes || 0, shift: d.shift, notes: d.notes, flags: d.flags,
+      changed: d.events.filter(e => e.note).map(e => `${CLOCK_LABEL[e.kind]} ${e.local}: ${e.note}`), ask: (() => { const r = asks.filter(x => x.day === d.day).pop(); return r ? reqOut(r) : null; })() })), shifts });
+});
+
+// ================= V1.1: team chat. One room for the whole team, plus one-to-one messages. =================
+// A message is typed or spoken. Spoken ones are transcribed so readers see text, and the recording is kept so anyone can play it.
+// V0.12: like WhatsApp. "team" is your organisation's group (Matanataki, Naivuatolu Cafe, ...); one-to-one works with anyone, across organisations.
+// V0.14: groups, like WhatsApp. Anyone can make one, give it a name and add people (from any organisation); any member can add
+// more people, rename it or leave. A group's thread id is "g:<id>". Groups have no read ticks (like the team group).
+const isGroup = (t) => /^g:[\w-]+$/.test(String(t || ''));
+const gid = (t) => String(t).slice(2);
+const memberOf = (uid, groupId) => !!db.get('SELECT 1 FROM chat_members WHERE group_id=? AND user_id=?', groupId, uid);
+const myGroups = (req) => db.all('SELECT g.* FROM chat_groups g JOIN chat_members m ON m.group_id=g.id WHERE g.workspace_id=? AND m.user_id=? ORDER BY g.created_at', req.ws, req.user.id);
+const groupMembers = (groupId) => db.all('SELECT u.id, u.name, u.first_name AS firstName, u.photo AS photoV, u.profile FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.first_name, u.name', groupId);
+const chatWhere = (me, thread, org) => thread === 'team' ? ['to_id IS NULL AND group_id IS NULL AND org=?', [org || '']] : isGroup(thread) ? ['group_id=?', [gid(thread)]] : ['((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))', [me, thread, thread, me]];
+const chatThreadOk = (req, thread) => thread === 'team' || (isGroup(thread) ? memberOf(req.user.id, gid(thread)) : (thread !== req.user.id && db.get('SELECT 1 FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, thread)));
+const lastRead = (uid, thread) => db.get('SELECT last_at FROM chat_reads WHERE user_id=? AND thread=?', uid, thread)?.last_at || '';
+const markRead = (uid, thread, at) => db.run('INSERT INTO chat_reads(user_id,thread,last_at) VALUES(?,?,?) ON CONFLICT(user_id,thread) DO UPDATE SET last_at=MAX(last_at, excluded.last_at)', uid, thread, at || new Date().toISOString());
+const LANG_NAME = { en: 'English', fj: 'Vakaviti', hif: 'Fiji Hindi', rtm: 'Rotuman' };
+// V0.20.2: my own settings for a chat (the '...' menu). Clear and Delete hide messages for me only; nothing is erased from the records.
+const NO_PREFS = { archived: 0, pinned: 0, muted: 0, marked: 0, cleared_at: '', deleted: 0 };
+const prefsOf = (uid, thread) => db.get('SELECT * FROM chat_prefs WHERE user_id=? AND thread=?', uid, thread) || { ...NO_PREFS };
+const allPrefs = (uid) => Object.fromEntries(db.all('SELECT * FROM chat_prefs WHERE user_id=?', uid).map(p => [p.thread, p]));
+function setPrefs(uid, thread, ch) {
+  const p = { ...prefsOf(uid, thread), ...ch };
+  db.run('INSERT INTO chat_prefs(user_id,thread,archived,pinned,muted,marked,cleared_at,deleted) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,thread) DO UPDATE SET archived=excluded.archived,pinned=excluded.pinned,muted=excluded.muted,marked=excluded.marked,cleared_at=excluded.cleared_at,deleted=excluded.deleted',
+    uid, thread, p.archived ? 1 : 0, p.pinned ? 1 : 0, p.muted ? 1 : 0, p.marked ? 1 : 0, p.cleared_at || '', p.deleted ? 1 : 0);
+  return p;
+}
+// V0.20 (review 25): reactions like WhatsApp (one each: thumbs up, thumbs down, heart, laughing, smile), and a message a manager deleted
+const REACTIONS = ['👍', '👎', '❤️', '😂', '🙂'];
+const reactOut = (m, me) => { let r = {}; try { r = JSON.parse(m.reactions || '{}'); } catch {} return REACTIONS.filter(e => r[e]?.length).map(e => ({ e, n: r[e].length, mine: r[e].includes(me) })); };
+const chatOut = (m, me, names) => m.deleted_at
+  ? { id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: '', deleted: true, deletedBy: m.deleted_by || 'a manager', at: m.at, mine: m.from_id === me, reactions: [] }
+  : ({ id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: m.text, voiceId: m.voice_id, at: m.at, mine: m.from_id === me, reactions: reactOut(m, me),
+  ...(m.kind ? { kind: m.kind } : {}), ...(m.original ? { original: m.original, translatedFrom: LANG_NAME[m.from_lang] || m.from_lang || '' } : {}) });
+// V0.13 (review notes 17 and 20): like WhatsApp, a one-to-one message I sent shows "read" once the other person has opened it.
+const withRead = (out, thread) => { if (thread === 'team' || isGroup(thread)) return out; const seen = lastRead(thread, out.find(m => m.mine)?.fromId || ''); return out.map(m => m.mine ? { ...m, read: !!seen && m.at <= seen } : m); };
+const chatNames = (ws) => Object.fromEntries(db.all('SELECT id,name FROM users WHERE workspace_id=?', ws).map(u => [u.id, u.name]));
+function chatUnread(req) {
+  const me = req.user.id, out = [], groups = myGroups(req).map(g => g.id);
+  const gq = groups.length ? ` OR group_id IN (${groups.map(() => '?').join(',')})` : '';
+  for (const m of db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND from_id<>? AND kind<>'system' AND ((to_id IS NULL AND group_id IS NULL AND org=?) OR to_id=?${gq}) ORDER BY at`, req.ws, me, req.user.org || '', me, ...groups)) {
+    const thread = m.group_id ? 'g:' + m.group_id : m.to_id ? m.from_id : 'team', pf = prefsOf(me, thread);
+    if (m.at > lastRead(me, thread) && m.at > (pf.cleared_at || '')) out.push({ ...m, thread, quiet: !!(pf.muted || pf.archived) });
+  }
+  return out;
+}
+function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '' }) {
+  const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind };
+  db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind);
+  markRead(req.user.id, thread, m.at);
+  if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
+  return m;
+}
+app.get('/api/chat/threads', (req, res) => {
+  const me = req.user.id, names = chatNames(req.ws), unread = chatUnread(req), P = allPrefs(me);
+  const count = (t) => unread.filter(m => m.thread === t).length;
+  const last = (t) => { const [w, a] = chatWhere(me, t, req.user.org); const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 1`, req.ws, ...a, P[t]?.cleared_at || ''); return m ? chatOut(m, me, names) : null; };
+  const people = db.all('SELECT id,name,title,profile,org,photo FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
+    .map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.org || '', voice: u.profile === 'voice', photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));
+  const groups = myGroups(req).map(g => { const t = 'g:' + g.id, mem = groupMembers(g.id); return { id: t, group: true, name: g.name, members: mem.map(x => ({ id: x.id, name: x.name })), last: last(t), unread: count(t), at: g.created_at }; });
+  // V0.20.2: my settings on each chat. Pinned first; archived ones in their own list; a deleted chat comes back with its next message;
+  // muted and archived chats are left out of the total (no badge, not read out on the voice screens).
+  const team = { id: 'team', name: `${req.user.org || 'Team'} group`, last: last('team'), unread: count('team') };
+  const all = [team, ...[...groups, ...people].sort((a, b) => (b.last?.at || b.at || '').localeCompare(a.last?.at || a.at || '') || a.name.localeCompare(b.name))]
+    .map(t => { const p = P[t.id] || NO_PREFS; return { ...t, pinned: !!p.pinned, muted: !!p.muted, archived: !!p.archived, markedUnread: !!p.marked, deleted: !!p.deleted && !t.last }; })
+    .filter(t => !t.deleted);
+  const threads = [...all.filter(t => t.pinned && !t.archived), ...all.filter(t => !t.pinned && !t.archived)];
+  res.json({ unread: unread.filter(m => !m.quiet).length, org: req.user.org || '', threads, archived: all.filter(t => t.archived),
+    contacts: people.map(({ last, unread, ...p }) => p) });   // everyone, for New chat, even a chat I deleted or archived
+});
+app.get('/api/chat/unread', (req, res) => { const names = chatNames(req.ws); res.json(chatUnread(req).filter(m => !m.quiet).map(m => ({ ...chatOut(m, req.user.id, names), thread: m.thread }))); });
+app.post('/api/chat/read', (req, res) => {
+  const thread = String(req.body.thread || ''); if (!chatThreadOk(req, thread)) throw bad(404, 'No such conversation');
+  markRead(req.user.id, thread, req.body.at); res.json({ ok: true });
+});
+// V0.20.2: the '...' (More) menu on a chat, like WhatsApp. All of it is for me only.
+//   pin / mute / archive / mark as unread: POST /chat/:thread/prefs { pinned, muted, archived, unread } (any of them)
+//   Clear chat: POST /chat/:thread/clear      (the messages so far are hidden for me; new ones show)
+//   Delete chat: DELETE /chat/:thread         (cleared and gone from my list until a new message; in a group I leave it too;
+//                                              the team chat can be cleared, not deleted, as everyone in the organisation is in it)
+const chatParam = (req) => { const t = String(req.params.thread || ''); if (!chatThreadOk(req, t)) throw bad(404, 'No such conversation'); return t; };
+app.post('/api/chat/:thread/prefs', wrap(async (req, res) => {
+  const t = chatParam(req), b = req.body || {}, ch = {};
+  if ('pinned' in b) { if (b.pinned && !prefsOf(req.user.id, t).pinned && db.get('SELECT COUNT(*) n FROM chat_prefs WHERE user_id=? AND pinned=1', req.user.id).n >= 3) throw bad(400, 'You can pin up to 3 chats. Unpin one first.'); ch.pinned = !!b.pinned; }
+  if ('muted' in b) ch.muted = !!b.muted;
+  if ('archived' in b) { ch.archived = !!b.archived; if (ch.archived) ch.pinned = false; }
+  if ('unread' in b) { ch.marked = !!b.unread; if (!b.unread) markRead(req.user.id, t); }
+  const p = setPrefs(req.user.id, t, ch);
+  res.json({ ok: true, pinned: !!p.pinned, muted: !!p.muted, archived: !!p.archived, markedUnread: !!p.marked });
+}));
+app.post('/api/chat/:thread/clear', wrap(async (req, res) => {
+  const t = chatParam(req), now = new Date().toISOString(); setPrefs(req.user.id, t, { cleared_at: now, marked: 0 }); markRead(req.user.id, t, now);
+  db.audit(req.ws, 'chat-clear', t, { for: 'self' }, req.user.name); res.json({ ok: true });
+}));
+app.delete('/api/chat/:thread', wrap(async (req, res) => {
+  const t = chatParam(req); if (t === 'team') throw bad(400, 'The team chat cannot be deleted. You can clear it.');
+  const now = new Date().toISOString();
+  if (isGroup(t)) { postChat(req, t, { text: `${firstOf(req.user.id)} left.`, kind: 'system' }); db.run('DELETE FROM chat_members WHERE group_id=? AND user_id=?', gid(t), req.user.id); }
+  setPrefs(req.user.id, t, { cleared_at: now, deleted: 1, pinned: 0, archived: 0, marked: 0 }); markRead(req.user.id, t, now);
+  db.audit(req.ws, 'chat-remove', t, { for: 'self', left: isGroup(t) }, req.user.name); res.json({ ok: true });
+}));
+// ---- groups
+const peopleIn = (req, ids) => [...new Set((Array.isArray(ids) ? ids : []).map(String))].filter(id => db.get('SELECT 1 FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, id));
+const firstOf = (id) => { const u = db.get('SELECT name, first_name FROM users WHERE id=?', id); return u ? u.first_name || splitName(u.name).first : 'Someone'; };
+const listNames = (a) => a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`;
+app.post('/api/chat/groups', wrap(async (req, res) => {
+  const name = String(req.body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+  if (!name) throw bad(400, 'Give the group a name.');
+  const add = peopleIn(req, req.body.members).filter(id => id !== req.user.id);
+  if (!add.length) throw bad(400, 'Pick at least one person for the group.');
+  const id = crypto.randomUUID(), now = new Date().toISOString();
+  db.run('INSERT INTO chat_groups(id,workspace_id,name,created_by,created_at) VALUES(?,?,?,?,?)', id, req.ws, name, req.user.id, now);
+  for (const u of [req.user.id, ...add]) db.run('INSERT OR IGNORE INTO chat_members(group_id,user_id,added_by,added_at) VALUES(?,?,?,?)', id, u, req.user.id, now);
+  postChat(req, 'g:' + id, { text: `${firstOf(req.user.id)} made the group "${name}" with ${listNames(add.map(firstOf))}.`, kind: 'system' });
+  db.audit(req.ws, 'group-create', id, { name, members: add.length + 1 }, req.user.name);
+  res.json({ id: 'g:' + id, name, members: groupMembers(id).map(x => ({ id: x.id, name: x.name })) });
+}));
+const groupOf = (req) => { const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g || !memberOf(req.user.id, g.id)) throw bad(404, 'No such group'); return g; };
+app.get('/api/chat/groups/:id', wrap(async (req, res) => { const g = groupOf(req); res.json({ id: 'g:' + g.id, name: g.name, createdBy: userName(g.created_by), members: groupMembers(g.id).map(x => ({ id: x.id, name: x.name, photoV: x.photoV || '', voice: x.profile === 'voice' })) }); }));
+app.patch('/api/chat/groups/:id', wrap(async (req, res) => {
+  const g = groupOf(req), name = String(req.body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60); if (!name) throw bad(400, 'Give the group a name.');
+  db.run('UPDATE chat_groups SET name=? WHERE id=?', name, g.id); postChat(req, 'g:' + g.id, { text: `${firstOf(req.user.id)} renamed the group "${name}".`, kind: 'system' });
+  db.audit(req.ws, 'group-rename', g.id, { from: g.name, to: name }, req.user.name); res.json({ ok: true, name });
+}));
+app.post('/api/chat/groups/:id/members', wrap(async (req, res) => {
+  const g = groupOf(req), add = peopleIn(req, req.body.add).filter(id => !memberOf(id, g.id)); if (!add.length) throw bad(400, 'Those people are already in the group.');
+  const now = new Date().toISOString(); for (const u of add) db.run('INSERT OR IGNORE INTO chat_members(group_id,user_id,added_by,added_at) VALUES(?,?,?,?)', g.id, u, req.user.id, now);
+  postChat(req, 'g:' + g.id, { text: `${firstOf(req.user.id)} added ${listNames(add.map(firstOf))}.`, kind: 'system' });
+  db.audit(req.ws, 'group-add', g.id, { added: add.length }, req.user.name); res.json({ ok: true, members: groupMembers(g.id).map(x => ({ id: x.id, name: x.name })) });
+}));
+app.post('/api/chat/groups/:id/leave', wrap(async (req, res) => {
+  const g = groupOf(req); postChat(req, 'g:' + g.id, { text: `${firstOf(req.user.id)} left.`, kind: 'system' });
+  db.run('DELETE FROM chat_members WHERE group_id=? AND user_id=?', g.id, req.user.id); db.audit(req.ws, 'group-leave', g.id, {}, req.user.name); res.json({ ok: true });
+}));
+// V0.20.1 (review 0.20): the admin deletes a whole group chat: every message and kept recording in it, then the group itself.
+// The admin need not be in the group (GET /chat/groups/all lists every group). The members are told, and it is in the audit log.
+app.get('/api/chat/groups-all', wrap(async (req, res) => {
+  if (req.user.role !== 'admin') throw bad(403, 'Only the admin can see every group.');
+  res.json(db.all('SELECT * FROM chat_groups WHERE workspace_id=? ORDER BY created_at DESC', req.ws).map(g => ({ id: 'g:' + g.id, name: g.name, createdBy: userName(g.created_by), createdAt: g.created_at,
+    members: groupMembers(g.id).map(x => x.name), messages: db.get("SELECT COUNT(*) n FROM chat_messages WHERE group_id=? AND COALESCE(kind,'')<>'system'", g.id)?.n || 0 })));
+}));
+app.delete('/api/chat/groups/:id', wrap(async (req, res) => {
+  if (req.user.role !== 'admin') throw bad(403, 'Only the admin can delete a group.');
+  const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g) throw bad(404, 'No such group');
+  const members = groupMembers(g.id), msgs = db.all('SELECT id, voice_id FROM chat_messages WHERE group_id=?', g.id);
+  for (const m of msgs) if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
+  db.run('DELETE FROM chat_messages WHERE group_id=?', g.id); db.run('DELETE FROM chat_members WHERE group_id=?', g.id);
+  db.run('DELETE FROM chat_reads WHERE thread=?', 'g:' + g.id); db.run('DELETE FROM chat_groups WHERE id=?', g.id);
+  for (const u of members) if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} deleted the group "${g.name}".`, 'chat');
+  db.audit(req.ws, 'group-delete', g.id, { name: g.name, members: members.length, messages: msgs.length }, req.user.name);
+  res.json({ ok: true, deleted: msgs.length });
+}));
+// V0.14: names said out loud ("Vakasa and Jodi") matched to people in SaDina, and nobody else. Speech recognition often gets
+// a name a little wrong ("Akasa" for "Vakasa"), so a close match counts, but only if it is clearly closer to one person than to anyone
+// else. The app reads the names back and nothing is saved until the person says yes.
+function lev(a, b) { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[a.length][b.length]; }
+// V0.17: names that sound alike count as close ("Izak", "Eisak", "Isack" are all Isaac)
+const soundKey = (k) => String(k || '').replace(/ph/g, 'f').replace(/ck|q|c/g, 'k').replace(/z/g, 's').replace(/(ee|ea|ie|ei|ey)/g, 'i').replace(/(ai|ay)/g, 'e').replace(/ou|oo/g, 'u').replace(/h(?=[^aeiou]|$)/g, '').replace(/^e(?=[^aeiou])/, 'i').replace(/(.)\1+/g, '$1');
+const nameDist = (a, b) => (a && b ? Math.min(lev(a, b), lev(soundKey(a), soundKey(b))) : 9);
+function matchPeople(text, people) {
+  const words = String(text || '').toLowerCase().replace(/[^\p{L}\s'-]/gu, ' ').split(/\s+/).filter(w => w && !/^(and|with|add|the|also|plus|me|myself|please|group|to|in|of|a|an|called|named|people|i|want|is|are|na|kei|vata|aur)$/.test(w));
+  const found = new Map(), unknown = [];
+  const keys = people.map(u => ({ u, first: nameKey(u.first_name || splitName(u.name).first), last: nameKey(u.last_name || splitName(u.name).last), full: nameKey(u.name) }));
+  for (let i = 0; i < words.length; i++) {
+    const w = nameKey(words[i]), w2 = i + 1 < words.length ? nameKey(words[i] + words[i + 1]) : null; if (w.length < 2) continue;
+    const score = (k) => Math.min(nameDist(w, k.first), nameDist(w, k.full), w2 ? nameDist(w2, k.full) : 9, k.last && w.length >= 4 ? nameDist(w, k.last) + 1 : 9);
+    const ranked = keys.map(k => ({ k, d: score(k) })).sort((a, b) => a.d - b.d);
+    const best = ranked[0], second = ranked[1], allow = w.length <= 4 ? 1 : 2;
+    if (best && best.d <= allow && (!second || second.d > best.d)) { found.set(best.k.u.id, best.k.u); if (w2 && best.k.full && lev(w2, best.k.full) <= allow && lev(w2, best.k.full) < lev(w, best.k.first)) i++; }
+    else if (best && best.d <= allow) unknown.push({ said: words[i], maybe: ranked.filter(r => r.d === best.d).map(r => r.k.u.name) });
+    else if (w.length >= 3) unknown.push({ said: words[i] });
+  }
+  return { people: [...found.values()].map(u => ({ id: u.id, name: u.name })), unclear: unknown };
+}
+app.post('/api/chat/match', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim();
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  // the person themself is in the list too ("me and Jodi", or their own name), so their name is not mistaken for someone else's; they are then left out
+  const people = db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1', req.ws), m = matchPeople(text, people);
+  res.json({ transcript: text, people: m.people.filter(p => p.id !== req.user.id), unclear: m.unclear });
+}));
+// V0.17: a spoken group name, with any team member's name in it spelled the way SaDina has it ("Isack" -> "Isaac")
+function fixNames(text, people) {
+  const firsts = people.map(u => ({ key: nameKey(u.first_name || splitName(u.name).first), word: u.first_name || splitName(u.name).first })).filter(x => x.key.length >= 2);
+  return String(text || '').replace(/[\p{L}'-]+/gu, (w) => {
+    const k = nameKey(w); if (k.length < 3 || /^(the|and|team|group|crew|club|for|with|our|my|new)$/i.test(w)) return w;
+    const r = firsts.map(x => ({ ...x, d: nameDist(k, x.key) })).sort((a, b) => a.d - b.d), allow = k.length <= 4 ? 1 : 2;
+    return r[0] && r[0].d <= allow && (!r[1] || r[1].d > r[0].d || r[1].word === r[0].word) ? r[0].word : w;
+  });
+}
+app.post('/api/names/fix', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim();
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  text = text.replace(/^(?:it'?s|it is|call it|the group is|the group'?s|group is|called|name it)\s+/i, '').replace(/[.!?]+$/, '').trim();
+  const fixed = fixNames(text, db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1', req.ws));
+  res.json({ heard: text, text: fixed ? fixed.charAt(0).toUpperCase() + fixed.slice(1) : '' });
+}));
+// V0.17: Schedule on Voice only. "Monday to Friday 8 to 4, and Saturday 9 to 12" becomes shifts for the next four weeks, read back
+// first ("Monday to Friday, 8 am to 4 pm ... That is 24 shifts."). Nothing is saved here: the person says yes, then /shifts/bulk saves.
+app.post('/api/schedule/say', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim(), voiceId = null;
+  if (req.file) {
+    const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+  }
+  if (!text) return res.json({ transcript: '', voiceId, groups: [], found: false });
+  // V0.17.3: one day changed from its pencil ("8 to 4, with a break at 12", or "day off")
+  const oneDay = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') ? req.body.day : null;
+  if (oneDay) {
+    const long = new Date(oneDay + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }), old = shiftsOn(req.ws, req.user.id, oneDay);
+    if (/\b(day off|off|no work|not working|nothing|clear|free|holiday|rest day)\b/i.test(text) && !/\d/.test(text)) return res.json({ transcript: text, voiceId, groups: [], found: true, clear: true, day: oneDay, readback: `${long}: day off. ${old.length ? 'The shift on that day is taken off.' : ''}`.trim() });
+    const { brk, rest } = readBreak(text), tm = readTimes(rest) || readTimes(text);
+    if (!tm) return res.json({ transcript: text, voiceId, groups: [], found: false });
+    const g = { days: [oneDay], start: tm.start, end: tm.end, weekdays: [new Date(oneDay + 'T12:00:00').getDay()], ...(brk && brk.start > tm.start && brk.start < tm.end ? { breakStart: brk.start, breakMin: brk.min, breakSaid: brk.said } : {}) };
+    const sp = (x) => { let [h, m] = x.split(':').map(Number); const ap = h >= 12 ? 'pm' : 'am'; h = h % 12 || 12; return m ? `${h} ${pad(m)} ${ap}` : `${h} ${ap}`; };
+    return res.json({ transcript: text, voiceId, groups: [g], found: true, day: oneDay, replaces: old.length, readback: `${long}, ${sp(g.start)} to ${sp(g.end)}${sayBreak(g)}.` });
+  }
+  // V0.17.3: said while looking at another week ("next week"), a plain "Monday to Friday 8 to 4" fills that week
+  const weekOf = /^\d{4}-\d{2}-\d{2}$/.test(req.body.weekOf || '') && req.body.weekOf > todayStr() ? req.body.weekOf : null;
+  let groups = readSchedule(text, weekOf || todayStr());
+  if (weekOf && groups.length && !/\b(month|weeks|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b|\d{1,2}(st|nd|rd|th)?\s*(to|-|till)\s*\d{1,2}(st|nd|rd|th)?\s+[a-z]/i.test(text)) {
+    const last = isoAddDays(weekOf, 6); groups = groups.map(g => ({ ...g, days: g.days.filter(d => d >= weekOf && d <= last) })).filter(g => g.days.length);
+  }
+  if (!groups.length) {   // the quick reader missed: the model knows more ways of saying it
+    try {
+      const evs = (await interpret(req, text, langOf(req))).actions.filter(a => a.kind === 'event' && /^\d{4}-\d{2}-\d{2}$/.test(a.date || '') && a.start && a.end && a.end > a.start);
+      const by = new Map(); for (const e of evs) { const k = `${e.start}-${e.end}`; if (!by.has(k)) by.set(k, { days: [], start: e.start, end: e.end }); by.get(k).days.push(e.date); }
+      groups = [...by.values()].map(g => ({ ...g, days: [...new Set(g.days)].sort(), weekdays: [...new Set(g.days.map(d => new Date(d + 'T12:00:00').getDay()))] }));
+    } catch {}
+  }
+  if (!groups.length) return res.json({ transcript: text, voiceId, groups: [], found: false });
+  // V0.19: looking at this week, the days already gone this week (Monday, said on a Thursday) are filled in too when they are free,
+  // and the read-back says every one of them (this used to be done on the phone, after the read-back was made)
+  if (req.body.fillWeek === '1' && !weekOf) {
+    const t = todayStr(), mon = isoAddDays(t, -((new Date(t + 'T12:00:00').getDay() + 6) % 7)), taken = new Set(groups.flatMap(g => g.days));
+    for (const g of groups) { const add = []; for (let d = mon; d < t; d = isoAddDays(d, 1)) if (g.weekdays.includes(new Date(d + 'T12:00:00').getDay()) && !taken.has(d) && !shiftsOn(req.ws, req.user.id, d).length) { add.push(d); taken.add(d); } g.days = [...add, ...g.days].sort(); }
+  }
+  const old = shiftsInRange(req.ws, req.user.id, groups);
+  res.json({ transcript: text, voiceId, groups, found: true, replaces: old.length, readback: sayScheduleBack(groups) + (old.length ? ` It replaces the ${old.length} shift${old.length === 1 ? '' : 's'} already on those days.` : '') });
+}));
+const shiftsOn = (ws, uid, day) => db.listEntries(ws, { ownerId: uid, kind: 'event' }).filter(e => e.category === 'Shift' && e.date === day);
+const isoAddDays = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`; };
+// A new schedule replaces the person's own shifts from its first day to its last (from today on), so saying it twice does not stack.
+// V0.19 (review 21): copy shifts. A whole week (Monday to Sunday) to other weeks, or one day to other days. On each day a shift is copied
+// to, the shifts already there are replaced; days with nothing to copy are left alone. A manager's copies are confirmed; your own wait for a
+// manager, as a schedule you say does.
+app.post('/api/shifts/copy', wrap(async (req, res) => {
+  const u = req.body.userId ? db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', req.body.userId, req.ws) : req.user;
+  if (!u || !inScope(req, u.id)) throw bad(404, 'No such person');
+  if (u.id !== req.user.id && !can.review(req.user)) throw bad(403, 'You can copy your own shifts.');
+  const isDay = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x || ''), week = req.body.source === 'week', src = String(req.body.date || '');
+  if (!isDay(src)) throw bad(400, 'Which day or week?');
+  const targets = [...new Set((Array.isArray(req.body.targets) ? req.body.targets : []).filter(isDay))].filter(t => t !== src).slice(0, 12);
+  if (!targets.length) throw bad(400, 'Choose where to copy to.');
+  const mine = db.listEntries(req.ws, { ownerId: u.id, kind: 'event' }).filter(e => e.category === 'Shift');
+  const srcDays = week ? [...Array(7)].map((_, i) => isoAddDays(src, i)) : [src];
+  const source = mine.filter(e => srcDays.includes(e.date));
+  if (!source.length) throw bad(400, week ? 'There are no shifts that week to copy.' : 'There is no shift that day to copy.');
+  const offs = targets.map(t => Math.round((new Date(t + 'T12:00:00') - new Date(src + 'T12:00:00')) / 86400000));
+  let added = 0, replaced = 0; const touched = new Set();
+  for (const off of offs) for (const e of source) {
+    const day = isoAddDays(e.date, off);
+    if (!touched.has(day)) { touched.add(day); for (const old of mine.filter(x => x.date === day)) { db.deleteEntry(req.ws, old.id); replaced++; } }
+    const c = createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: day, start: e.start, end: e.end, break_start: e.break_start, break_min: e.break_min, title: e.title || 'Shift', category: 'Shift', via: 'copy' });
+    if (u.id !== req.user.id) { const s2 = db.getEntry(req.ws, c.id); s2.confirmed = { by: req.user.name, at: new Date().toISOString() }; db.saveEntry(s2); }
+    added++;
+  }
+  if (u.id === req.user.id) { for (const r of reviewers(req.ws, req.user.org)) if (r.id !== req.user.id) db.notify(r.id, `${req.user.name}'s schedule is waiting for you to confirm it.`, 'clock'); }
+  else db.notify(u.id, `${req.user.name} added ${added} shift${added === 1 ? '' : 's'} to your schedule.`, 'clock');
+  db.audit(req.ws, 'shifts-copy', u.id, { from: src, week, targets, added, replaced }, req.user.name);
+  res.json({ added, replaced });
+}));
+// V0.19: a day already gone is replaced only when the new schedule has that day in it ("this week, Monday to Friday" said on a Thursday)
+const shiftsInRange = (ws, uid, groups) => { const all = groups.flatMap(g => g.days).sort(), set = new Set(all), t = todayStr(), from = all[0] > t ? all[0] : t, to = all[all.length - 1];
+  return db.listEntries(ws, { ownerId: uid, kind: 'event' }).filter(e => e.category === 'Shift' && ((e.date >= from && e.date <= to) || (e.date < t && set.has(e.date)))); };
+app.post('/api/schedule/save', wrap(async (req, res) => {
+  const groups = (Array.isArray(req.body.groups) ? req.body.groups : []).slice(0, 7).map(g => ({ start: String(g.start || ''), end: String(g.end || ''), breakStart: String(g.breakStart || ''), breakMin: Number(g.breakMin) || 0, days: [...new Set(Array.isArray(g.days) ? g.days : [])].filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort().slice(0, 62) }));
+  if (!groups.length || groups.some(g => !g.days.length || !/^\d{2}:\d{2}$/.test(g.start) || !/^\d{2}:\d{2}$/.test(g.end) || g.end <= g.start)) throw bad(400, 'Each part needs days, a start and an end time.');
+  const voiceId = req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id) ? String(req.body.voiceId) : null;
+  // V0.17.3: one day changed from its pencil replaces that day only, even a day already gone
+  const oneDay = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') && groups.length === 1 && groups[0].days.length === 1 && groups[0].days[0] === req.body.day ? req.body.day : null;
+  const old = oneDay ? shiftsOn(req.ws, req.user.id, oneDay) : shiftsInRange(req.ws, req.user.id, groups);
+  for (const e of old) db.deleteEntry(req.ws, e.id);
+  let added = 0;
+  for (const g of groups) for (const d of g.days) { createEntry(req.ws, req.user, { kind: 'event', clientId: crypto.randomUUID(), date: d, start: g.start, end: g.end, break_start: g.breakStart, break_min: g.breakMin, title: 'Shift', category: 'Shift', voiceId, via: oneDay ? 'schedule-day' : 'schedule' }); added++; }
+  // V0.17.3: a new schedule waits (⏳) until a manager confirms it (✓); the managers are told
+  for (const r of reviewers(req.ws, req.user.org)) if (r.id !== req.user.id) db.notify(r.id, `${req.user.name}'s schedule is waiting for you to confirm it.`, 'clock');
+  db.audit(req.ws, 'schedule-set', req.user.id, { added, replaced: old.length, parts: groups.map(g => `${g.days[0]}..${g.days[g.days.length - 1]} ${g.start}-${g.end}`) }, req.user.name);
+  res.json({ added, replaced: old.length });
+}));
+// V0.14: translation, for a voice-only message ("Send in Vakaviti or English?"). Done by the text model; Vakaviti is the least
+// reliable, so translated messages are labelled and keep what was said.
+app.post('/api/translate', wrap(async (req, res) => {
+  const text = String(req.body.text || '').trim().slice(0, 2000), from = String(req.body.from || req.user.lang || ''), to = String(req.body.to || 'en');
+  if (!text) throw bad(400, 'Nothing to translate');
+  if (!LANG_NAME[to]) throw bad(400, 'Unknown language');
+  try { res.json({ text: await translate(text, LANG_NAME[from] || 'the language it is in', LANG_NAME[to]), from, to, unsure: from === 'fj' || from === 'rtm' || from === 'all' }); }
+  catch (e) { throw bad(502, 'Translation is not working right now: ' + e.message); }
+}));
+// a message in a conversation this person can see
+const chatMsg = (req) => {
+  const thread = req.params.thread; if (!chatThreadOk(req, thread)) throw bad(404, 'No such conversation');
+  const [w, a] = chatWhere(req.user.id, thread, req.user.org);
+  const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND id=? AND ${w}`, req.ws, req.params.id, ...a);
+  if (!m) throw bad(404, 'No such message'); return m;
+};
+app.post('/api/chat/:thread/:id/react', wrap(async (req, res) => {
+  const m = chatMsg(req), e = String(req.body.emoji || '');
+  if (m.deleted_at || m.kind === 'system') throw bad(400, 'You cannot react to that.');
+  if (e && !REACTIONS.includes(e)) throw bad(400, 'Choose 👍 👎 ❤️ 😂 or 🙂');
+  let r = {}; try { r = JSON.parse(m.reactions || '{}'); } catch {}
+  const had = REACTIONS.find(x => r[x]?.includes(req.user.id));
+  for (const x of Object.keys(r)) { r[x] = r[x].filter(id => id !== req.user.id); if (!r[x].length) delete r[x]; }
+  if (e && e !== had) (r[e] = r[e] || []).push(req.user.id);   // tapping the same one again takes it off
+  db.run('UPDATE chat_messages SET reactions=? WHERE id=?', JSON.stringify(r), m.id);
+  res.json({ ok: true, reactions: reactOut({ reactions: JSON.stringify(r) }, req.user.id) });
+}));
+// Only managers delete messages, anyone's, in a conversation they can see. The words are gone for everyone; "deleted by" shows in its place.
+app.delete('/api/chat/:thread/:id', wrap(async (req, res) => {
+  if (!can.review(req.user)) throw bad(403, 'Only managers can delete messages.');
+  const m = chatMsg(req);
+  if (m.deleted_at) return res.json({ ok: true });
+  db.run("UPDATE chat_messages SET text='', original=NULL, voice_id=NULL, reactions='{}', deleted_by=?, deleted_at=? WHERE id=?", req.user.name, new Date().toISOString(), m.id);
+  if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
+  db.audit(req.ws, 'chat-delete', m.id, { thread: req.params.thread, from: userName(m.from_id), at: m.at }, req.user.name);
+  res.json({ ok: true });
+}));
+app.get('/api/chat/:thread', (req, res) => {
+  const thread = req.params.thread; if (!chatThreadOk(req, thread)) return res.status(404).json({ error: 'No such conversation' });
+  const [w, a] = chatWhere(req.user.id, thread, req.user.org), names = chatNames(req.ws);
+  const pf = prefsOf(req.user.id, thread);
+  const rows = db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 100`, req.ws, ...a, pf.cleared_at || '').reverse();
+  if (rows.length) markRead(req.user.id, thread, rows[rows.length - 1].at);
+  if (pf.marked) setPrefs(req.user.id, thread, { marked: 0 });   // opened: no longer marked unread
+  res.json(withRead(rows.map(m => chatOut(m, req.user.id, names)), thread));
+});
+app.post('/api/chat/:thread', upload.single('audio'), wrap(async (req, res) => {
+  const thread = req.params.thread; if (!chatThreadOk(req, thread)) throw bad(404, 'No such conversation');
+  let text = String(req.body.text || '').trim(), voiceId = null;
+  // V0.12.2: a note spoken on the Notes page and checked in the box comes with the id of its kept recording
+  if (!req.file && req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id)) voiceId = String(req.body.voiceId);
+  if (req.file) {
+    const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+    if (!text) text = '(voice message)';
+  }
+  if (!text) throw bad(400, 'Type or say a message.');
+  // V0.14: a translated message keeps what was said (original) and the language it was said in
+  const original = req.body.original ? String(req.body.original).slice(0, 2000) : null, fromLang = original && LANGS[req.body.fromLang] ? String(req.body.fromLang) : null;
+  const m = postChat(req, thread, { text, voiceId, original, fromLang });
+  res.json(chatOut(m, req.user.id, chatNames(req.ws)));
+}));
+
+// ================= V1.0: VAT replay from a Xero sales tax export =================
+const runPython = async (args) => {
+  let lastErr = null;
+  for (const py of [process.env.PYTHON, 'python3', 'python', 'py'].filter(Boolean)) {
+    try { return await new Promise((ok, no) => execFile(py, args, { maxBuffer: 64 * 1024 * 1024 }, (err, so, se) => (err ? no(Object.assign(new Error(se || err.message), { code: err.code })) : ok(so)))); }
+    catch (e) { lastErr = e; if (e.code !== 'ENOENT') break; }
+  }
+  throw bad(500, lastErr?.code === 'ENOENT' ? 'Python was not found. Install Python 3 and run: pip install openpyxl' : lastErr?.message || 'Python failed');
+};
+function csvRows(text) {   // small CSV reader: quotes, commas, new lines inside quotes
+  const rows = []; let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; } else if (c === '"') q = false; else cell += c; }
+    else if (c === '"') q = true; else if (c === ',') { row.push(cell); cell = ''; } else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; } else cell += c;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+// V0.12: each organisation has its own VAT replay (its own Xero export and filed returns).
+const vatKey = (req) => `${req.ws}|${req.user.org || ''}`;
+const vatLines = (key) => db.all('SELECT day, dir, tax, net, gross, ref FROM vat_lines WHERE workspace_id=? ORDER BY day', key);
+const vatCfg = (req) => { const S = db.getSettings(req.ws), o = (S.vatByOrg || {})[req.user.org || ''] || {}; return { period: o.period || S.vatPeriod || 'quarterly', filed: o.filed || ((req.user.org || '') === ORG0 ? S.vatFiled || {} : {}) }; };
+app.post('/api/vat/import', auth.require('approve'), upload.single('file'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'Choose the sales tax export file from Xero (CSV or Excel).');
+  let rows;
+  if (/\.xlsx?$/i.test(req.file.originalname) || /sheet|excel/.test(req.file.mimetype)) {
+    const tmp = path.join(DATA, `vat-${Date.now()}.xlsx`); fs.writeFileSync(tmp, req.file.buffer);
+    try { rows = JSON.parse(await runPython(['-I', path.join(__dirname, 'export', 'read_table.py'), tmp])); } finally { fs.rmSync(tmp, { force: true }); }
+  } else rows = csvRows(req.file.buffer.toString('utf8').replace(/^﻿/, ''));
+  let cols = vat.detectColumns(rows);
+  if (req.body.map) { try { cols = { ...(cols || { headerRow: 0, headers: rows[0] }), ...JSON.parse(req.body.map) }; } catch {} }
+  if (!cols || cols.date < 0 || cols.tax < 0) throw bad(400, 'Could not find a date column and a tax (VAT) column in that file. Export the Sales Tax report with transactions from Xero and try again.', { headers: (rows.find(r => r && r.filter(Boolean).length > 2) || []).slice(0, 20) });
+  const { lines, skipped } = vat.toLines(rows, cols);
+  if (!lines.length) throw bad(400, 'No rows with a date and a VAT amount were found in that file.');
+  db.run('DELETE FROM vat_lines WHERE workspace_id=?', vatKey(req));
+  for (const l of lines) db.run('INSERT INTO vat_lines(workspace_id,day,dir,tax,net,gross,ref) VALUES(?,?,?,?,?,?,?)', vatKey(req), l.day, l.dir, l.tax, l.net, l.gross, l.ref);
+  const used = Object.fromEntries(['date', 'tax', 'net', 'gross', 'type', 'account', 'ref'].filter(k => cols[k] >= 0).map(k => [k, String(cols.headers?.[cols[k]] ?? '')]));
+  db.run('INSERT OR REPLACE INTO vat_imports(workspace_id,at,filename,lines,skipped,by_user,columns) VALUES(?,?,?,?,?,?,?)', vatKey(req), new Date().toISOString(), req.file.originalname, lines.length, skipped, req.user.name, JSON.stringify(used));
+  db.audit(req.ws, 'vat-import', null, { file: req.file.originalname, lines: lines.length, skipped }, req.user.name);
+  res.json({ lines: lines.length, skipped, sales: lines.filter(l => l.dir === 'out').length, purchases: lines.filter(l => l.dir === 'in').length, columns: used });
+}));
+app.get('/api/vat', auth.require('approve'), (req, res) => {
+  const lines = vatLines(vatKey(req)), imp = db.get('SELECT * FROM vat_imports WHERE workspace_id=?', vatKey(req)), S = db.getSettings(req.ws), vc = vatCfg(req);
+  if (!lines.length) return res.json({ empty: true, period: vc.period, org: req.user.org || '' });
+  const last = lines[lines.length - 1].day;
+  const asOf = /^\d{4}-\d{2}-\d{2}$/.test(req.query.asOf || '') ? req.query.asOf : (todayStr() <= last ? todayStr() : last);   // a replay stands on the last day of the data
+  res.json({ ...vat.summary(lines, asOf, vc.period, vc.filed), import: imp ? { ...imp, columns: JSON.parse(imp.columns || '{}') } : null, rate: S.vatRate, org: req.user.org || '' });
+});
+// Settings for the replay: monthly or quarterly returns, and what was actually filed for each period (to compare).
+app.post('/api/vat/settings', auth.require('approve'), wrap(async (req, res) => {
+  const S = db.getSettings(req.ws), cur = vatCfg(req), mine = { period: cur.period, filed: { ...cur.filed } };
+  if (['monthly', 'quarterly'].includes(req.body.period)) mine.period = req.body.period;
+  if (req.body.filed && typeof req.body.filed === 'object')
+    for (const [k, v] of Object.entries(req.body.filed)) if (/^\d{4}-(\d{2}|Q[1-4])$/.test(k)) { if (v === '' || v == null) delete mine.filed[k]; else if (Number.isFinite(Number(v))) mine.filed[k] = Number(v); }
+  db.setSettings(req.ws, { ...S, vatByOrg: { ...(S.vatByOrg || {}), [req.user.org || '']: mine } }); db.audit(req.ws, 'vat-settings', null, req.body, req.user.name); res.json({ ok: true });
+}));
+
+// ================= V0.12: a manager fixes clock times (staff cannot) =================
+// Clock times stay exactly as tapped. A manager can move a time, add a missing one (someone forgot to clock out) or remove a wrong one,
+// always with a reason. The change is shown on the timesheet, kept in the audit log, and the person is told.
+// V0.13: the checks and the saving are shared with "a person asks, a manager says yes" (time requests, below).
+function applyClockChanges(req, u, day, reason, changes) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw bad(400, 'Which day?');
+  if (!reason) throw bad(400, 'Give a reason for the change, for example "Forgot to clock out".');
+  if (!changes.length) throw bad(400, 'Nothing to change.');
+  notLocked(req.ws, u.id, day);   // V0.18 (review 6): hours in a signed-off month stay as they were
+  const cur = dayEvents(req.ws, u.id, day), next = cur.map(e => ({ ...e }));
+  for (const c of changes) {
+    if (c.time != null && !/^\d{2}:\d{2}$/.test(c.time)) throw bad(400, 'Times look like 17:30.');
+    if (c.id) { const e = next.find(x => x.id === c.id); if (!e) throw bad(404, 'That clock time is gone. Reload and try again.'); if (c.remove) e._remove = true; else if (c.time) { e._from = e.local; e.local = c.time; } }
+    else { if (!CLOCK_KINDS.includes(c.kind) || !c.time) throw bad(400, 'Pick what to add and the time.'); next.push({ id: crypto.randomUUID(), kind: c.kind, local: c.time, _new: true }); }
+  }
+  const kept = next.filter(e => !e._remove).sort((a, b) => a.local.localeCompare(b.local));
+  for (let i = 0; i < kept.length; i++) if (!allowedNext(kept.slice(0, i)).includes(kept[i].kind)) throw bad(400, `That puts the times out of order: ${CLOCK_LABEL[kept[i].kind]} at ${kept[i].local} cannot come there.`);
+  const atOf = (t) => new Date(`${day}T${t}:00`).toISOString(), stamp = `Changed by ${req.user.name}: ${reason}`;
+  for (const e of next) {
+    if (e._remove) db.run('DELETE FROM clock_events WHERE id=? AND user_id=?', e.id, u.id);
+    else if (e._new) db.run('INSERT INTO clock_events(id,workspace_id,user_id,day,kind,at,local,by_user,note) VALUES(?,?,?,?,?,?,?,?,?)', e.id, req.ws, u.id, day, e.kind, atOf(e.local), e.local, req.user.name, `Added by ${req.user.name}: ${reason}`);
+    else if (e._from && e._from !== e.local) db.run('UPDATE clock_events SET local=?, at=?, note=? WHERE id=?', e.local, atOf(e.local), `${stamp} (was ${e._from})`, e.id);
+  }
+  db.audit(req.ws, 'clock-override', u.id, { day, reason, changes }, req.user.name);
+  if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} changed your clock times for ${day}: ${reason}`, 'clock');
+  const sm = clockSummary(req.ws, u.id, day); return { day, ...sm, worked: fmtHours(sm.workedMinutes) };
+}
+const selfFixOk = (u) => ['ceo', 'admin'].includes(u.role);   // the admin and C-suite may fix their own times; other managers ask someone else
+const mayFix = (req, u) => { if (!u || !inScope(req, u.id)) throw bad(404, 'No such person'); if (u.id === req.user.id && !selfFixOk(req.user)) throw bad(403, 'Ask another manager or the admin to change your own times.'); };
+app.post('/api/clock/override', auth.require('overrideClock'), wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, String(req.body.userId || '')); mayFix(req, u);
+  res.json(applyClockChanges(req, u, String(req.body.day || ''), String(req.body.reason || '').trim(), Array.isArray(req.body.changes) ? req.body.changes : []));
+}));
+
+// ================= V0.13: Schedule and Timesheet (review note 10) =================
+// Words to a day and two times: "Saturday 8 to 4". Typed, or spoken (the recording is kept). SaDina fills the boxes; nothing is saved yet.
+app.post('/api/time/parse', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim(), voiceId = null;
+  if (req.file) {
+    const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+  }
+  if (!text) throw bad(400, req.file ? 'I could not hear anything. Please try again.' : 'Say or type the day and the times, for example "Saturday 8 to 4".');
+  const past = req.body.for === 'hours';
+  // V0.13.2: many shifts in one sentence ("every weekday in December, 9 to 2"). The days come back as a list to check before saving.
+  if (!past) {
+    let many = readDays(text, todayStr()), times = many ? readTimes(many.rest) || readTimes(text) : null, days = many?.days || null;
+    const sounds = /\b(every|each|daily|week ?days?|week ?ends?|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays|sundays|all of|whole|month|weeks)\b/i.test(text);
+    if ((!days || !times) && sounds) {   // the quick reader missed some of it: ask the model, which knows more ways of saying it
+      try {
+        const evs = (await interpret(req, text, langOf(req))).actions.filter(a => a.kind === 'event' && /^\d{4}-\d{2}-\d{2}$/.test(a.date || ''));
+        if (!days && evs.length > 1) days = [...new Set(evs.map(e => e.date))].sort().slice(0, 62);
+        if (!times && evs[0]?.start && evs[0]?.end) times = { start: evs[0].start, end: evs[0].end };
+      } catch {}
+    }
+    if (days && days.length > 1) return res.json({ transcript: text, voiceId, days, date: days[0], start: times?.start || null, end: times?.end || null, found: !!times, many: true });
+    // V0.14: several things at several times ("2 o'clock feed the chickens, 3 o'clock collect the eggs") are separate schedule items
+    const plan = await planFrom(req, text);
+    if (plan.length > 1) return res.json({ transcript: text, voiceId, plan, date: plan[0].date, found: true });
+  }
+  const w = readWhen(text, todayStr(), past);
+  if (!w.start || !w.end) {   // the quick reader missed: ask the model, which knows more ways of saying it
+    try { const ev = (await interpret(req, text, langOf(req))).actions.find(a => a.kind === 'event'); if (ev) { w.start ||= ev.start; w.end ||= ev.end; if (!w.date && ev.date) w.date = ev.date; } } catch {}
+  }
+  res.json({ transcript: text, voiceId, date: w.date || todayStr(), start: w.start, end: w.end, found: !!(w.start && w.end) });
+}));
+// V0.14: the plan, quick reader first; if it finds nothing but the words sound like several times, the model has a go.
+async function planFrom(req, text) {
+  let plan = readPlan(text, todayStr());
+  if (plan.length < 2 && (String(text).match(/\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|o'?clock|\bat \d{1,2}\b)/gi) || []).length >= 2) {
+    try { const evs = (await interpret(req, text, langOf(req))).actions.filter(a => a.kind === 'event' && a.start && a.title);
+      if (evs.length > 1) plan = evs.map(e => ({ date: e.date, start: e.start, end: e.end && e.end > e.start ? e.end : null, title: e.title })); } catch {}
+  }
+  return plan.slice(0, 20).map(p => ({ ...p, end: p.end || `${pad(Math.min(23, +p.start.slice(0, 2) + 1))}:${p.start.slice(3)}` }));
+}
+// Save the plan in one go (the person checked the list and tapped Save, or said yes once). Items go on their own schedule as To-do.
+app.post('/api/schedule/plan', wrap(async (req, res) => {
+  const items = (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 20);
+  if (!items.length) throw bad(400, 'Nothing to save.');
+  for (const it of items) if (!/^\d{4}-\d{2}-\d{2}$/.test(it.date || '') || !/^\d{2}:\d{2}$/.test(it.start || '') || !String(it.title || '').trim()) throw bad(400, 'Each item needs a day, a time and what it is.');
+  const voiceId = req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id) ? String(req.body.voiceId) : null;
+  const saved = items.map((it, k) => createEntry(req.ws, req.user, { kind: 'event', clientId: req.body.clientId ? `${req.body.clientId}-${k}` : crypto.randomUUID(), date: it.date, start: it.start,
+    end: /^\d{2}:\d{2}$/.test(it.end || '') && it.end > it.start ? it.end : `${pad(Math.min(23, +it.start.slice(0, 2) + 1))}:${it.start.slice(3)}`, title: String(it.title).trim().slice(0, 120), category: 'To-do', voiceId, via: 'plan' }));
+  db.audit(req.ws, 'plan-add', null, { items: saved.length, day: items[0].date }, req.user.name);
+  res.json({ added: saved.filter(e => !e.duplicate).length, items: saved });
+}));
+// Change or remove a shift: the person's own, or (a manager) someone's in their organisation.
+const shiftFor = (req) => { const e = db.getEntry(req.ws, req.params.id); if (!e || e.kind !== 'event' || e.category !== 'Shift' || !visible(req, e)) throw bad(404, 'No such shift');
+  if (e.ownerId !== req.user.id && !can.review(req.user)) throw bad(403, 'Only a manager can change someone else\'s shifts.'); return e; };
+app.patch('/api/shifts/:id', wrap(async (req, res) => {
+  const e = shiftFor(req), date = req.body.date ?? e.date, start = req.body.start ?? e.start, end = req.body.end ?? e.end;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) throw bad(400, 'Give a date, a start and an end time.');
+  if (end <= start) throw bad(400, 'The shift must end after it starts.');
+  const brk = 'break_start' in req.body ? { break_start: req.body.break_start, break_min: req.body.break_min } : { break_start: e.break_start, break_min: e.break_min };
+  const was = { date: e.date, start: e.start, end: e.end }; delete e.break_start; delete e.break_min; Object.assign(e, clean('event', { ...e, date, start, end, ...brk }, todayStr()));
+  e.confirmed = e.ownerId !== req.user.id ? { by: req.user.name, at: new Date().toISOString() } : null;   // V0.17.3: a manager's change is confirmed; the person's own waits again
+  refreshFlags(req.ws, e); db.saveEntry(e);
+  db.audit(req.ws, 'shift-change', e.id, { for: userName(e.ownerId), was, now: { date, start, end } }, req.user.name);
+  if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} changed your shift on ${was.date} to ${date} ${start}–${end}.`, 'clock');
+  res.json(decorate(e));
+}));
+// V0.17.3: a manager confirms someone's shifts (one, or every shift in a week). The person then sees ✓ instead of ⏳ on those days.
+app.post('/api/shifts/confirm', auth.require('review'), wrap(async (req, res) => {
+  const uid = String(req.body.user || ''), from = String(req.body.from || ''), to = String(req.body.to || ''), ids = new Set(Array.isArray(req.body.ids) ? req.body.ids.map(String) : []);
+  if (!inScope(req, uid)) throw bad(404, 'No such person');
+  if (uid === req.user.id && !['ceo', 'admin'].includes(req.user.role)) throw bad(403, 'Someone else confirms your own schedule.');
+  const all = db.listEntries(req.ws, { ownerId: uid, kind: 'event' }).filter(e => e.category === 'Shift' && (ids.size ? ids.has(e.id) : /^\d{4}-\d{2}-\d{2}$/.test(from) && e.date >= from && e.date <= (to || from)));
+  const on = req.body.undo ? null : { by: req.user.name, at: new Date().toISOString() };
+  for (const e of all) { e.confirmed = on; db.saveEntry(e); }
+  db.audit(req.ws, on ? 'shift-confirm' : 'shift-unconfirm', uid, { n: all.length, from, to }, req.user.name);
+  if (all.length && on) db.notify(uid, `${req.user.name} confirmed your schedule${from ? ` for the week of ${new Date(from + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}` : ''}.`, 'clock');
+  res.json({ confirmed: all.length });
+}));
+app.delete('/api/shifts/:id', wrap(async (req, res) => {
+  const e = shiftFor(req); db.deleteEntry(req.ws, e.id);
+  db.audit(req.ws, 'shift-remove', e.id, { for: userName(e.ownerId), date: e.date, start: e.start, end: e.end }, req.user.name);
+  if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} removed your shift on ${e.date} (${e.start}–${e.end}).`, 'clock');
+  res.json({ ok: true });
+}));
+// Hours: clock times still stay exactly as tapped (V0.12). A person who forgot to clock in or out, or tapped late, asks for their hours
+// to be added or changed; a manager says yes (the change is made, with the reason, as a manager fix) or no. The person is told either way.
+const reqOut = (r) => ({ id: r.id, userId: r.user_id, name: userName(r.user_id), day: r.day, start: r.start, end: r.end, note: r.note, status: r.status, createdAt: r.created_at, decidedBy: r.decided_by, decidedAt: r.decided_at, voiceId: r.voice_id });
+app.post('/api/time/requests', wrap(async (req, res) => {
+  const day = String(req.body.day || ''), start = String(req.body.start || ''), end = String(req.body.end || ''), note = String(req.body.note || '').trim().slice(0, 300);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) throw bad(400, 'Give the day, when you started and when you finished.');
+  if (end <= start) throw bad(400, 'The finish time must be after the start.');
+  if (day > todayStr()) throw bad(400, 'Hours are for days that have happened. Add a shift for a day to come.');
+  const voiceId = req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id) ? String(req.body.voiceId) : null;
+  db.run("UPDATE time_requests SET status='replaced', decided_at=? WHERE user_id=? AND day=? AND status='open'", new Date().toISOString(), req.user.id, day);
+  const id = crypto.randomUUID();
+  db.run('INSERT INTO time_requests(id,workspace_id,user_id,day,start,end,note,created_at,voice_id) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, start, end, note, new Date().toISOString(), voiceId);
+  db.audit(req.ws, 'time-request', id, { day, start, end, note }, req.user.name);
+  for (const m of db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager','ceo','admin') AND (org=? OR role='admin') AND id<>?", req.ws, req.user.org || '', req.user.id))
+    db.notify(m.id, `${req.user.name} asked for their hours on ${day} to be ${start}–${end}${note ? ': ' + note : ''}. Check it in Schedules and timesheets.`, 'clock');
+  res.json(reqOut(db.get('SELECT * FROM time_requests WHERE id=?', id)));
+}));
+app.get('/api/time/requests', wrap(async (req, res) => {
+  if (req.query.scope === 'team') { if (!can.overrideClock(req.user)) throw bad(403, 'Only a manager can see these.'); const ids = scopeIds(req);
+    return res.json(db.all("SELECT * FROM time_requests WHERE workspace_id=? AND status='open' ORDER BY day, created_at", req.ws).filter(r => ids.has(r.user_id) && !(r.user_id === req.user.id && !selfFixOk(req.user))).map(reqOut)); }
+  res.json(db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status<>'replaced' ORDER BY created_at DESC LIMIT 30", req.ws, req.user.id).map(reqOut));
+}));
+app.post('/api/time/requests/:id/decide', auth.require('overrideClock'), wrap(async (req, res) => {
+  const r = db.get("SELECT * FROM time_requests WHERE workspace_id=? AND id=?", req.ws, req.params.id); if (!r) throw bad(404, 'No such request');
+  if (r.status !== 'open') throw bad(409, 'Someone has already answered this one.');
+  const u = db.get('SELECT * FROM users WHERE id=?', r.user_id); mayFix(req, u);
+  let out = null;
+  if (req.body.accept) {
+    const ev = dayEvents(req.ws, u.id, r.day), first = ev.find(e => e.kind === 'in'), last = [...ev].reverse().find(e => e.kind === 'out'), changes = [];
+    if (first) { if (first.local !== r.start) changes.push({ id: first.id, time: r.start }); } else changes.push({ kind: 'in', time: r.start });
+    if (last) { if (last.local !== r.end) changes.push({ id: last.id, time: r.end }); } else changes.push({ kind: 'out', time: r.end });
+    const why = `asked by ${u.name}${r.note ? ': ' + r.note : ''}`;
+    if (changes.length) out = applyClockChanges(req, u, r.day, why, changes);
+  }
+  db.run('UPDATE time_requests SET status=?, decided_by=?, decided_at=? WHERE id=?', req.body.accept ? 'accepted' : 'declined', req.user.name, new Date().toISOString(), r.id);
+  db.audit(req.ws, 'time-request-' + (req.body.accept ? 'accept' : 'decline'), r.id, { day: r.day, for: u.name }, req.user.name);
+  if (!req.body.accept && u.id !== req.user.id) db.notify(u.id, `${req.user.name} said no to changing your hours on ${r.day}${req.body.note ? ': ' + String(req.body.note).slice(0, 200) : '.'}`, 'clock');
+  res.json({ ok: true, status: req.body.accept ? 'accepted' : 'declined', ...(out ? { worked: out.worked } : {}) });
+}));
+
+// ================= V0.12: roles =================
+const BUILT_IN = new Set(DEFAULT_ROLES.slice(0, 5).map(([n]) => n.toLowerCase()));
+app.get('/api/roles', (req, res) => res.json(rolesOf(req.ws).map(r => ({ ...r, builtIn: BUILT_IN.has(r.name.toLowerCase()), people: db.get("SELECT COUNT(*) n FROM users WHERE workspace_id=? AND (lower(role_label)=lower(?) OR (role_label='' AND role=? AND ?))", req.ws, r.name, r.base, BUILT_IN.has(r.name.toLowerCase()) ? 1 : 0).n }))));
+app.post('/api/roles', auth.require('editPeople'), wrap(async (req, res) => {
+  const name = String(req.body.name || '').trim().replace(/\s+/g, ' '), base = String(req.body.base || 'worker');
+  if (!name || name.length > 40) throw bad(400, 'Give the role a name.');
+  if (!['worker', 'bookkeeper', 'manager', 'ceo'].includes(base)) throw bad(400, 'Pick what the role can do.');
+  if (db.get('SELECT 1 FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, name)) throw bad(409, 'That role already exists.');
+  db.run('INSERT INTO roles(workspace_id,name,base) VALUES(?,?,?)', req.ws, name, base);
+  db.audit(req.ws, 'role-add', name, { base }, req.user.name); res.json({ name, base });
+}));
+app.patch('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res) => {
+  const r = db.get('SELECT * FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, req.params.name); if (!r) throw bad(404, 'No such role');
+  if (BUILT_IN.has(r.name.toLowerCase())) throw bad(409, 'The five main roles cannot be changed.');
+  const name = String(req.body.name ?? r.name).trim().replace(/\s+/g, ' '), base = String(req.body.base ?? r.base);
+  if (!name || !['worker', 'bookkeeper', 'manager', 'ceo'].includes(base)) throw bad(400, 'Bad value');
+  if (name.toLowerCase() !== r.name.toLowerCase() && db.get('SELECT 1 FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, name)) throw bad(409, 'That role already exists.');
+  db.run('UPDATE roles SET name=?, base=? WHERE workspace_id=? AND name=?', name, base, req.ws, r.name);
+  db.run('UPDATE users SET role_label=?, role=? WHERE workspace_id=? AND lower(role_label)=lower(?)', name, base, req.ws, r.name);
+  db.audit(req.ws, 'role-edit', r.name, { name, base }, req.user.name); res.json({ name, base });
+}));
+app.delete('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res) => {
+  const r = db.get('SELECT * FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, req.params.name); if (!r) throw bad(404, 'No such role');
+  if (BUILT_IN.has(r.name.toLowerCase())) throw bad(409, 'The five main roles cannot be removed.');
+  if (db.get('SELECT 1 FROM users WHERE workspace_id=? AND lower(role_label)=lower(?)', req.ws, r.name)) throw bad(409, 'Someone still has this role. Change their role first.');
+  db.run('DELETE FROM roles WHERE workspace_id=? AND name=?', req.ws, r.name); db.audit(req.ws, 'role-remove', r.name, {}, req.user.name); res.json({ ok: true });
+}));
+
+// ================= V0.12: notes become action items (a to-do list) =================
+// Each note is kept as written, and SaDina's AI turns it into short to-do items with a category it picks itself.
+// A star puts an item on the main action list (shown with the week's schedule). Similar items are grouped so the list stays short.
+const todoOut = (t) => ({ id: t.id, text: t.text, category: t.category, starred: !!t.starred, status: t.status, groupId: t.group_id, source: t.source, eventId: t.event_id, createdAt: t.created_at, noteId: t.note_id, userId: t.user_id });
+const openTodos = (ws, uid) => db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND status='open' ORDER BY created_at DESC LIMIT 60", ws, uid);
+async function addTodos(req, uid, text, noteId, source) {
+  const open = openTodos(req.ws, uid), cats = [...new Set(db.all('SELECT category FROM todos WHERE workspace_id=? AND user_id=?', req.ws, uid).map(r => r.category))].slice(0, 20);
+  // V0.12.2: a note always lands on the list. If the AI finds no action in it (or cannot be reached), the note itself becomes the item.
+  let items = [];
+  try { items = await extractActions(text, { open: open.map(o => ({ id: o.id, text: o.text })), categories: cats }); } catch (e) { console.error('to-do AI:', e.message); }
+  if (!items.length && text.trim()) items = [{ text: text.trim().slice(0, 300), category: 'General', same_as: null }];
+  const now = new Date().toISOString(), out = [];
+  for (const it of items) {
+    // V0.13.2: every note is its own line. If it looks like an older item, the app asks "Add to that, or new item?" (similar).
+    const same = open.find(o => o.id === it.same_as) || similarTo(it.text, open), main = same ? open.find(o => o.id === (same.group_id || same.id)) || same : null;
+    const t = { id: crypto.randomUUID(), text: it.text, category: same && !cats.includes(it.category) ? same.category : it.category };
+    db.run('INSERT INTO todos(id,workspace_id,user_id,note_id,text,category,group_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', t.id, req.ws, uid, noteId, t.text, t.category, null, source, now, now);
+    out.push({ ...todoOut(db.get('SELECT * FROM todos WHERE id=?', t.id)), ...(main ? { similar: { id: main.id, text: main.text } } : {}) });
+    open.unshift(db.get('SELECT * FROM todos WHERE id=?', t.id));
+  }
+  return out;
+}
+app.post('/api/notes', upload.single('audio'), wrap(async (req, res) => {
+  let text = String(req.body.text || '').trim(), voiceId = null;
+  // V0.12.2: a note spoken on the Notes page and checked in the box comes with the id of its kept recording
+  if (!req.file && req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id)) voiceId = String(req.body.voiceId);
+  if (req.file) {
+    const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
+    fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
+  }
+  if (!text) throw bad(400, req.file ? 'I could not hear anything. Please try again.' : 'Say or type a note first.');
+  const cmd = commandIn(req, text); if (cmd) return res.json({ transcript: text, items: [], command: { ...cmd, voiceId } });
+  const id = crypto.randomUUID();
+  db.run('INSERT INTO notes(id,workspace_id,user_id,text,voice_id,at) VALUES(?,?,?,?,?,?)', id, req.ws, req.user.id, text.slice(0, 2000), voiceId, new Date().toISOString());
+  const items = await addTodos(req, req.user.id, text, id, 'note');
+  db.audit(req.ws, 'note', id, { items: items.length, voice: !!voiceId }, req.user.name);
+  res.json({ note: { id, text, voiceId }, items });
+}));
+const todoOwner = (req) => { const uid = String(req.query.user || req.user.id); if (!inScope(req, uid)) throw bad(404, 'No such person'); return uid; };
+// V0.20.4 (review 0.20.3): a done (crossed-out) note goes for good: deleted by the person or their manager or the admin, or by itself
+// 30 days after it was done. A note not done yet is deleted (or cleared) only by the person it belongs to. Each delete is in the audit log.
+const DONE_KEEP_DAYS = 30;
+function tidyDone(ws) {
+  const old = db.all("SELECT id, user_id, text FROM todos WHERE workspace_id=? AND status='done' AND updated_at<?", ws, new Date(Date.now() - DONE_KEEP_DAYS * 86400000).toISOString());
+  if (!old.length) return 0;
+  for (const t of old) { db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); }
+  db.audit(ws, 'todo-tidy', null, { deleted: old.length, days: DONE_KEEP_DAYS }, 'SaDina');
+  return old.length;
+}
+app.get('/api/todos', wrap(async (req, res) => {
+  tidyDone(req.ws);
+  const uid = todoOwner(req), since = new Date(Date.now() - 14 * 86400000).toISOString();
+  const rows = db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND (status='open' OR (status='done' AND updated_at>?)) ORDER BY created_at", req.ws, uid, since);
+  res.json({ items: rows.map(todoOut), reviewedAt: db.get('SELECT notes_reviewed_at r FROM users WHERE id=?', uid).r || '' });
+}));
+const myTodo = (req) => { const t = db.get('SELECT * FROM todos WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!t || !inScope(req, t.user_id)) throw bad(404, 'Not found'); return t; };
+app.patch('/api/todos/:id', wrap(async (req, res) => {
+  const t = myTodo(req), b = req.body;
+  if (b.status === 'cleared' && t.user_id !== req.user.id && t.status === 'open') throw bad(403, `Only ${userName(t.user_id)} can take off a note that is not done yet.`);   // V0.20.4
+  const next = { starred: b.starred === undefined ? t.starred : b.starred ? 1 : 0, status: ['open', 'done', 'cleared'].includes(b.status) ? b.status : t.status,
+    text: b.text === undefined ? t.text : String(b.text).trim().slice(0, 300) || t.text, category: b.category === undefined ? t.category : String(b.category).trim().slice(0, 40) || t.category };
+  // V0.13.2: "Add to that" puts this item under an older one of the same person (groupId), or takes it out again (groupId null).
+  let group = t.group_id;
+  if (b.groupId !== undefined) {
+    const g = b.groupId ? db.get("SELECT * FROM todos WHERE workspace_id=? AND id=? AND user_id=? AND status='open'", req.ws, String(b.groupId), t.user_id) : null;
+    if (b.groupId && (!g || g.id === t.id)) throw bad(400, 'That item is not on the list.');
+    group = g ? g.group_id || g.id : null; if (g) next.category = g.category;
+  }
+  db.run('UPDATE todos SET starred=?, status=?, text=?, category=?, group_id=?, updated_at=? WHERE id=?', next.starred, next.status, next.text, next.category, group, new Date().toISOString(), t.id);
+  // finishing or clearing the main item of a group does the same to the similar ones grouped under it
+  if (next.status !== 'open' && next.status !== t.status) db.run("UPDATE todos SET status=?, updated_at=? WHERE group_id=? AND status='open'", next.status, new Date().toISOString(), t.id);
+  db.audit(req.ws, 'todo', t.id, b, req.user.name); res.json(todoOut(db.get('SELECT * FROM todos WHERE id=?', t.id)));
+}));
+app.delete('/api/todos/:id', wrap(async (req, res) => {
+  const t = myTodo(req), own = t.user_id === req.user.id;
+  if (!own && !can.review(req.user)) throw bad(403, 'Only a manager can delete someone else\'s notes.');
+  if (!own && t.status === 'open') throw bad(403, `Only ${userName(t.user_id)} can delete a note that is not done yet.`);
+  db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id);
+  db.audit(req.ws, 'todo-delete', t.id, { for: userName(t.user_id), text: t.text.slice(0, 120), status: t.status }, req.user.name);
+  res.json({ ok: true });
+}));
+app.post('/api/todos/:id/schedule', wrap(async (req, res) => {   // put a to-do on a day of the weekly schedule
+  const t = myTodo(req), owner = db.get('SELECT * FROM users WHERE id=?', t.user_id);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(req.body.date || '')) throw bad(400, 'Pick a day.');
+  const start = /^\d{2}:\d{2}$/.test(req.body.start || '') ? req.body.start : '09:00', end = /^\d{2}:\d{2}$/.test(req.body.end || '') && req.body.end > start ? req.body.end : `${pad(Math.min(23, +start.slice(0, 2) + 1))}:${start.slice(3)}`;
+  const e = createEntry(req.ws, owner, { kind: 'event', clientId: 'todo-' + t.id + '-' + req.body.date, date: req.body.date, start, end, title: t.text, category: 'To-do', via: 'todo' });
+  db.run('UPDATE todos SET event_id=?, starred=1, updated_at=? WHERE id=?', e.id, new Date().toISOString(), t.id);
+  res.json({ ok: true, event: e });
+}));
+app.post('/api/todos/reviewed', wrap(async (req, res) => { const uid = String(req.body.user || req.user.id); if (!inScope(req, uid)) throw bad(404, 'No such person'); db.run('UPDATE users SET notes_reviewed_at=? WHERE id=?', new Date().toISOString(), uid); res.json({ ok: true }); }));
+// Upload a to-do or action list (Excel, CSV or plain text): one item per row. A "Category" column is used if there is one; otherwise SaDina picks.
+app.post('/api/todos/upload', upload.single('file'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'Choose a file: Excel, CSV or a text list.');
+  let rows;
+  if (/\.xlsx?$/i.test(req.file.originalname) || /sheet|excel/.test(req.file.mimetype)) {
+    const tmp = path.join(DATA, `todo-${Date.now()}.xlsx`); fs.writeFileSync(tmp, req.file.buffer);
+    try { rows = JSON.parse(await runPython(['-I', path.join(__dirname, 'export', 'read_table.py'), tmp])); } finally { fs.rmSync(tmp, { force: true }); }
+  } else if (/\.csv$/i.test(req.file.originalname) || /csv/.test(req.file.mimetype)) rows = csvRows(req.file.buffer.toString('utf8').replace(/^﻿/, ''));
+  else rows = req.file.buffer.toString('utf8').split(/\r?\n/).map(l => [l.replace(/^\s*(?:[-*•]|\d+[.)]|\[ ?\])\s*/, '')]);
+  rows = rows.map(r => (r || []).map(c => String(c ?? '').trim())).filter(r => r.some(Boolean));
+  if (!rows.length) throw bad(400, 'That file is empty.');
+  const head = rows[0].map(h => h.toLowerCase()), itemCol = head.findIndex(h => /^(item|action|task|to ?-?do|note|description|what)/.test(h)), catCol = head.findIndex(h => /^(category|type|area|group)/.test(h));
+  const body = itemCol >= 0 || catCol >= 0 ? rows.slice(1) : rows, col = itemCol >= 0 ? itemCol : Math.max(0, body[0]?.findIndex(Boolean) ?? 0);
+  const lines = body.map(r => ({ text: r[col], cat: catCol >= 0 ? r[catCol] : '' })).filter(l => l.text).slice(0, 200);
+  if (!lines.length) throw bad(400, 'No items found in that file.');
+  const now = new Date().toISOString(); let added = 0;
+  if (lines.every(l => l.cat)) for (const l of lines) { db.run('INSERT INTO todos(id,workspace_id,user_id,text,category,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)', crypto.randomUUID(), req.ws, req.user.id, l.text.slice(0, 300), l.cat.slice(0, 40), 'upload', now, now); added++; }
+  else for (let i = 0; i < lines.length; i += 40) added += (await addTodos(req, req.user.id, lines.slice(i, i + 40).map(l => l.text).join('\n'), null, 'upload')).length;
+  db.audit(req.ws, 'todo-upload', req.file.originalname, { added }, req.user.name); res.json({ added });
+}));
+
+// ================= V0.12: Excel downloads =================
+const isoDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const rangeOf = (q) => { const t = new Date(todayStr() + 'T12:00:00'), a = new Date(t), b = new Date(t); a.setMonth(a.getMonth() - 2, 1); b.setDate(b.getDate() + 31);
+  return { from: /^\d{4}-\d{2}-\d{2}$/.test(q.from || '') ? q.from : isoDay(a), to: /^\d{4}-\d{2}-\d{2}$/.test(q.to || '') ? q.to : isoDay(b) }; };
+const hoursBetween = (a, b) => a && b ? Math.max(0, (+b.slice(0, 2) * 60 + +b.slice(3) - +a.slice(0, 2) * 60 - +a.slice(3)) / 60) : null;
+const C = (h, w, t) => ({ h, w, t });
+function scheduleSheet(ws, people, from, to, many) {
+  const rows = [];
+  for (const u of people) for (const e of db.listEntries(ws, { ownerId: u.id, kind: 'event' }).filter(e => e.date >= from && e.date <= to).sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || ''))))
+    rows.push([...(many ? [u.name] : []), e.date, e.start || '', e.end || '', e.break_start ? `${e.break_start} (${e.break_min} min)` : '', hoursBetween(e.start, e.end) == null ? null : Math.max(0, hoursBetween(e.start, e.end) - (e.break_start ? (e.break_min || 0) / 60 : 0)), e.category || '', e.title || '', e.done === 'Y' ? 'Yes' : e.done === 'N' ? 'No' : '', e.category === 'Shift' ? (e.confirmed ? `Yes, ${e.confirmed.by}` : 'Waiting') : '']);
+  return { name: 'Schedule', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Start', 8), C('End', 8), C('Break', 14), C('Hours', 8, 'hours'), C('Category', 14), C('What', 40), C('Done', 8), C('Confirmed', 16)], rows, total: ['Hours'] };
+}
+function timesheetSheet(ws, people, from, to, many) {
+  const rows = [];
+  for (const u of people) {
+    const days = new Set([...db.all('SELECT DISTINCT day FROM clock_events WHERE workspace_id=? AND user_id=? AND day BETWEEN ? AND ?', ws, u.id, from, to).map(r => r.day),
+      ...db.listEntries(ws, { ownerId: u.id, kind: 'event' }).filter(e => e.category === 'Shift' && e.date >= from && e.date <= to && e.date <= todayStr()).map(e => e.date)]);
+    for (const day of [...days].sort()) {
+      const sm = clockSummary(ws, u.id, day);
+      rows.push([...(many ? [u.name] : []), day, sm.shift ? `${sm.shift.start}–${sm.shift.end}` : '', sm.firstIn || '', sm.lastOut || '', sm.breakMinutes || 0, fmtHours(sm.workedMinutes), Math.round(sm.workedMinutes / 60 * 100) / 100,
+        sm.notes.map(n => n.text).join(' / '), sm.flags.map(f => f.msg).join(' '), sm.events.filter(e => e.note).map(e => `${CLOCK_LABEL[e.kind]} ${e.local}: ${e.note}`).join(' / ')]);
+    }
+  }
+  return { name: 'Timesheet', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Shift', 12), C('First in', 9), C('Last out', 9), C('Break (min)', 10, 'int'), C('Worked (h:mm)', 12), C('Worked (hours)', 12, 'hours'), C('What I worked on', 40), C('Flags', 30), C('Changed by a manager', 34)], rows, total: ['Break (min)', 'Worked (hours)'] };
+}
+const KIND_NAME = { reimbursement: 'Reimbursement (my money)', petty_cash_out: 'Petty cash paid out', petty_cash_in: 'Petty cash in' };
+// V0.13.1: receipts and to-dos follow the months picked on Downloads and shares too (from/to; without them, everything).
+function receiptsSheet(ws, people, many, from = '', to = '') {
+  const rows = [];
+  for (const u of people) for (const e of db.listEntries(ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (!from || e.date >= from) && (!to || e.date <= to)).sort((a, b) => a.date.localeCompare(b.date)))
+    rows.push([...(many ? [u.name] : []), e.date, KIND_NAME[e.kind], e.party || '', e.description || '', e.category || '', e.kind === 'reimbursement' ? e.paid_with || '' : '', e.kind === 'petty_cash_in' ? e.amount : null, e.kind !== 'petty_cash_in' ? e.amount : null, e.currency || 'FJD',
+      e.vat_amount ?? null, e.receipt_no || '', e.receiptId ? 'Yes' : 'No', e.state === 'paid' ? `Paid ${e.paidOn || ''}` : e.state === 'approved' ? 'Approved' : e.needsReview && !e.reviewed ? 'To check' : 'Submitted', e.approval ? e.approval.by : '']);
+  return { name: 'Receipts', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Type', 22), C('Paid to', 22), C('What', 30), C('Category', 18), C('Paid with', 16), C('Cash in', 11, 'money'), C('Spent', 11, 'money'), C('Currency', 9), C('VAT', 10, 'money'), C('Receipt #', 12), C('Photo', 7), C('Status', 14), C('Approved by', 16)], rows, total: ['Cash in', 'Spent', 'VAT'] };
+}
+function todoSheet(ws, people, many, from = '', to = '') {   // with dates: what was added in them, plus anything still open
+  const rows = []; let n = 0;
+  for (const u of people) for (const t of db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND status<>'cleared' ORDER BY category, created_at", ws, u.id).filter(t => !from || t.status === 'open' || (t.created_at.slice(0, 10) >= from && t.created_at.slice(0, 10) <= to)))
+    rows.push([...(many ? [u.name] : []), ++n, t.text, t.category, t.starred ? '★' : '', t.status === 'done' ? 'Done' : 'Open', t.created_at.slice(0, 10), t.event_id ? 'Yes' : '', t.group_id ? 'Similar to an earlier item' : '', t.source === 'upload' ? 'Uploaded list' : 'Note']);
+  return { name: 'To-do', columns: [...(many ? [C('Name', 20)] : []), C('#', 5, 'int'), C('Item', 46), C('Category', 18), C('Main list', 9), C('Status', 9), C('Added', 14, 'date'), C('On schedule', 11), C('Grouped', 22), C('From', 13)], rows };
+}
+// V0.13.1: Excel (default), CSV or PDF, picked on Downloads and shares (?format=xlsx|csv|pdf). CSV with more than one sheet is a zip
+// with one CSV file per sheet.
+function withTotals(sh) {
+  const cols = sh.columns, want = new Set(sh.total || []); if (!want.size || !sh.rows.length) return sh;
+  // V0.18 (review 5): with more than one currency in the sheet, money columns total the Fiji dollar rows only, and the line says what was left out
+  const ci = cols.findIndex(c => c.h === 'Currency'), curs = ci >= 0 ? [...new Set(sh.rows.map(r => r[ci] || 'FJD'))] : [], mixed = curs.length > 1;
+  const rowsFor = (c) => (mixed && c.t === 'money' ? sh.rows.filter(r => (r[ci] || 'FJD') === 'FJD') : sh.rows);
+  const totalRow = cols.map((c, i) => want.has(c.h) ? Math.round(rowsFor(c).reduce((n, r) => n + (Number(r[i]) || 0), 0) * 100) / 100 : null);
+  if (mixed) { const amt = Math.max(cols.findIndex(c => c.h === 'Spent'), cols.findIndex(c => c.t === 'money' && want.has(c.h))), left = {}; for (const r of sh.rows) { const c = r[ci] || 'FJD'; if (c !== 'FJD' && amt >= 0) left[c] = Math.round(((left[c] || 0) + (Number(r[amt]) || 0)) * 100) / 100; }
+    totalRow[ci] = 'FJD only'; totalRow[0] = `Total in Fiji dollars (not added: ${sayTotals(left)})`; }
+  const hi = cols.findIndex(c => c.h === 'Worked (hours)'), ti = cols.findIndex(c => c.h === 'Worked (h:mm)');
+  if (hi >= 0 && ti >= 0 && totalRow[hi] != null) totalRow[ti] = fmtHours(Math.round(totalRow[hi] * 60));
+  if (totalRow[0] == null) totalRow[0] = 'Total';
+  return { ...sh, totalRow };
+}
+const fmtOf = (req) => ['csv', 'pdf'].includes(req.query.format) ? req.query.format : 'xlsx';
+// V0.20 (review 23): each organisation's own spreadsheets. Its colours, the Timesheet and Schedule columns it does not need, and the parts
+// of the daily report's front page it does not use. Kept in the workspace settings under "sheets", one entry per organisation.
+const SHEET_THEMES = {
+  sadina: { name: 'SaDina orange and yellow', band: 'FF6B1A', head: 'FFD652', alt: 'FFF6E3', line: 'EBDDBE' },
+  ocean: { name: 'Ocean blue', band: '1F5F8B', head: 'CFE6F5', alt: 'F2F8FC', line: 'D4E3EE' },
+  forest: { name: 'Forest green', band: '2E6B3F', head: 'D6EDD9', alt: 'F3F9F3', line: 'D5E5D7' },
+  charcoal: { name: 'Charcoal grey', band: '333A40', head: 'E3E6E8', alt: 'F5F6F7', line: 'DADDE0' },
+  berry: { name: 'Berry red', band: '8E2C5A', head: 'F6D7E6', alt: 'FCF3F7', line: 'EBD3DF' },
+};
+const SHEET_COLUMNS = {   // the columns an organisation can leave out (Name and Date always stay)
+  Timesheet: ['Shift', 'First in', 'Last out', 'Break (min)', 'Worked (h:mm)', 'Worked (hours)', 'What I worked on', 'Flags', 'Changed by a manager'],
+  Schedule: ['Start', 'End', 'Break', 'Hours', 'Category', 'What', 'Done', 'Confirmed'],
+};
+const DAILY_PARTS = [['day', 'The day (big numbers)'], ['who', 'Who is on and who is off'], ['open', 'Opened and closed'], ['money', 'Money'], ['complaints', 'Guest complaints'], ['accidents', 'Accidents and injuries'], ['comments', "Manager's comments"], ['signed', 'Signed']];
+const sheetStyle = (ws, org) => { const all = db.getSettings(ws).sheets || {}, st = all[org || ''] || {}; return { theme: SHEET_THEMES[st.theme] ? st.theme : 'sadina', hide: { Timesheet: st.hide?.Timesheet || [], Schedule: st.hide?.Schedule || [] }, daily: st.daily || [], updatedBy: st.updatedBy || '', updatedAt: st.updatedAt || '' }; };
+function styled(sh, st) {
+  if (sh.layout === 'report') return { ...sh, sections: sh.sections.filter(x => !x.key || !st.daily.includes(x.key)) };
+  const hide = (st.hide[sh.name] || []).filter(h => (SHEET_COLUMNS[sh.name] || []).includes(h));
+  if (!hide.length || !sh.columns) return sh;
+  const keep = sh.columns.map((c, i) => (hide.includes(c.h) ? -1 : i)).filter(i => i >= 0);
+  return { ...sh, columns: keep.map(i => sh.columns[i]), rows: sh.rows.map(r => keep.map(i => r[i])), ...(sh.totalRow ? { totalRow: keep.map(i => sh.totalRow[i]) } : {}), total: (sh.total || []).filter(h => !hide.includes(h)) };
+}
+const canStyle = (req, org) => isAdmin(req.user) || (req.user.role === 'ceo' && (req.user.org || '') === (org || ''));
+app.get('/api/sheets/style', wrap(async (req, res) => {
+  const org = isAdmin(req.user) ? String(req.query.org ?? req.user.org ?? '') : req.user.org || '';
+  if (!canStyle(req, org)) throw bad(403, 'C-suite or the admin sets up the spreadsheets.');
+  res.json({ org, orgs: isAdmin(req.user) ? db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND active=1 ORDER BY org", req.ws).map(r => r.org) : undefined, style: sheetStyle(req.ws, org), themes: Object.entries(SHEET_THEMES).map(([k, t]) => ({ key: k, ...t })), columns: SHEET_COLUMNS, dailyParts: DAILY_PARTS.map(([key, label]) => ({ key, label })) });
+}));
+app.put('/api/sheets/style', wrap(async (req, res) => {
+  const org = isAdmin(req.user) ? String(req.body.org ?? req.user.org ?? '') : req.user.org || '';
+  if (!canStyle(req, org)) throw bad(403, 'C-suite or the admin sets up the spreadsheets.');
+  const b = req.body, pick = (list, ok) => [...new Set((Array.isArray(list) ? list : []).filter(x => ok.includes(x)))];
+  const st = { theme: SHEET_THEMES[b.theme] ? b.theme : 'sadina', hide: { Timesheet: pick(b.hide?.Timesheet, SHEET_COLUMNS.Timesheet), Schedule: pick(b.hide?.Schedule, SHEET_COLUMNS.Schedule) },
+    daily: pick(b.daily, DAILY_PARTS.map(([k]) => k)), updatedBy: req.user.name, updatedAt: new Date().toISOString() };
+  const S = db.getSettings(req.ws); db.setSettings(req.ws, { ...S, sheets: { ...(S.sheets || {}), [org]: st } });
+  db.audit(req.ws, 'sheet-style', org || '(no organisation)', st, req.user.name);
+  res.json({ ok: true, org, style: sheetStyle(req.ws, org) });
+}));
+async function sendSheets(res, filename, payload, format = 'xlsx') {
+  const base = filename.replace(/\.xlsx$/, '');
+  const sorg = res.locals.sheetOrg ?? res.req.user?.org ?? '', st = sheetStyle(res.req.ws, sorg);
+  payload = { ...payload, style: SHEET_THEMES[st.theme], sheets: payload.sheets.map(sh => styled(sh, st)) };   // V0.20 (review 23)
+  const lg = logoFor(sorg); if (lg) payload = { ...payload, logo: { file: lg.file, w: lg.w, h: lg.h } };
+  // V0.14: totals are worked out here and written as numbers (not only as formulas), so they show on a phone, in Numbers and in the
+  // preview, which do not work formulas out. Each sheet gets a "Total" line under the columns it lists in "total".
+  payload = { ...payload, sheets: payload.sheets.map(withTotals) };
+  if (format === 'pdf') return res.type('application/pdf').attachment(base + '.pdf').send(toPdf({ ...payload, logo: lg ? { ...payload.logo, jpeg: fs.readFileSync(lg.file) } : null }));
+  if (format === 'csv' && payload.sheets.length === 1) return res.type('text/csv; charset=utf-8').attachment(base + '.csv').send(toCsv(payload.sheets[0]));
+  const tmp = path.join(DATA, `x-${crypto.randomUUID()}`); fs.mkdirSync(tmp, { recursive: true });
+  const pj = path.join(tmp, 'p.json'), out = path.join(tmp, format === 'csv' ? 'out.zip' : 'out.xlsx');
+  fs.writeFileSync(pj, JSON.stringify(format === 'csv' ? { files: [], texts: Object.fromEntries(payload.sheets.map(sh => [`${base}_${sh.name.replace(/\W+/g, '_')}.csv`, toCsv(sh)])) } : payload));
+  try { await runPython(['-I', path.join(__dirname, 'export', format === 'csv' ? 'zip_files.py' : 'sheets_xlsx.py'), pj, out]); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
+  res.download(out, format === 'csv' ? base + '_csv.zip' : filename, () => fs.rmSync(tmp, { recursive: true, force: true }));
+}
+// Whose data: "scope=team" for a manager (everyone in their organisation), "user=<id>" for one person they can see, otherwise me.
+function exportPeople(req) {
+  if (req.query.scope === 'team') { if (!can.review(req.user)) throw bad(403, 'Only a manager can download the team.'); const ids = scopeIds(req); return db.all('SELECT * FROM users WHERE workspace_id=? AND active=1 ORDER BY name', req.ws).filter(u => ids.has(u.id)); }
+  // V0.18 (review 14): Downloads & shares lists the people; a manager picks one or more (?users=a,b), or everyone (scope=team)
+  if (req.query.users) {
+    const ids = [...new Set(String(req.query.users).split(',').map(x => x.trim()).filter(Boolean))].slice(0, 200);
+    if (ids.some(id => id !== req.user.id) && !can.seeAll(req.user)) throw bad(403, 'You can download your own files.');
+    const out = ids.map(id => { if (!inScope(req, id)) throw bad(404, 'No such person'); return db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, id); });
+    if (!out.length || out.some(u => !u)) throw bad(404, 'No such person');
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  if (req.query.user && req.query.user !== req.user.id) { if (!can.seeAll(req.user) || !inScope(req, req.query.user)) throw bad(404, 'No such person'); return [db.get('SELECT * FROM users WHERE id=?', req.query.user)]; }
+  return [req.user];
+}
+const fileName = (what, people, req) => `SaDina_${what}_${req.query.scope === 'team' ? (req.user.org || 'Team').replace(/\W+/g, '_') : people.length > 1 ? `${people.length}_people` : people[0].name.replace(/\W+/g, '_')}_${todayStr()}.xlsx`;
+const subtitle = (people, req, extra) => `${req.query.scope === 'team' ? `${req.user.org || 'Team'}: everyone` : people.length > 1 ? people.map(u => u.name).join(', ') : `${people[0].name}${people[0].org ? ', ' + people[0].org : ''}`}${extra ? ' · ' + extra : ''} · made ${todayStr()} by SaDina`;
+app.get('/api/export/time', wrap(async (req, res) => {
+  const people = exportPeople(req), { from, to } = rangeOf(req.query), many = people.length > 1;
+  db.audit(req.ws, 'export-time', null, { from, to, n: people.length }, req.user.name);
+  // V0.13: "Share my schedule" and "Share my timesheet" are separate files (only=schedule / only=timesheet); without "only", both sheets.
+  const only = ['schedule', 'timesheet'].includes(req.query.only) ? req.query.only : '';
+  const sheets = [...(only !== 'timesheet' ? [scheduleSheet(req.ws, people, from, to, many)] : []), ...(only !== 'schedule' ? [timesheetSheet(req.ws, people, from, to, many)] : [])];
+  await sendSheets(res, fileName(only === 'schedule' ? 'Schedule' : only === 'timesheet' ? 'Timesheet' : 'Schedule_Timesheet', people, req), { title: only === 'schedule' ? 'Schedule' : only === 'timesheet' ? 'Timesheet' : 'Schedule and timesheet', subtitle: subtitle(people, req, `${from} to ${to}`), sheets }, fmtOf(req));
+}));
+const pickedRange = (q) => /^\d{4}-\d{2}-\d{2}$/.test(q.from || '') && /^\d{4}-\d{2}-\d{2}$/.test(q.to || '') ? { from: q.from, to: q.to } : { from: '', to: '' };
+app.get('/api/export/receipts', wrap(async (req, res) => {
+  const people = exportPeople(req), { from, to } = pickedRange(req.query); db.audit(req.ws, 'export-receipts', null, { n: people.length, from, to }, req.user.name);
+  await sendSheets(res, fileName('Receipts', people, req), { title: 'Receipts: expenditure ledger', subtitle: subtitle(people, req, from ? `${from} to ${to}` : ''), sheets: [receiptsSheet(req.ws, people, people.length > 1, from, to)] }, fmtOf(req));
+}));
+app.get('/api/export/todos', wrap(async (req, res) => {
+  const people = exportPeople(req), { from, to } = pickedRange(req.query); db.audit(req.ws, 'export-todos', null, { n: people.length, from, to }, req.user.name);
+  await sendSheets(res, fileName('To-do', people, req), { title: 'To-do list', subtitle: subtitle(people, req, from ? `${from} to ${to}` : ''), sheets: [todoSheet(req.ws, people, people.length > 1, from, to)] }, fmtOf(req));
+}));
+// V0.13.2: the VAT estimate from the receipts themselves (no Xero needed): the VAT on each receipt where it was read or typed,
+// otherwise worked out from the total when the receipt says VAT was charged (total × rate ÷ (1 + rate)). Always an estimate.
+function vatRows(req, people, from, to) {
+  const rate = Number(db.getSettings(req.ws).vatRate) || 0.125, rows = [];
+  for (const u of people) for (const e of db.listEntries(req.ws, { ownerId: u.id }).filter(e => ['reimbursement', 'petty_cash_out'].includes(e.kind) && (e.currency || 'FJD') === 'FJD' && (!from || e.date >= from) && (!to || e.date <= to)).sort((a, b) => a.date.localeCompare(b.date))) {
+    const given = e.vat_amount != null && e.vat_amount !== '' ? Number(e.vat_amount) : null, est = given == null && e.vat_charged === 'Y' && e.amount ? Math.round(e.amount * rate / (1 + rate) * 100) / 100 : null;
+    rows.push({ e, who: u.name, vat: given ?? est ?? 0, how: given != null ? 'On the receipt' : est != null ? 'Worked out' : 'No VAT' });
+  }
+  return { rate, rows };
+}
+app.get('/api/vat/receipts', auth.require('approve'), wrap(async (req, res) => {
+  const people = exportPeople({ ...req, query: { ...req.query, scope: 'team' } }), { from, to } = pickedRange(req.query), { rate, rows } = vatRows(req, people, from, to);
+  const sum = (f) => Math.round(rows.reduce((n, r) => n + f(r), 0) * 100) / 100;
+  res.json({ from, to, rate, receipts: rows.length, total: sum(r => r.e.amount || 0), vat: sum(r => r.vat), worked: rows.filter(r => r.how === 'Worked out').length });
+}));
+app.get('/api/export/vat', auth.require('approve'), wrap(async (req, res) => {
+  const people = exportPeople({ ...req, query: { ...req.query, scope: 'team' } }), { from, to } = pickedRange(req.query), { rate, rows } = vatRows(req, people, from, to);
+  db.audit(req.ws, 'export-vat', null, { from, to, n: rows.length }, req.user.name);
+  await sendSheets(res, `SaDina_Sales_tax_report_${(req.user.org || 'Team').replace(/\W+/g, '_')}_${todayStr()}.xlsx`, { title: 'Sales tax report (VAT on purchases, estimate)', subtitle: `${req.user.org || 'Team'}${from ? ` · ${from} to ${to}` : ''} · VAT ${Math.round(rate * 1000) / 10}% · made ${todayStr()} by SaDina`,
+    sheets: [{ name: 'VAT', columns: [C('Date', 16, 'date'), C('Name', 20), C('Paid to', 24), C('Receipt #', 12), C('Total incl VAT', 13, 'money'), C('VAT', 11, 'money'), C('VAT from', 16), C('Status', 12)],
+      rows: rows.map(r => [r.e.date, r.who, r.e.party || r.e.description || '', r.e.receipt_no || '', r.e.amount ?? null, r.vat, r.how, r.e.state === 'paid' ? 'Paid' : r.e.state === 'approved' ? 'Approved' : 'Submitted']), total: ['Total incl VAT', 'VAT'] }] }, fmtOf(req));
+}));
+// V0.13.1: the full workbook (Share all): schedule, timesheet, receipts and to-do list in one file, for me (or "scope=team" for a manager).
+app.get('/api/export/all', wrap(async (req, res) => {
+  const people = exportPeople(req), { from, to } = rangeOf(req.query), many = people.length > 1, picked = pickedRange(req.query);
+  db.audit(req.ws, 'export-all', null, { from, to, n: people.length }, req.user.name);
+  await sendSheets(res, fileName('Full_workbook', people, req), { title: 'Full workbook', subtitle: subtitle(people, req, `${from} to ${to}`),
+    sheets: [scheduleSheet(req.ws, people, from, to, many), timesheetSheet(req.ws, people, from, to, many), receiptsSheet(req.ws, people, many, picked.from, picked.to), todoSheet(req.ws, people, many, picked.from, picked.to)] }, fmtOf(req));
+}));
+// One full file for one person: schedule, timesheet, receipts and to-do list. Admins and managers only.
+app.get('/api/export/person/:id', auth.require('personExport'), wrap(async (req, res) => {
+  const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!u || !inScope(req, u.id)) throw bad(404, 'No such person');
+  const { from, to } = rangeOf(req.query), people = [u]; db.audit(req.ws, 'export-person', u.id, { from, to }, req.user.name);
+  await sendSheets(res, `SaDina_${u.name.replace(/\W+/g, '_')}_all_${todayStr()}.xlsx`, { title: `${u.name}: everything in SaDina`, subtitle: `${u.org || ''} · ${roleLabelOf(u)} · ${from} to ${to} · made ${todayStr()} by ${req.user.name}`,
+    sheets: [scheduleSheet(req.ws, people, from, to), timesheetSheet(req.ws, people, from, to), receiptsSheet(req.ws, people, false, pickedRange(req.query).from, pickedRange(req.query).to), todoSheet(req.ws, people, false, pickedRange(req.query).from, pickedRange(req.query).to)] }, fmtOf(req));
+}));
+
+// ================= V0.15: Daily report and VAT so far (managers and the admin) =================
+// One report per organisation per day. It fills itself from SaDina (clock times, receipts) and from the rows the manager adds
+// (takings and the cash-up, kitchen, extra expenses, complaints, accidents). The admin can look at any organisation (?org=).
+const dOrg = (req) => { const o = req.query.org ?? req.body?.org; return isAdmin(req.user) && o !== undefined ? String(o) : (req.user.org || ''); };
+const dDay = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v || '') ? v : todayStr());
+const dailySetup = (ws, org) => { const saved = (db.getSettings(ws).dailyByOrg || {})[org]; return setupOf(saved || { cafeName: org }); };
+const orgUsers = (ws, org) => db.all('SELECT id, name, title, org FROM users WHERE workspace_id=? AND active=1 AND org=? ORDER BY name', ws, org);
+const logRows = (ws, org, from, to, kind) => db.all(`SELECT * FROM daily_logs WHERE workspace_id=? AND org=? AND day BETWEEN ? AND ?${kind ? ' AND kind=?' : ''} ORDER BY at`, ws, org, from, to, ...(kind ? [kind] : [])).map(r => ({ id: r.id, day: r.day, kind: r.kind, data: JSON.parse(r.data), by: r.by_user, at: r.at }));
+const SPENT = new Set(['reimbursement', 'petty_cash_out']);
+function orgReceipts(ws, org, from, to) {
+  const out = [];
+  for (const u of db.all('SELECT id, name FROM users WHERE workspace_id=? AND org=?', ws, org))
+    for (const e of db.listEntries(ws, { ownerId: u.id })) if (SPENT.has(e.kind) && e.date >= from && e.date <= to) out.push({ ...e, ownerName: u.name });
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}
+function dailyReport(ws, org, day) {
+  const setup = dailySetup(ws, org), rows = logRows(ws, org, day, day), logs = { cashup: rows.filter(r => r.kind === 'cashup').pop() || null };
+  for (const k of ['kitchen', 'expense', 'complaint', 'accident']) logs[k] = rows.filter(r => r.kind === k);
+  logs.kitchen = logs.kitchen.map(r => ({ ...r.data, id: r.id }));
+  const staff = orgUsers(ws, org).map(u => ({ id: u.id, name: u.name, title: u.title, summary: clockSummary(ws, u.id, day) })).filter(p => p.summary.events.length || p.summary.shift).map(p => ({ ...p, notes: p.summary.notes.map(n => n.text) }));
+  const signoffs = rows.filter(r => r.kind === 'signoff').map(r => ({ by: r.by, at: r.at, role: r.data.role }));
+  return { org, ...buildReport({ day, setup, staff, logs, receipts: orgReceipts(ws, org, day, day), isToday: day === todayStr(), signoffs }) };
+}
+app.get('/api/daily', auth.require('review'), (req, res) => {
+  const org = dOrg(req), day = dDay(req.query.day);
+  res.json({ ...dailyReport(req.ws, org, day), today: todayStr(), orgs: isAdmin(req.user) ? [...new Set(db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND org<>''", req.ws).map(r => r.org))].sort() : null,
+    setupFull: dailySetup(req.ws, org), payMethods: PAY_METHODS });
+});
+app.put('/api/daily/setup', auth.require('review'), wrap(async (req, res) => {
+  const org = dOrg(req), S = db.getSettings(req.ws); let next;
+  try { next = cleanSetup(req.body || {}, dailySetup(req.ws, org)); } catch (e) { throw bad(400, e.message); }
+  db.setSettings(req.ws, { ...S, dailyByOrg: { ...(S.dailyByOrg || {}), [org]: next } }); db.audit(req.ws, 'daily-setup', org, Object.keys(req.body || {}), req.user.name);
+  res.json(next);
+}));
+// Add a row. Takings and the cash-up are one row a day: adding again changes it.
+app.post('/api/daily/log', auth.require('review'), wrap(async (req, res) => {
+  const org = dOrg(req), day = dDay(req.body.day), kind = String(req.body.kind || '');
+  if (!LOG_KINDS.includes(kind)) throw bad(400, 'Unknown kind');
+  if (day > todayStr()) throw bad(400, 'That day has not happened yet.');
+  let data; try { data = cleanLog(kind, req.body.data || {}); } catch (e) { throw bad(400, e.message); }
+  const at = new Date().toISOString(), had = kind === 'cashup' ? logRows(req.ws, org, day, day, 'cashup').pop() : null;
+  if (had) { data = { ...had.data, ...Object.fromEntries(Object.entries(data).filter(([k]) => (req.body.data || {})[k] !== undefined)) }; db.run('UPDATE daily_logs SET data=?, by_user=?, at=? WHERE id=?', JSON.stringify(data), req.user.name, at, had.id); }
+  const id = had?.id || crypto.randomUUID();
+  if (!had) db.run('INSERT INTO daily_logs(id,workspace_id,org,day,kind,data,by_user,at) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, org, day, kind, JSON.stringify(data), req.user.name, at);
+  db.audit(req.ws, 'daily-' + kind, id, { day, org, ...data }, req.user.name);
+  res.json({ id, kind, day, data });
+}));
+const ownLog = (req) => { const r = db.get('SELECT * FROM daily_logs WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!r || (!isAdmin(req.user) && r.org !== (req.user.org || ''))) throw bad(404, 'Not found'); return r; };
+app.patch('/api/daily/log/:id', auth.require('review'), wrap(async (req, res) => {
+  const r = ownLog(req); if (r.kind === 'signoff') throw bad(400, 'A sign-off cannot be changed.');
+  let data; try { data = cleanLog(r.kind, { ...JSON.parse(r.data), ...(req.body.data || {}) }); } catch (e) { throw bad(400, e.message); }
+  db.run('UPDATE daily_logs SET data=?, by_user=?, at=? WHERE id=?', JSON.stringify(data), req.user.name, new Date().toISOString(), r.id);
+  db.audit(req.ws, 'daily-edit', r.id, { from: JSON.parse(r.data), to: data }, req.user.name); res.json({ id: r.id, data });
+}));
+app.delete('/api/daily/log/:id', auth.require('review'), wrap(async (req, res) => {
+  const r = ownLog(req); if (r.kind === 'signoff') throw bad(400, 'A sign-off cannot be removed.');
+  db.run('DELETE FROM daily_logs WHERE id=?', r.id); db.audit(req.ws, 'daily-remove', r.id, { kind: r.kind, day: r.day, data: JSON.parse(r.data) }, req.user.name); res.json({ ok: true });
+}));
+// "Say or type": rows to check, nothing saved. The quick reader always runs; the AI adds what it understood.
+app.post('/api/daily/parse', auth.require('review'), wrap(async (req, res) => {
+  const text = String(req.body.text || '').trim().slice(0, 4000); if (!text) throw bad(400, 'Say or type what happened today.');
+  const setup = dailySetup(req.ws, dOrg(req)), q = quickRead(text, setup.menu);
+  let m = {}; try { m = await readDaily(text, setup); } catch {}
+  const clean = (kind, a) => (Array.isArray(a) ? a : []).map(x => { try { return cleanLog(kind, x); } catch { return null; } }).filter(Boolean);
+  const cu = { ...(q.cashup || {}), ...Object.fromEntries(Object.entries(m.cashup || {}).filter(([, v]) => v !== '' && v != null)) };
+  const kitchen = clean('kitchen', m.kitchen?.length ? m.kitchen : q.kitchen);
+  res.json({ cashup: Object.keys(cu).length ? Object.fromEntries(Object.entries(cleanLog('cashup', cu)).filter(([k]) => cu[k] !== undefined)) : null,
+    kitchen, expenses: clean('expense', m.expenses), complaints: clean('complaint', m.complaints), accidents: clean('accident', m.accidents) });
+}));
+// Prepared by (the first manager to sign) and reviewed by (a different person). Kept for good, like the month-end sign-off.
+app.post('/api/daily/signoff', auth.require('review'), wrap(async (req, res) => {
+  const org = dOrg(req), day = dDay(req.body.day), have = logRows(req.ws, org, day, day, 'signoff');
+  if (have.some(r => r.by === req.user.name)) throw bad(409, 'You have already signed this day.');
+  if (have.length >= 2) throw bad(409, 'This day is already prepared and reviewed.');
+  const role = have.length ? 'Reviewed by' : 'Prepared by', rep = dailyReport(req.ws, org, day), id = crypto.randomUUID(), at = new Date().toISOString();
+  db.run('INSERT INTO daily_logs(id,workspace_id,org,day,kind,data,by_user,at) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, org, day, 'signoff', JSON.stringify({ role, glance: rep.glance }), req.user.name, at);
+  db.audit(req.ws, 'daily-signoff', id, { day, org, role, ...rep.glance }, req.user.name); res.json({ by: req.user.name, at, role });
+}));
+// The report as a spreadsheet or PDF (with the company logo), one sheet per section.
+app.get('/api/daily/export', auth.require('review'), wrap(async (req, res) => {
+  const org = dOrg(req), day = dDay(req.query.day), r = dailyReport(req.ws, org, day), g = r.glance, money = (v) => (v == null ? null : v);
+  res.locals.sheetOrg = org;   // V0.20: that organisation's own look
+  // V0.19 (review 17): the front page reads like a report: the day in big numbers, the money as ruled lines, a box for each complaint and
+  // accident, the manager's comments in a box, then who signed. The tables after it are as before, in the new look.
+  const hm = (m) => `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, '0')}m`, cash = r.cash;
+  const front = { name: 'Day at a glance', layout: 'report', sections: [
+    { key: 'day', type: 'tiles', title: 'The day', tiles: [
+      // V0.20 (review 24): "Staff hours", and who is on and who is off below
+      { label: 'Staff hours', value: hm(Math.round((Number(g.hours) || 0) * 60)), note: `${g.late} late, ${g.leftEarly} left early` },
+      { label: todayStr() === day ? 'On now' : 'Worked', value: `${g.on.length} of ${g.staff}`, note: g.absent ? `${g.absent} absent` : 'nobody absent' },
+      { label: 'Dishes made', value: g.dishesMade ?? 0, note: 'food' }, { label: 'Drinks sold', value: g.drinksSold ?? 0, note: 'drinks' }] },
+    { key: 'who', type: 'boxes', title: 'Who is on and who is off', boxes: [
+      { head: todayStr() === day ? 'On now' : 'Worked', text: g.on.map(p => `${p.name} (${p.note})`).join(', ') || 'Nobody' },
+      { head: 'Off', text: g.off.map(p => p.note ? `${p.name} (${p.note})` : p.name).join(', ') || 'Nobody' }] },
+    { key: 'open', type: 'lines', title: 'Opened and closed', lines: [{ label: 'Opened at', value: r.opened || 'not recorded' }, { label: 'Closed at', value: r.closed || 'not recorded' }, ...(r.weather ? [{ label: 'Weather and events', value: r.weather }] : [])] },
+    { key: 'money', type: 'lines', title: 'Money (FJ$)', lines: [
+      ...r.takings.map(t => ({ label: t.label, value: money(t.amount), t: 'money' })),
+      { label: 'Daily sales', value: r.totalTakings, t: 'money', style: 'total' },
+      { label: `Costs today (${r.expenses.length} receipt${r.expenses.length === 1 ? '' : 's'})`, value: g.expenditure == null ? null : -Math.abs(g.expenditure), t: 'money' },
+      { label: 'Sales less costs', value: g.net, t: 'money', style: 'key' },
+      ...(cash ? [{ label: 'Opening float' + (cash.floatStandard ? ' (standard)' : ''), value: cash.float, t: 'money' }, { label: 'Expected cash in till', value: cash.expected, t: 'money' },
+        { label: 'Cash counted at close', value: money(cash.counted) ?? 'Not counted', t: 'money' }, { label: 'Over / (short)', value: money(cash.overShort) ?? 'Not counted', t: 'money', style: 'sub' }] : [{ label: 'No cash-up entered for this day', value: null }])] },
+    { key: 'complaints', type: 'boxes', title: 'Guest complaints', empty: 'None today.', boxes: r.complaints.map(c => ({ head: [c.time, c.guest, c.type].filter(Boolean).join(' · ') || 'Complaint', tag: c.resolved === 'Y' ? 'Resolved' : 'Not resolved', good: c.resolved === 'Y', text: c.text, foot: c.action ? 'Action: ' + c.action : '' })) },
+    { key: 'accidents', type: 'boxes', title: 'Accidents and injuries', empty: 'None today.', boxes: r.accidents.map(a => ({ head: [a.time, a.person, a.who, a.where].filter(Boolean).join(' · ') || 'Accident', tag: a.firstAid === 'Y' ? 'First aid given' : 'No first aid', good: null, text: a.what, foot: a.action ? 'Action: ' + a.action : '' })) },
+    { key: 'comments', type: 'note', title: "Manager's comments", text: r.comments || '' },
+    { key: 'signed', type: 'lines', title: 'Signed', lines: r.signoffs.length ? r.signoffs.map(x => ({ label: `${x.role}: ${x.by}`, value: x.at.slice(0, 16).replace('T', ' ') })) : [{ label: 'Not signed yet', value: '' }] }] };
+  const sheets = [front,
+    { name: 'Day details', columns: [C('Item', 34), C('Value', 22)], rows: [['Cafe', r.setup.cafeName || org], ['Manager', [r.setup.managerName, r.setup.managerTitle].filter(Boolean).join(', ')], ['Date', day], ['Opened at', r.opened], ['Closed at', r.closed], ['Weather / events', r.weather],
+      ['Staff rostered (incl. absent)', g.staff], ['Total staff hours worked', g.hours], ['Late arrivals / left early', `${g.late} late / ${g.leftEarly} left early`], ['Absent / no arrival time', g.absent], ['Dishes cooked (food made)', g.dishesMade], ['Drinks served (sold)', g.drinksSold],
+      ['Daily sales (FJ$)', g.takings], ['Costs (FJ$)', g.expenditure], ['Sales less costs (FJ$)', g.net], ['Cash in till over / (short) (FJ$)', g.overShort == null ? 'Not counted' : g.overShort],
+      ['Guest complaints', `${g.complaints} (${g.unresolved} unresolved)`], ['Accidents / injuries', g.accidents], ["Manager's comments", r.comments], ...r.signoffs.map(x => [x.role, `${x.by}, ${x.at.slice(0, 16).replace('T', ' ')}`])] },
+    { name: 'Attendance', columns: [C('Staff name', 22), C('Role', 16), C('Rostered', 18), C('Arrival', 9), C('Knock-off', 9), C('Break (min)', 10, 'int'), C('Hours worked', 11, 'hours'), C('Status', 18), C('Notes', 36)],
+      rows: r.attendance.map(a => [a.name, a.role, a.rostered, a.arrived, a.left, a.breakMinutes, a.hours, a.status, a.notes]), total: ['Hours worked'] },
+    { name: 'Kitchen', columns: [C('Menu item', 22), C('Food or Drink', 12), C('Made', 9, 'int'), C('Sold', 9, 'int'), C('Left over', 10, 'int'), C('Notes', 36)], rows: r.kitchen.map(k => [k.item, k.type, k.made, k.sold, k.left, k.notes]), total: ['Made', 'Sold', 'Left over'] },
+    { name: 'Sales and cash', columns: [C('Sales and cash check', 34), C('Amount (FJ$)', 14, 'money')], rows: [...r.takings.map(t => [t.label, money(t.amount)]), ['Daily sales', r.totalTakings], ['', null],
+      ...(r.cash ? [['Opening float' + (r.cash.floatStandard ? ' (standard)' : ''), r.cash.float], ['Add: cash sales', r.cash.cashSales], ['Less: expenses paid from till cash', r.cash.tillOut], ['Expected cash in till', r.cash.expected], ['Cash counted at close', money(r.cash.counted)], ['Over / (short)', money(r.cash.overShort)]] : [['No takings entered for this day', null]])] },
+    { name: 'Expenses', columns: [C('Paid to', 22), C('What was bought', 28), C('Category', 18), C('Receipt #', 11), C('Paid from', 22), C('Amount (FJ$)', 12, 'money'), C('VAT', 9, 'money'), C('Notes', 26)], rows: r.expenses.map(x => [x.paidTo, x.what, x.category, x.receiptNo, x.paidFrom, x.amount, x.vat, x.notes]), total: ['Amount (FJ$)', 'VAT'] },
+    { name: 'Complaints', columns: [C('Time', 8), C('Guest / table', 18), C('Type', 16), C('Complaint', 40), C('Resolved?', 9), C('Action taken', 32)], rows: r.complaints.map(c => [c.time, c.guest, c.type, c.text, c.resolved, c.action]) },
+    { name: 'Accidents', columns: [C('Time', 8), C('Person', 18), C('Staff / guest', 12), C('Where', 18), C('What happened', 40), C('First aid?', 9), C('Action taken / who was told', 32)], rows: r.accidents.map(a => [a.time, a.person, a.who, a.where, a.what, a.firstAid, a.action]) },
+  ];
+  const longDay = new Date(day + 'T12:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  await sendSheets(res, `${(r.setup.cafeName || org || 'SaDina').replace(/[^\w -]/g, '')} daily report ${day}.xlsx`, { title: `${r.setup.cafeName || org || 'SaDina'}: daily manager's report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
+}));
+// VAT so far: today, this week and month to date, from the takings on the daily reports and the VAT on receipts.
+app.get('/api/vat/sofar', auth.require('review'), (req, res) => {
+  const org = dOrg(req), today = todayStr(), mon = new Date(today + 'T00:00:00Z'); mon.setUTCDate(mon.getUTCDate() - ((mon.getUTCDay() + 6) % 7));
+  const from = [today.slice(0, 8) + '01', mon.toISOString().slice(0, 10)].sort()[0];   // the earlier of the 1st and Monday
+  const takingsByDay = {}; for (const r of logRows(req.ws, org, from, today, 'cashup')) takingsByDay[r.day] = PAY_METHODS.reduce((n, [k]) => n + (Number(r.data[k]) || 0), 0);
+  const rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
+  res.json({ org, today, hasReplay: !!db.get('SELECT 1 FROM vat_lines WHERE workspace_id=? LIMIT 1', vatKey(req)), ...vatSoFar({ today, rate, setup: dailySetup(req.ws, org), takingsByDay, receipts: orgReceipts(req.ws, org, from, today) }) });
+});
+// The money strip at the top of a manager's Home: today's takings, costs, the difference and VAT so far today.
+app.get('/api/daily/strip', auth.require('review'), (req, res) => {
+  const org = dOrg(req), r = dailyReport(req.ws, org, todayStr()), rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
+  const v = vatSoFar({ today: todayStr(), rate, setup: dailySetup(req.ws, org), takingsByDay: { [todayStr()]: r.totalTakings }, receipts: orgReceipts(req.ws, org, todayStr(), todayStr()) }).periods[0];
+  res.json({ takings: r.glance.takings, costs: r.glance.expenditure, net: r.glance.net, vat: v.net, hasTakings: !!r.cash, staffIn: r.attendance.filter(a => /Still in|On time|Late/.test(a.status) && !a.left).length });
+});
+
+// ================= V0.15.1: one person's records, for their manager or the admin =================
+// From the "Your team" row on Home (or Users, or the Daily report): their timesheet, schedule and receipts for a month, in one place.
+// Only people the manager can already see (their organisation; the admin sees everyone). Looking is written in the audit log.
+app.get('/api/people/:id/records', auth.require('review'), wrap(async (req, res) => {
+  const u = db.get('SELECT id,name,title,org,role,role_label,profile,photo FROM users WHERE workspace_id=? AND id=?', req.ws, req.params.id);
+  if (!u || !inScope(req, u.id)) throw bad(404, 'No such person');
+  const month = /^\d{4}-\d{2}$/.test(req.query.month || '') ? req.query.month : todayStr().slice(0, 7);
+  // V0.16: or one week (Monday to Sunday) with ?week=<any day in it>
+  let from = month + '-01', to = new Date(Date.UTC(+month.slice(0, 4), +month.slice(5, 7), 0)).toISOString().slice(0, 10), today = todayStr();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '')) { const d = new Date(req.query.week + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7)); from = d.toISOString().slice(0, 10); d.setUTCDate(d.getUTCDate() + 6); to = d.toISOString().slice(0, 10); }
+  const events = db.listEntries(req.ws, { ownerId: u.id, kind: 'event' }).filter(e => e.date >= from && e.date <= to).sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || '')));
+  const days = [...new Set([...db.all('SELECT DISTINCT day FROM clock_events WHERE workspace_id=? AND user_id=? AND day BETWEEN ? AND ?', req.ws, u.id, from, to).map(r => r.day),
+    ...events.filter(e => e.category === 'Shift' && e.date <= today).map(e => e.date)])].sort().reverse();
+  const timesheet = days.map(day => { const sm = clockSummary(req.ws, u.id, day); return { day, events: sm.events.map(e => ({ id: e.id, kind: e.kind, local: e.local })), locked: !!monthLocked(req.ws, u.id, day), shift: sm.shift, firstIn: sm.firstIn, lastOut: sm.lastOut, state: sm.state, breakMinutes: sm.breakMinutes, workedMinutes: sm.workedMinutes, worked: fmtHours(sm.workedMinutes), flags: sm.flags.filter(f => f.level !== 'info').map(f => f.msg), notes: sm.notes.map(n => n.text), changed: sm.events.some(e => e.note) }; });
+  // V0.17: a receipt dated in an earlier month (a September receipt sent in today) used to be invisible here. Now a receipt still
+  // waiting for a decision always shows, and others show by their date or by the day they were sent in.
+  const sentIn = (e) => (e.createdAt || '').slice(0, 10);
+  const receipts = db.listEntries(req.ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (e.state === 'submitted' || (e.date >= from && e.date <= to) || (sentIn(e) >= from && sentIn(e) <= to))).sort((a, b) => b.date.localeCompare(a.date)).map(decorateFor(req))
+    .map(e => ({ id: e.id, date: e.date, kind: e.kind, kindName: KIND_NAME[e.kind], party: e.party || '', description: e.description || '', category: e.category || '', amount: e.amount, currency: e.currency || 'FJD', vat: e.vat_amount ?? null, receiptId: e.receiptId || null, pages: e.receiptId ? (db.getReceipt(req.ws, e.receiptId)?.pages || 1) : 0, state: e.state, toCheck: !!(e.needsReview && !e.reviewed), approvedBy: e.approval?.by || '', flags: (e.flags || []).map(f => f.msg || f.text || f.id).filter(Boolean), query: e.query || null, canApprove: e.state === 'submitted' && (e.ownerId !== req.user.id || ['ceo', 'admin'].includes(req.user.role)) }));
+  const now = clockSummary(req.ws, u.id, today);
+  const r2 = (n) => Math.round(n * 100) / 100;
+  db.audit(req.ws, 'person-view', u.id, { month }, req.user.name);
+  res.json({ person: { id: u.id, name: u.name, title: u.title || '', org: u.org || '', roleLabel: roleLabelOf(u), voice: u.profile === 'voice', photoV: u.photo || '' }, month, from, to, week: !!req.query.week,
+    now: { state: now.state, firstIn: now.firstIn, lastOut: now.lastOut, worked: fmtHours(now.workedMinutes), shift: now.shift },
+    totals: { hours: r2(timesheet.reduce((n, d) => n + d.workedMinutes, 0) / 60), daysWorked: timesheet.filter(d => d.workedMinutes > 0).length, flagged: timesheet.filter(d => d.flags.length).length,
+      spent: byCurrency(receipts.filter(e => e.kind !== 'petty_cash_in')).FJD || 0, spentBy: byCurrency(receipts.filter(e => e.kind !== 'petty_cash_in')), cashIn: r2(receipts.filter(e => e.kind === 'petty_cash_in').reduce((n, e) => n + (Number(e.amount) || 0), 0)), toApprove: receipts.filter(e => e.state === 'submitted').length,
+      shifts: events.filter(e => e.category === 'Shift').length },
+    timesheet, schedule: events.map(e => ({ id: e.id, date: e.date, start: e.start || '', end: e.end || '', category: e.category || '', title: e.title || '', breakStart: e.break_start || '', breakMin: e.break_min || 0, confirmed: e.confirmed || null })), receipts });
+}));
+
+// ================= V0.14: company logo on spreadsheets and PDFs (managers and the admin) =================
+app.post('/api/logo', auth.require('editPeople'), upload.single('image'), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'Choose a picture of the logo.');
+  let out; try { out = await sharp(await readablePhoto(req.file.buffer)).rotate().resize(600, 200, { fit: 'inside', withoutEnlargement: true }).flatten({ background: '#ffffff' }).jpeg({ quality: 90 }).toBuffer({ resolveWithObject: true }); } catch { throw bad(400, 'That does not look like a picture.'); }
+  const k = logoKey(req.user.org), v = Date.now().toString(36);
+  fs.writeFileSync(path.join(LOGOS, k + '.jpg'), out.data); fs.writeFileSync(path.join(LOGOS, k + '.json'), JSON.stringify({ w: out.info.width, h: out.info.height, v, org: req.user.org || '' }));
+  db.audit(req.ws, 'logo', req.user.org || '', { w: out.info.width, h: out.info.height }, req.user.name); res.json({ ok: true, v });
+}));
+app.get('/api/logo', (req, res) => { const l = logoFor(req.user.org); if (!l) return res.status(404).end(); res.set('cache-control', 'private, max-age=3600'); res.sendFile(l.file); });
+app.delete('/api/logo', auth.require('editPeople'), (req, res) => { const k = logoKey(req.user.org); for (const x of ['.jpg', '.json']) fs.rmSync(path.join(LOGOS, k + x), { force: true }); db.audit(req.ws, 'logo-remove', req.user.org || '', {}, req.user.name); res.json({ ok: true }); });
+
+// ================= V0.12: learning our accents =================
+// Each person can agree to their recordings being used to teach SaDina their accent. The admin can download the agreed recordings with
+// what was said, as a training set for the Whisper model on the Mac. Nothing is used without that person's yes.
+app.post('/api/me/consent', wrap(async (req, res) => {
+  db.run('UPDATE users SET speech_consent=?, speech_chosen=1 WHERE id=?', req.body.speech ? 1 : 0, req.user.id);
+  db.audit(req.ws, 'speech-consent', req.user.id, { speech: !!req.body.speech }, req.user.name); res.json({ ok: true, speech: !!req.body.speech });
+}));
+app.get('/api/speech/training', auth.require('adminOnly'), wrap(async (req, res) => {
+  const rows = db.all("SELECT v.*, u.name AS who FROM voice_notes v JOIN users u ON u.id=v.owner_id WHERE v.workspace_id=? AND u.speech_consent=1 AND coalesce(v.transcript,'')<>'' ORDER BY v.created_at", req.ws);
+  if (!rows.length) throw bad(404, 'No recordings yet from people who agreed. Each person turns this on in Settings.');
+  const files = rows.map(v => ({ src: path.join(VOICE, path.basename(v.file)), name: `audio/${path.basename(v.file)}` }));
+  const tsv = ['file\tperson\tlanguage\ttext\trecorded', ...rows.map(v => [`audio/${path.basename(v.file)}`, v.who, v.lang || '', String(v.transcript).replace(/\s+/g, ' '), v.created_at].join('\t'))].join('\n');
+  const tmp = path.join(DATA, `t-${crypto.randomUUID()}`); fs.mkdirSync(tmp, { recursive: true });
+  const pj = path.join(tmp, 'p.json'), out = path.join(tmp, 'out.zip');
+  fs.writeFileSync(pj, JSON.stringify({ files, texts: { 'transcripts.tsv': tsv, 'README.txt': 'SaDina speech training set. Each line of transcripts.tsv is a recording and what SaDina heard. Check and correct the text before using it to train, then keep this file private: it holds people\'s voices.\n' } }));
+  try { await runPython(['-I', path.join(__dirname, 'export', 'zip_files.py'), pj, out]); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
+  db.audit(req.ws, 'speech-training-export', null, { recordings: rows.length }, req.user.name);
+  res.download(out, `SaDina_speech_training_${todayStr()}.zip`, () => fs.rmSync(tmp, { recursive: true, force: true }));
+}));
+
+// V0.18 (review 8 and 9): once a day, a backup and the full audit check. The first one runs a minute after SaDina starts, if the last
+// backup is more than 20 hours old. NO_BACKUP=1 switches it off (the tests use it).
+const backupState = () => { const b = readBackupState(DATA); return { at: b.at || null, dest: b.dest, sameDisk: b.sameDisk, stale: b.stale, error: b.error || null, ageDays: b.ageDays == null ? null : Math.round(b.ageDays * 10) / 10 }; };
+function nightly() {
+  for (const w of db.all('SELECT id FROM workspaces')) try { tidyDone(w.id); } catch {}   // V0.20.4: done notes older than 30 days
+  for (const w of db.all('SELECT id FROM workspaces')) if (!db.auditIntact(w.id)) console.error(`  WARNING: the audit log of ${w.id} has been changed outside SaDina.`);
+  const b = readBackupState(DATA); if (b.ageDays != null && b.ageDays < 20 / 24 && !b.error) return;
+  const r = runBackup(DATA, db.raw);
+  console.log(r.error ? `  Backup did NOT work: ${r.error} (${r.dest})` : `  Backup done: ${r.dest}`);
+  if (r.error) for (const a of db.all("SELECT id FROM users WHERE role='admin' AND active=1")) db.notify(a.id, `The daily backup did not work: ${r.error}. Check the backup drive is plugged in.`, 'backup');
+}
+if (process.env.NO_BACKUP !== '1') { setTimeout(nightly, 60000).unref(); setInterval(nightly, 3600000).unref(); }
+app.post('/api/backup', auth.require('adminOnly'), wrap(async (req, res) => {
+  const r = runBackup(DATA, db.raw); db.audit(req.ws, 'backup', null, { ok: !r.error, error: r.error || null }, req.user.name);
+  if (r.error) throw bad(500, 'The backup did not work: ' + r.error + '. If it goes to an external drive, check it is plugged in.');
+  res.json({ ok: true, backup: backupState() });
+}));
+// V0.19 (review 22): errors from before a route runs (a file over the size limit, a broken upload) come back as words the screen can show
+app.use('/api', (err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const big = err?.code === 'LIMIT_FILE_SIZE', many = err?.code === 'LIMIT_FILE_COUNT' || err?.code === 'LIMIT_UNEXPECTED_FILE';
+  if (!big && !many) console.error(err?.message || err);
+  res.status(big ? 413 : many ? 400 : err?.status || 500).json({ error: big ? 'That photo is too big (over 40 MB). Take a new photo, or a screenshot of it, and use that.' : many ? 'Too many photos at once (8 at most).' : err?.message || 'Something went wrong.' });
+});
+app.listen(PORT, async () => {
+  const p = describeProviders();
+  console.log(`SaDina Assistant on http://localhost:${PORT}`);
+  const lan = lanAddress(); if (lan) console.log(`  Phones on this Wi-Fi: http://${lan}:${PORT}`);
+  if (process.env.PUBLIC_URL) console.log(`  Links use PUBLIC_URL: ${process.env.PUBLIC_URL}`);
+  else if (process.env.SHARE === '1') {
+    console.log('  Starting the secure link for phones anywhere...');
+    const url = await startTunnel(PORT, DATA, process.env.SHARE_NEW === '1');
+    if (url) console.log(`\n  >>> Phones anywhere: ${url}\n      Invite links use this address. It stays the same when SaDina is stopped and started (an update); it changes if the Mac restarts or you run npm run share:new.\n`);
+    else console.log('  No secure link. Invite links use the Wi-Fi address above.');
+  } else console.log('  Invite links use the Wi-Fi address above. For phones anywhere (and the iPhone microphone): npm run share');
+  for (const r of ['parse', 'vision', 'stt', 'tts']) console.log(`  ${r.padEnd(6)}: ${p[r].provider} ${p[r].model} ${p[r].configured ? '' : '(not configured)'}`);
+  console.log(p.sovereign ? `  SOVEREIGN mode: model, image and audio calls are limited to ${process.env.SOVEREIGN_HOSTS}` : '  Sovereign mode off: set SOVEREIGN_HOSTS to restrict where data may be sent.');
+  { const b = backupState(); console.log(b.at ? `  Last backup: ${new Date(b.at).toLocaleString('en-GB')} in ${b.dest}${b.error ? ' (the last try failed: ' + b.error + ')' : ''}` : `  No backup yet. One is made a minute after starting, in ${b.dest}. Or run: npm run backup`); }
+  if (!db.get('SELECT id FROM users LIMIT 1')) console.log('  No users yet. Set ADMIN_NAME and ADMIN_PIN in .env, or run: node scripts/add-user.js');
+});
