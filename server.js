@@ -39,16 +39,6 @@ process.env.TZ = process.env.TZ || 'Pacific/Fiji';
 const HOME_DATA = path.join(os.homedir(), 'SaDina-data');
 if (fs.existsSync(path.join(HOME_DATA, '.env'))) { try { process.loadEnvFile(path.join(HOME_DATA, '.env')); } catch (e) { console.error('Could not read SaDina-data/.env: ' + e.message); } }
 const DATA = process.env.DATA_DIR || (fs.existsSync(path.join(HOME_DATA, 'mpl.sqlite')) ? HOME_DATA : path.join(__dirname, 'data'));
-// Moving records online: a zipped SaDina-data folder uploaded with ALLOW_IMPORT=1 (see /import.html) is unpacked next to the data
-// folder and checked. On the next start it takes the place of the data folder; the folder it replaces is kept, renamed, not deleted.
-const INCOMING = DATA.replace(/[\/\\]+$/, '') + '-incoming';
-if (fs.existsSync(path.join(INCOMING, 'READY'))) {
-  const keep = DATA.replace(/[\/\\]+$/, '') + '-before-import-' + new Date().toISOString().replace(/[:.]/g, '-');
-  if (fs.existsSync(DATA)) fs.renameSync(DATA, keep);
-  fs.rmSync(path.join(INCOMING, 'READY'));
-  fs.renameSync(INCOMING, DATA);
-  console.log(`Imported records are now in use. The data from before the import is kept in ${keep}`);
-}
 // Starting with no data while there is data in another SaDina folder is almost always a mistake (the data folder was not copied).
 // Stop and say where it is, rather than make a new, empty one. FRESH_START=1 starts empty on purpose.
 if (!process.env.DATA_DIR && !process.env.FRESH_START && !fs.existsSync(path.join(DATA, 'mpl.sqlite'))) {
@@ -108,10 +98,7 @@ if (!db.get("SELECT 1 FROM roles WHERE workspace_id=? AND name='C-suite'", WS0))
 db.run("UPDATE users SET role_label='C-suite' WHERE role_label='CEO'");
 
 const app = express();
-// V0.18 (review 4): the secure link (cloudflared) runs on this Mac, so only a proxy on this machine is trusted.
-// Online hosting: the host's own proxy sits in front, so set TRUST_PROXY=1 (the Dockerfile does) to trust exactly one hop.
-const TRUST_PROXY = process.env.TRUST_PROXY ? (/^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY) : 'loopback';
-app.set('trust proxy', TRUST_PROXY);
+app.set('trust proxy', 'loopback');   // V0.18 (review 4): the secure link (cloudflared) runs on this Mac
 app.disable('x-powered-by');
 // V0.18 (review 10): the usual protective headers, as SaDina is on the open internet with "npm run share"
 app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cross-origin-opener-policy': 'same-origin' }); next(); });
@@ -2162,33 +2149,6 @@ app.post('/api/backup', auth.require('adminOnly'), wrap(async (req, res) => {
   const r = runBackup(DATA, db.raw); db.audit(req.ws, 'backup', null, { ok: !r.error, error: r.error || null }, req.user.name);
   if (r.error) throw bad(500, 'The backup did not work: ' + r.error + '. If it goes to an external drive, check it is plugged in.');
   res.json({ ok: true, backup: backupState() });
-}));
-// Moving records online (one time). Off unless ALLOW_IMPORT=1; admin only. Remove ALLOW_IMPORT after the move.
-app.get('/api/import-data', auth.require('adminOnly'), (req, res) => res.json({ allowed: process.env.ALLOW_IMPORT === '1' }));
-const importUpload = multer({ dest: path.join(path.dirname(DATA), 'import-upload'), limits: { fileSize: 4 * 1024 * 1024 * 1024, files: 1 } });
-let importing = false;
-app.post('/api/import-data', auth.require('adminOnly'), (req, res, next) => {
-  if (process.env.ALLOW_IMPORT !== '1') return res.status(403).json({ error: 'Moving records in is switched off. Add the variable ALLOW_IMPORT=1 on Railway first.' });
-  if (importing) return res.status(409).json({ error: 'An import is already running.' });
-  importing = true; res.on('close', () => { importing = false; }); next();
-}, importUpload.single('zip'), wrap(async (req, res) => {
-  const zip = req.file?.path;
-  try {
-    if (!zip) throw bad(400, 'Choose the SaDina-data zip file first.');
-    fs.rmSync(INCOMING, { recursive: true, force: true });
-    const out = await new Promise((ok) => execFile(process.env.PYTHON || 'python3', [path.join(__dirname, 'export', 'import_zip.py'), zip, INCOMING], { maxBuffer: 1 << 20 }, (err, stdout) => {
-      try { ok(JSON.parse(String(stdout).trim().split('\n').pop())); } catch { ok({ ok: false, error: err?.message || 'The zip could not be unpacked.' }); }
-    }));
-    if (!out.ok) { fs.rmSync(INCOMING, { recursive: true, force: true }); throw bad(400, out.error); }
-    fs.writeFileSync(path.join(INCOMING, 'READY'), new Date().toISOString());
-    db.audit(req.ws, 'import-data', null, out, req.user.name);
-    res.json({ ...out, restarting: true });
-    console.log(`Records uploaded by ${req.user.name} (${out.users} people). Restarting to use them.`);
-    setTimeout(() => process.exit(1), 1500);   // the host starts SaDina again, which swaps the data in (see INCOMING above)
-  } finally {
-    if (zip) fs.rmSync(zip, { force: true });
-    importing = false;
-  }
 }));
 // V0.19 (review 22): errors from before a route runs (a file over the size limit, a broken upload) come back as words the screen can show
 app.use('/api', (err, req, res, next) => {

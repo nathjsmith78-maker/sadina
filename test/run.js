@@ -163,3 +163,14 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.deepEqual(quickRead('cash $520, eftpos 300, mycash 85, float 100, counted 598', S.menu).cashup, { cash: 520, card: 300, mobile: 85, float: 100, counted: 598 });
   console.log('V0.15 daily report checks passed');
 }
+// V0.20.5: on OpenAI, each voice name keeps its own voice, even with TTS_VOICE set (Railway had TTS_VOICE=alloy)
+{
+  const keep = { ...process.env };
+  Object.assign(process.env, { TTS_BASE_URL: 'https://api.openai.com/v1', TTS_API_KEY: 'sk-test', TTS_MODEL: 'tts-1', TTS_VOICE: 'alloy' });
+  const { voiceFor } = await import('../lib/providers.js');
+  assert.deepEqual(['us_f', 'us_m', 'uk_f', 'uk_m', 'hi_f', 'hi_m'].map(k => voiceFor(k, 'en')), ['nova', 'echo', 'shimmer', 'fable', 'coral', 'onyx']);
+  assert.equal(voiceFor('us_f', 'hif'), 'coral', 'Fiji Hindi: the Hindi lady'); assert.equal(voiceFor('', 'en'), 'nova', 'April unless picked');
+  process.env.TTS_VOICE_UK_M = 'ash'; assert.equal(voiceFor('uk_m', 'en'), 'ash', 'one voice can still be changed in the settings');
+  for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k]; Object.assign(process.env, keep);
+  console.log('V0.20.5 voice checks passed');
+}

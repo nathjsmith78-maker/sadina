@@ -1,6 +1,6 @@
 {
   "name": "sadina-assistant",
-  "version": "0.20.4",
+  "version": "0.20.5",
   "description": "Voice/text/receipt capture for MPL timesheet, petty cash and reimbursements, powered by Claude or open VLMs",
   "type": "module",
   "scripts": {
