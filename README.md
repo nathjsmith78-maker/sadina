@@ -1,6 +1,6 @@
 # SaDina Assistant (working name; v2 of the MPL Assistant)
 
-**Version 0.20.5 (sadinaOS 0.20.5, pilot, 29 November 2026).** What changed is in `changes/CHANGES-V0.20.5.md`; every earlier version's notes are in the `changes` folder.
+**Version 0.20.6 (sadinaOS 0.20.6, pilot, 1 December 2026).** What changed is in `changes/CHANGES-V0.20.6.md`; every earlier version's notes are in the `changes` folder.
 
 Installable web app (PWA) for recording the MPL timesheet, petty cash and reimbursements by voice, text or receipt photo, with a voice-only profile for people who cannot read, and export into the MPL workbook.
 

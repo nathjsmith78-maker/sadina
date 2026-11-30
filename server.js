@@ -122,6 +122,8 @@ const bad = (status, message, extra) => Object.assign(new Error(message), { stat
 
 const pad = (n) => String(n).padStart(2, '0');
 const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+// V0.20.6: the day a saved time (UTC) falls on in Fiji. Before noon on the 1st, the UTC date is still the month before.
+const localDay = (iso) => { const d = new Date(iso || 0); return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const snap15 = (t) => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); if (!m) return null; const mins = Math.round((+m[1] * 60 + +m[2]) / 15) * 15; return `${pad(Math.floor(mins / 60) % 24)}:${pad(mins % 60)}`; };
 const num = (v) => (v === null || v === undefined || v === '' ? null : Number.isFinite(Number(v)) ? Math.round(Number(v) * 100) / 100 : null);
 const yn = (v) => (v === 'Y' || v === 'N' ? v : null);
@@ -648,16 +650,39 @@ app.patch('/api/entries/:id', wrap(async (req, res) => {
 // V0.13 (review note 14): the admin and C-suite can also delete someone else's record that is not approved yet (for example a
 // wrong receipt waiting in "To check"). It is kept in the audit log and the owner is told.
 const canDelete = (req, e) => e.ownerId === req.user.id || isAdmin(req.user);   // V0.14: only the admin deletes someone else's
+// V0.20.6 (review 0.20.5): the admin deletes any record, approved or paid, and in a month that is shut, to clean up (old tests).
+// Everyone else: only their own, and only while it is waiting. The receipt photo goes with it, unless another record uses it.
+function purgeEntry(ws, e) {
+  db.deleteEntry(ws, e.id);
+  if (e.receiptId && !db.listEntries(ws).some(x => x.receiptId === e.receiptId)) {
+    for (const f of fs.readdirSync(RECEIPTS)) if (f === e.receiptId + '.jpg' || f.startsWith(e.receiptId + '-')) fs.rmSync(path.join(RECEIPTS, f), { force: true });
+    db.run('DELETE FROM receipts WHERE workspace_id=? AND id=?', ws, e.receiptId);
+  }
+}
 app.delete('/api/entries/:id', wrap(async (req, res) => {
   const e = db.getEntry(req.ws, req.params.id);
   if (!e || !visible(req, e) || !canDelete(req, e)) throw bad(404, 'Not found');
-  if (e.state !== 'submitted') throw bad(409, 'Approved entries cannot be deleted');
-  if (e.kind !== 'event') notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
-  db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '' }, req.user.name); db.deleteEntry(req.ws, e.id);
+  const admin = isAdmin(req.user);
+  if (e.state !== 'submitted' && !admin) throw bad(409, 'Approved records can only be deleted by the admin');
+  if (e.kind !== 'event' && !admin) notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
+  db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date }, req.user.name); purgeEntry(req.ws, e);
   if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} deleted your ${e.party ? e.party + ' ' : ''}record from ${e.date}.`, 'review');
   res.json({ ok: true });
 }));
 
+// V0.20.6: a clean slate for one person: the admin deletes all their receipts, reimbursements and petty cash, whatever their state.
+// The admin types the person's first name to confirm. Each record is in the audit log, and the total too.
+app.post('/api/people/:id/clear-receipts', wrap(async (req, res) => {
+  if (!isAdmin(req.user)) throw bad(403, 'Only the admin can clear someone\'s receipts.');
+  const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, String(req.params.id)); if (!u) throw bad(404, 'No such person');
+  const first = String(u.name).split(' ')[0].toLowerCase();
+  if (String(req.body.confirm || '').trim().toLowerCase() !== first) throw bad(400, `Type ${String(u.name).split(' ')[0]} to confirm.`);
+  const list = db.listEntries(req.ws).filter(e => e.ownerId === u.id && (MONEY.has(e.kind) || e.kind === 'petty_cash_in'));
+  for (const e of list) { db.audit(req.ws, 'entry-delete', e.id, { owner: u.name, kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date, clear: true }, req.user.name); purgeEntry(req.ws, e); }
+  db.audit(req.ws, 'receipts-clear', u.id, { name: u.name, records: list.length }, req.user.name);
+  if (list.length && u.id !== req.user.id) db.notify(u.id, `${req.user.name} cleared your old receipts (${list.length}).`, 'review');
+  res.json({ ok: true, deleted: list.length });
+}));
 // ---- review queue: only records the agent was unsure about
 app.get('/api/review-queue', auth.require('review'), (req, res) => {
   const ids = scopeIds(req);
@@ -1790,8 +1815,8 @@ function receiptsSheet(ws, people, many, from = '', to = '') {
 }
 function todoSheet(ws, people, many, from = '', to = '') {   // with dates: what was added in them, plus anything still open
   const rows = []; let n = 0;
-  for (const u of people) for (const t of db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND status<>'cleared' ORDER BY category, created_at", ws, u.id).filter(t => !from || t.status === 'open' || (t.created_at.slice(0, 10) >= from && t.created_at.slice(0, 10) <= to)))
-    rows.push([...(many ? [u.name] : []), ++n, t.text, t.category, t.starred ? '★' : '', t.status === 'done' ? 'Done' : 'Open', t.created_at.slice(0, 10), t.event_id ? 'Yes' : '', t.group_id ? 'Similar to an earlier item' : '', t.source === 'upload' ? 'Uploaded list' : 'Note']);
+  for (const u of people) for (const t of db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND status<>'cleared' ORDER BY category, created_at", ws, u.id).filter(t => !from || t.status === 'open' || (localDay(t.created_at) >= from && localDay(t.created_at) <= to)))
+    rows.push([...(many ? [u.name] : []), ++n, t.text, t.category, t.starred ? '★' : '', t.status === 'done' ? 'Done' : 'Open', localDay(t.created_at), t.event_id ? 'Yes' : '', t.group_id ? 'Similar to an earlier item' : '', t.source === 'upload' ? 'Uploaded list' : 'Note']);
   return { name: 'To-do', columns: [...(many ? [C('Name', 20)] : []), C('#', 5, 'int'), C('Item', 46), C('Category', 18), C('Main list', 9), C('Status', 9), C('Added', 14, 'date'), C('On schedule', 11), C('Grouped', 22), C('From', 13)], rows };
 }
 // V0.13.1: Excel (default), CSV or PDF, picked on Downloads and shares (?format=xlsx|csv|pdf). CSV with more than one sheet is a zip
@@ -2088,7 +2113,7 @@ app.get('/api/people/:id/records', auth.require('review'), wrap(async (req, res)
   const timesheet = days.map(day => { const sm = clockSummary(req.ws, u.id, day); return { day, events: sm.events.map(e => ({ id: e.id, kind: e.kind, local: e.local })), locked: !!monthLocked(req.ws, u.id, day), shift: sm.shift, firstIn: sm.firstIn, lastOut: sm.lastOut, state: sm.state, breakMinutes: sm.breakMinutes, workedMinutes: sm.workedMinutes, worked: fmtHours(sm.workedMinutes), flags: sm.flags.filter(f => f.level !== 'info').map(f => f.msg), notes: sm.notes.map(n => n.text), changed: sm.events.some(e => e.note) }; });
   // V0.17: a receipt dated in an earlier month (a September receipt sent in today) used to be invisible here. Now a receipt still
   // waiting for a decision always shows, and others show by their date or by the day they were sent in.
-  const sentIn = (e) => (e.createdAt || '').slice(0, 10);
+  const sentIn = (e) => (e.createdAt ? localDay(e.createdAt) : '');
   const receipts = db.listEntries(req.ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (e.state === 'submitted' || (e.date >= from && e.date <= to) || (sentIn(e) >= from && sentIn(e) <= to))).sort((a, b) => b.date.localeCompare(a.date)).map(decorateFor(req))
     .map(e => ({ id: e.id, date: e.date, kind: e.kind, kindName: KIND_NAME[e.kind], party: e.party || '', description: e.description || '', category: e.category || '', amount: e.amount, currency: e.currency || 'FJD', vat: e.vat_amount ?? null, receiptId: e.receiptId || null, pages: e.receiptId ? (db.getReceipt(req.ws, e.receiptId)?.pages || 1) : 0, state: e.state, toCheck: !!(e.needsReview && !e.reviewed), approvedBy: e.approval?.by || '', flags: (e.flags || []).map(f => f.msg || f.text || f.id).filter(Boolean), query: e.query || null, canApprove: e.state === 'submitted' && (e.ownerId !== req.user.id || ['ceo', 'admin'].includes(req.user.role)) }));
   const now = clockSummary(req.ws, u.id, today);

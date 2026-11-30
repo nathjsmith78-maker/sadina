@@ -1122,6 +1122,25 @@ try {
     const left = new DatabaseSync(path.join(dir, 'mpl.sqlite')); assert.equal(left.prepare('SELECT COUNT(*) n FROM todos WHERE id=?').get(c.id).n, 0); left.close();
     assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'todo-tidy'));
   });
+  await t('V0.20.6: the admin deletes any record (approved, paid) and clears one person\'s receipts; nobody else can', async () => {
+    const mk = async (amount, party) => (await call('POST', '/entries', { token: W.tok, json: { kind: 'reimbursement', amount, party, date: today, category: 'Other', paid_with: 'Cash', clientId: 'clr-' + party } })).body;
+    const a = await mk(12.5, 'Test Shop A'), b = await mk(30, 'Test Shop B'), c = await mk(7, 'Test Shop C');
+    assert.equal((await call('POST', `/entries/${a.id}/approve`, { token: ceo, json: { checked: true } })).status, 200);
+    assert.equal((await call('DELETE', '/entries/' + a.id, { token: W.tok })).status, 409, 'approved: not the worker');
+    assert.equal((await call('DELETE', '/entries/' + a.id, { token: M.tok })).status, 404, 'not a manager');
+    assert.equal((await call('DELETE', '/entries/' + a.id, { token: ceo })).status, 200, 'the admin can');
+    assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'entry-delete' && x.detail?.state === 'approved' || (x.action === 'entry-delete' && JSON.stringify(x).includes('approved'))));
+    // a clean slate: only the admin, and only with the first name typed
+    assert.equal((await call('POST', `/people/${W.u.id}/clear-receipts`, { token: M.tok, json: { confirm: W.u.name.split(' ')[0] } })).status, 403);
+    assert.equal((await call('POST', `/people/${W.u.id}/clear-receipts`, { token: ceo, json: { confirm: 'nope' } })).status, 400);
+    await call('POST', `/entries/${b.id}/approve`, { token: ceo, json: { checked: true } });
+    const clr = await call('POST', `/people/${W.u.id}/clear-receipts`, { token: ceo, json: { confirm: W.u.name.split(' ')[0].toUpperCase() } });
+    assert.equal(clr.status, 200); assert.ok(clr.body.deleted >= 2);
+    const left = (await call('GET', '/entries', { token: ceo })).body.filter(e => e.ownerId === W.u.id && ['reimbursement', 'petty_cash_out', 'petty_cash_in'].includes(e.kind));
+    assert.equal(left.length, 0, 'none left for them'); assert.ok(!(await call('GET', '/entries', { token: ceo })).body.some(e => e.id === c.id));
+    assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'receipts-clear'));
+    assert.ok((await call('GET', '/notifications', { token: W.tok })).body.some(n => /cleared your old receipts/.test(n.text)));
+  });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);
     assert.equal((await call('POST', '/backup', { token: M.tok, json: {} })).status, 403);

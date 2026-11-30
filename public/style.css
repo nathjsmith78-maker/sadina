@@ -641,3 +641,6 @@ img.thumb{cursor:zoom-in}
 
 /* V0.20.4: delete a done note */
 .todo.done .tbin{color:var(--bad)}.todo.done .tbin svg{width:18px;height:18px}.nrow{display:flex;align-items:center;gap:8px}
+
+/* V0.20.6: the admin's bin on a receipt */
+.rcard .rtop{position:relative}.rcard .rcbin{position:absolute;top:0;right:0;z-index:1}

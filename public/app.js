@@ -1651,8 +1651,10 @@ async function renderPerson() {
   if (toConfirm.length && mayConfirm) sc += `<button class="btn" id="p-confirm" style="width:100%;margin-top:10px">✓ Confirm ${toConfirm.length} shift${toConfirm.length === 1 ? '' : 's'} this ${personSpan}</button><div class="mute" style="margin-top:4px">${esc(P.name.split(' ')[0])} sees ⏳ on these days until you confirm them, then ✓.</div>`;
   // Receipts: each with its photo (tap for full size) and its own Approve, Resubmit and Ask buttons
   const status = (e) => e.state === 'paid' ? 'Paid' : e.state === 'approved' ? `Approved${e.approvedBy ? ' by ' + esc(e.approvedBy) : ''}` : e.query?.open ? (e.query.why === 'explain' ? 'Asked to explain' : 'Sent back to resubmit') : e.query?.answer ? 'Answered: check again' : e.toCheck ? 'To check' : 'To approve';
-  const rc = r.receipts.map(e => { const open = personOpenRc === e.id;
-    return `<div class="rcard ${e.state === 'submitted' ? 'wait' : ''}"><div class="rtop">${e.receiptId ? `<button class="rphoto" data-zoom="${esc(e.receiptId)}" data-pages="${e.pages || 1}" aria-label="See the receipt full size"><img alt="Receipt" src="/api/receipts/${e.receiptId}/image${tokenQ()}"><span>🔍</span></button>` : '<div class="rphoto none">No photo</div>'}
+  // V0.20.6: the admin has a bin on every receipt (approved and paid too), and "Clear all" for a clean slate
+  const adminDel = me.role === 'admin';
+  const rc = (adminDel ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn bad sm" id="rc-clear">🗑 Clear all of ${esc(P.name.split(' ')[0])}'s receipts</button></div>` : '') + r.receipts.map(e => { const open = personOpenRc === e.id;
+    return `<div class="rcard ${e.state === 'submitted' ? 'wait' : ''}"><div class="rtop">${adminDel ? `<button class="sact bin rcbin" data-rcdel="${esc(e.id)}" aria-label="Delete this record">${BIN_SVG}</button>` : ''}${e.receiptId ? `<button class="rphoto" data-zoom="${esc(e.receiptId)}" data-pages="${e.pages || 1}" aria-label="See the receipt full size"><img alt="Receipt" src="/api/receipts/${e.receiptId}/image${tokenQ()}"><span>🔍</span></button>` : '<div class="rphoto none">No photo</div>'}
       <div style="flex:1;min-width:0"><b class="ramt">${e.kind === 'petty_cash_in' ? '+' : ''}${money(e.amount, e.currency)}</b>${e.currency && e.currency !== 'FJD' ? ` <span class="curtag">${esc(e.currency)}</span>` : ''} ${esc(e.party)}<div class="mute">${esc(dname(e.date))} · ${esc(e.kindName)}${e.category ? ' · ' + esc(e.category) : ''}${e.vat != null ? ` · VAT ${$$(e.vat)}` : ''}</div>${e.description ? `<div class="mute">${esc(e.description)}</div>` : ''}
         <div class="st ${e.state === 'submitted' ? 'bad' : 'okc'}">${status(e)}</div>
         ${e.flags.length && e.state === 'submitted' ? `<div class="rflags">${e.flags.map(f => `<div>⚠ ${esc(f)}</div>`).join('')}</div>` : ''}
@@ -1675,6 +1677,13 @@ async function renderPerson() {
   document.querySelectorAll('[data-md]').forEach(b => b.onclick = () => { personOpenRc = personOpenRc === 'd:' + b.dataset.md ? null : 'd:' + b.dataset.md; renderPerson(); });
   document.querySelectorAll('[data-tsday]').forEach(b => b.onclick = () => { personOpenRc = personOpenRc === 'ts:' + b.dataset.tsday ? null : 'ts:' + b.dataset.tsday; renderPerson(); });
   // V0.20.3: the pencil opens that day to change it; the bin takes the shift off (they are told)
+  document.querySelectorAll('[data-rcdel]').forEach(b => b.onclick = async () => { const e = r.receipts.find(x => x.id === b.dataset.rcdel); if (!e) return;
+    if (!confirm(`Delete ${money(e.amount, e.currency)} ${e.party || ''} (${dname(e.date)})${e.state !== 'submitted' ? `, which is ${e.state === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`)) return;
+    try { await api('/entries/' + encodeURIComponent(e.id), { method: 'DELETE' }); toast('Deleted'); } catch (err) { toast(err.message); } renderPerson(); });
+  $('#rc-clear')?.addEventListener('click', async () => { const first = P.name.split(' ')[0];
+    const typed = prompt(`This deletes ALL of ${P.name}'s receipts, reimbursements and petty cash, from every month, approved and paid too, with their photos. It cannot be undone.\n\nType ${first} to confirm.`);
+    if (typed == null) return;
+    try { const x = await api(`/people/${encodeURIComponent(P.id)}/clear-receipts`, { method: 'POST', json: { confirm: typed } }); toast(`Deleted ${x.deleted} record${x.deleted === 1 ? '' : 's'}`); } catch (err) { toast(err.message); } renderPerson(); });
   document.querySelectorAll('[data-ptdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this done note for good? It is gone for them too.')) return;
     try { await api('/todos/' + encodeURIComponent(b.dataset.ptdel), { method: 'DELETE' }); toast('Deleted'); } catch (e) { toast(e.message); } renderPerson(); });
   document.querySelectorAll('[data-pshift]').forEach(b => b.onclick = (ev) => { ev.stopPropagation(); const e = r.schedule.find(x => x.id === b.dataset.pshift); if (e) { personOpenRc = 'sd:' + e.date; renderPerson(); } });
