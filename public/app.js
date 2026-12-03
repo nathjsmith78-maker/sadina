@@ -180,13 +180,17 @@ async function renderHome() {
   const wasVoice = localStorage.getItem('sadina_wasvoice_' + me.id) === '1';
   $('#view').innerHTML = `<div class="home home3 ${mgr ? 'home5' : ''}"><div class="hello">Bula ${esc(me.name.split(' ')[0])}!</div>
     ${wasVoice ? `<button class="tovoice" id="home-tovoice"><span class="hcoin">${micCoin()}</span><b>Back to voice only</b></button>` : ''}
-    ${mgr && strip ? `<button class="mstrip" data-go="daily"><span><small>Sales today</small><b>${strip.hasTakings ? $$(strip.takings) : '–'}</b></span><span><small>Costs</small><b>${$$(strip.costs)}</b></span>
+    ${mgr && strip?.type === 'general' ? `<button class="mstrip" data-go="daily"><span><small>Spent today</small><b>${$$(strip.spent)}</b></span><span><small>Petty cash out</small><b>${$$(strip.pettyOut)}</b></span>
+      <span class="${strip.toReimburse > 0 ? 'neg' : ''}"><small>To reimburse</small><b>${$$(strip.toReimburse)}</b></span><span><small>Working now</small><b>${strip.working} of ${strip.staff}</b></span></button>` : ''}
+    ${mgr && strip && strip.type !== 'general' ? `<button class="mstrip" data-go="daily"><span><small>Sales today</small><b>${strip.hasTakings ? $$(strip.takings) : '–'}</b></span><span><small>Costs</small><b>${$$(strip.costs)}</b></span>
       <span class="${strip.net < 0 ? 'neg' : ''}"><small>Difference</small><b>${strip.hasTakings ? $$(strip.net) : '–'}</b></span><span><small>VAT today</small><b>${$$(strip.vat)}</b></span></button>` : ''}
     ${mgr && team.length ? `<div class="teamrow" aria-label="Your team"><small>${can.admin() ? 'Everyone' : 'Your team'}: tap someone to see their timesheets, schedule, receipts and notes</small><div class="tavs">${teamOrgs.flatMap(o => team.filter(u => (u.org || 'No organisation') === o)).map(u => `<button class="tav" data-person="${esc(u.id)}">${avatar(u)}<span>${esc(u.firstName || u.name.split(' ')[0])}</span>${teamOrgs.length > 1 ? `<i class="torg">${esc((u.org || 'No organisation').replace(/\s+(Pte|Ltd|Limited|Co-?operative|Community).*$/i, ''))}</i>` : ''}</button>`).join('')}</div></div>` : ''}
     ${tile('notes', noteCoin(), 'Notes', me.notes?.open ? `${me.notes.open} to do` : '', 0)}
     ${tile('time', clockCoin(), 'Schedule &amp; timesheets', esc(t), 0)}
     ${tile('receipts', receiptCoin(), 'Receipts', '', waiting('receipts'))}
-    ${mgr ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}</div>`;
+    ${mgr && strip?.type === 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'General daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
+    ${mgr && strip?.type !== 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Hospitality daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
+    ${!mgr && me.dailyType === 'general' ? tile('daily', reportCoin(), 'Today\'s report', 'Add a comment for the manager', 0) : ''}</div>`;
   setChatBadge(chat?.unread || 0);
   $('#home-tovoice')?.addEventListener('click', toVoiceOnly);
   document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
@@ -1755,16 +1759,17 @@ async function renderVatSoFar() {
 let dailyDay = null, dailyOrg = null, dailyDraft = null, dailyText = '';
 const DS = (o) => Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
 async function renderDaily() {
-  if (!can.review()) return go('home');
+  if (!can.review()) return me.dailyType === 'general' ? renderDailyComments() : go('home');
   const q = DS({ day: dailyDay || undefined, org: can.admin() && dailyOrg != null ? dailyOrg : undefined });
   let r; try { r = await api('/daily?' + q); } catch (e) { return toast(e.message); }
   if (tab !== 'daily') return;
+  if (r.type === 'general') return renderGeneral(r);   // V0.21
   dailyDay = r.day; const S = r.setupFull, g = r.glance, $$ = (n) => (n == null ? '–' : `$${Number(n).toFixed(2)}`), today = r.day === r.today;
   const shift = (n) => { const d = new Date(r.day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
   const opt = (list, cur) => list.map(x => `<option ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
   const del = (id) => `<button class="xbtn" data-dl="${esc(id)}" aria-label="Remove">✕</button>`;
   const cu = r.cash ? r.takings : null;
-  $('#view').innerHTML = backBar('Daily report') + `
+  $('#view').innerHTML = backBar('Hospitality Daily Report') + `
     ${r.orgs ? `<select id="d-org" style="margin-bottom:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : ''}
     <div class="dnav"><button class="btn alt sm" id="d-prev" aria-label="Day before">‹</button><input type="date" id="d-day" value="${esc(r.day)}" max="${esc(r.today)}"><button class="btn alt sm" id="d-next" aria-label="Day after" ${today ? 'disabled' : ''}>›</button>${today ? '' : '<button class="btn alt sm" id="d-today">Today</button>'}</div>
     <div class="mute" style="margin:0 2px 8px">${esc(S.cafeName || r.org)}${S.managerName ? ` · ${esc(S.managerName)}${S.managerTitle ? ', ' + esc(S.managerTitle) : ''}` : ''}${r.opened ? ` · open ${esc(r.opened)}–${esc(r.closed || '…')}` : ''}${r.weather ? ` · ${esc(r.weather)}` : ''}</div>
@@ -1820,7 +1825,8 @@ async function renderDaily() {
       <label>Complaint types (one a line)</label><textarea id="s-ctypes" rows="4">${esc(S.complaintTypes.join('\n'))}</textarea>
       <label class="switch go"><input type="checkbox" id="s-vat" ${S.vatRegistered ? 'checked' : ''}><span>VAT registered</span></label>
       <label class="switch go"><input type="checkbox" id="s-incl" ${S.pricesIncludeVat ? 'checked' : ''}><span>Menu prices include VAT</span></label>
-      <button class="btn sm" id="s-save" style="margin-top:8px">Save setup</button></details>`;
+      <button class="btn sm" id="s-save" style="margin-top:8px">Save setup</button>
+      ${reportTypeBox(r)}</details>`;
   const reload = () => renderDaily();
   const body = (extra) => ({ day: r.day, ...(r.orgs ? { org: r.org } : {}), ...extra });
   const add = async (kind, data, msg = 'Added') => { try { await api('/daily/log', { method: 'POST', json: body({ kind, data }) }); toast(msg); reload(); } catch (e) { toast(e.message); } };
@@ -1845,6 +1851,7 @@ async function renderDaily() {
   const exq = DS({ day: r.day, org: r.orgs ? r.org : undefined });
   $('#d-xlsx').onclick = () => download('/daily/export?' + exq, 'Building the daily report');
   $('#d-pdf').onclick = () => download('/daily/export?' + exq + '&format=pdf', 'Building the daily report');
+  wireReportType(r);
   $('#s-save').onclick = async () => {
     const lines = (id) => $(id).value.split('\n').map(x => x.trim()).filter(Boolean);
     const menu = lines('#s-menu').map(l => { const m = /^(.*?)(?:\s*[,–-]\s*(food|drink))?$/i.exec(l); return { item: m[1].trim(), type: /drink/i.test(m[2] || '') ? 'Drink' : 'Food' }; });
@@ -1891,6 +1898,140 @@ async function dailyMic() {
   if (window.__mockTranscript) fd.append('mockTranscript', window.__mockTranscript);
   try { const t = await withBusy('Writing it down', () => api('/transcribe', { method: 'POST', body: fd })); dailyText = [$('#d-text').value.trim(), t.text].filter(Boolean).join(' '); renderDaily(); }
   catch (e) { toast(e.message); renderDaily(); }
+}
+
+// ---------- V0.21: two kinds of daily report. Hospitality (above) and General (Matanataki): who worked and when, payments made and how,
+// what is owed back, petty cash, what is outstanding, and comments from the staff with their names. Plus the General Monthly Report. ----------
+const money2 = (n) => (n == null ? '–' : `$${Number(n).toFixed(2)}`);
+const hmOf = (h) => `${Math.floor(h)}h ${String(Math.round((h % 1) * 60)).padStart(2, '0')}m`;
+const atTime = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+// Setup: which kind of daily report this organisation uses (C-suite of that organisation or the admin)
+function reportTypeBox(r) {
+  const cur = r.type === 'general' ? 'general' : 'hospitality';
+  return `<div style="margin-top:12px"><label>Kind of daily report</label>${r.canSetType ? `<select id="s-type">${(r.reportTypes || []).map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+    <div class="mute">Hospitality: sales, cash check, kitchen, VAT (cafes and restaurants). General: payments, reimbursements, petty cash, staff hours and comments, plus a monthly report.</div>` : `<div class="mute">${cur === 'general' ? 'General Daily Report' : 'Hospitality Daily Report'}. C-suite or the admin can change this.</div>`}</div>`;
+}
+function wireReportType(r) {
+  $('#s-type')?.addEventListener('change', async (e) => {
+    const v = e.target.value; if (!confirm(`Switch ${r.org || 'this organisation'} to the ${v === 'general' ? 'General' : 'Hospitality'} Daily Report? Nothing already saved is lost.`)) { e.target.value = r.type === 'general' ? 'general' : 'hospitality'; return; }
+    try { await api('/daily/setup' + (r.orgs ? '?org=' + encodeURIComponent(r.org) : ''), { method: 'PUT', json: { reportType: v } }); toast('Switched'); renderDaily(); } catch (err) { toast(err.message); }
+  });
+}
+function commentList(list, canDelete) {
+  return list.map(c => `<div class="drow gcom"><div><b>${esc(c.by)}</b> <span class="mute">${esc(atTime(c.at))}</span><div>${esc(c.text)}</div></div>${canDelete(c) ? `<button class="xbtn" data-cdel="${esc(c.id)}" aria-label="Delete comment">✕</button>` : ''}</div>`).join('') || '<div class="mute">No comments yet.</div>';
+}
+function wireComments(day, org, reload) {
+  $('#gc-add')?.addEventListener('click', async () => {
+    const text = $('#gc-text').value.trim(); if (!text) return toast('Write or say the comment first');
+    try { await api('/daily/comment', { method: 'POST', json: { day, text, ...(org != null ? { org } : {}) } }); toast('Comment added'); reload(); } catch (e) { toast(e.message); }
+  });
+  document.querySelectorAll('[data-cdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this comment?')) return; try { await api('/daily/comment/' + b.dataset.cdel, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message); } });
+}
+const commentBox = () => `<textarea id="gc-text" rows="2" placeholder="Add a comment (your name goes with it)"></textarea><button class="btn sm" id="gc-add" style="margin-top:6px">Add comment</button>`;
+
+// Staff (workers) on a General organisation: today's comments only, and their own box.
+async function renderDailyComments() {
+  let r; try { r = await api('/daily/comments'); } catch (e) { return toast(e.message); }
+  if (tab !== 'daily') return;
+  $('#view').innerHTML = backBar("Today's report") + `<div class="mute" style="margin:-4px 2px 10px">${esc(r.org || '')} · ${esc(dname(r.day))}</div>
+    <div class="card"><b>Comments</b><div class="mute">Anything the manager should know about today. Your name and the time go with it.</div>
+      <div style="margin-top:6px">${commentList(r.comments, c => c.mine)}</div>${commentBox()}</div>`;
+  wireComments(r.day, null, renderDailyComments);
+}
+
+async function renderGeneral(r) {
+  const S = r.setupFull, g = r.glance, today = r.day === r.today;
+  const shift = (n) => { const d = new Date(r.day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const opt = (list, cur) => list.map(x => `<option ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  const label = Object.fromEntries(r.paidBy);
+  $('#view').innerHTML = backBar('General Daily Report') + `
+    ${r.orgs ? `<select id="d-org" style="margin-bottom:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : ''}
+    <div class="dnav"><button class="btn alt sm" id="d-prev" aria-label="Day before">‹</button><input type="date" id="d-day" value="${esc(r.day)}" max="${esc(r.today)}"><button class="btn alt sm" id="d-next" aria-label="Day after" ${today ? 'disabled' : ''}>›</button>${today ? '' : '<button class="btn alt sm" id="d-today">Today</button>'}</div>
+    <div class="mute" style="margin:0 2px 8px">${esc(r.setup.companyName || r.org)}${r.setup.managerName ? ` · ${esc(r.setup.managerName)}${r.setup.managerTitle ? ', ' + esc(r.setup.managerTitle) : ''}` : ''}</div>
+    ${r.warnings.map(w => `<div class="dwarn">⚠ ${esc(w)}</div>`).join('')}
+    <div class="card glance"><b>Day at a glance</b><div class="ggrid">
+      <span>Spent today (${g.payments} payment${g.payments === 1 ? '' : 's'})</span><b>${money2(g.spent)}</b>
+      <span>Petty cash paid out</span><b>${money2(g.pettyOut)}</b><span>Company card / bank</span><b>${money2(g.company)}</b>
+      <span>Owed to suppliers</span><b>${money2(g.owed)}</b><span>Still to reimburse (personal funds)</span><b class="${g.toReimburse > 0 ? 'neg' : ''}">${money2(g.toReimburse)}</b>
+      <span>Staff hours (${g.staff} ${g.staff === 1 ? 'person' : 'people'})</span><b>${hmOf(g.hours)}</b><span>Comments</span><b>${g.comments}</b></div></div>
+    <div class="card"><b>Comments</b><div class="mute">From the team. Each shows who wrote it and when. Staff add theirs from Home.</div>
+      <div style="margin-top:6px">${commentList(r.comments, () => true)}</div>${commentBox()}</div>
+    <details class="card dsec" open><summary>Who worked <span class="mute">${hmOf(g.hours)}</span></summary>
+      ${r.staff.map(p => `<div class="drow"><div><b><button class="linkbtn big" data-person="${esc(p.id)}">${esc(p.name)} ›</button></b>${p.role ? ` <span class="mute">${esc(p.role)}</span>` : ''}
+        <div>${esc(p.times || 'no times')}${p.breakMinutes ? ` <span class="mute">· break ${p.breakMinutes} min</span>` : ''}</div>${p.work ? `<div class="mute">${esc(p.work)}</div>` : ''}</div>
+        <div class="dright"><b>${hmOf(p.hours)}</b><span class="st ${/not clock|Did not/i.test(p.status) ? 'bad' : ''}">${esc(p.status)}</span></div></div>`).join('') || '<div class="mute">Nobody clocked in.</div>'}
+      <div class="mute">From clock-in and clock-out. Fix times in Schedule &amp; timesheets.</div></details>
+    <details class="card dsec" open><summary>Payments made <span class="mute">${money2(r.totals.total)}</span></summary>
+      ${r.payments.map(p => `<div class="drow"><div><b>${p.currency !== 'FJD' ? esc(p.currency) + ' ' + Number(p.amount).toFixed(2) : money2(p.amount)}</b> ${esc(p.paidTo || '')}${p.what ? ` · ${esc(p.what)}` : ''}
+        <div class="mute">${esc([p.methodLabel, p.category, p.receiptNo ? '#' + p.receiptNo : '', p.stateLabel, p.source === 'manual' ? 'added by ' + p.by : ''].filter(Boolean).join(' · '))}
+        ${p.receiptId ? ` · <a href="/api/receipts/${encodeURIComponent(p.receiptId)}/image?${fileQ()}" target="_blank" rel="noopener">receipt photo</a>` : p.source === 'receipt' ? ' · <span class="bad">no photo</span>' : ''}</div></div>
+        ${p.source === 'manual' ? `<button class="xbtn" data-dl="${esc(p.id)}" aria-label="Remove">✕</button>` : ''}</div>`).join('') || '<div class="mute">No payments yet. Receipts sent in by staff show here by themselves.</div>'}
+      <div class="ledger" style="margin-top:8px">${r.paidBy.map(([k, l]) => `<span>${esc(l)}</span><b>${money2(r.totals.byMethod[k])}</b>`).join('')}<span><b>Total spent</b></span><b>${money2(r.totals.total)}</b></div>
+      <div class="dform"><div class="mute">Add a payment that has no receipt in SaDina (paid by company card, by bank, or bought on credit). Personal money goes through Receipts, so it is approved and paid back.</div>
+        <input id="gp-to" placeholder="Paid to"><input id="gp-what" placeholder="What for"><div class="row"><select id="gp-cat">${opt(me.cats || [])}</select><select id="gp-how">${r.manualPaidBy.map(k => `<option value="${k}" ${k === 'company' ? 'selected' : ''}>${esc(label[k])}</option>`).join('')}</select></div>
+        <div class="row"><input id="gp-amt" inputmode="decimal" placeholder="Amount $"><input id="gp-no" placeholder="Receipt / invoice #"></div><button class="btn alt sm" id="gp-add">＋ Add payment</button></div></details>
+    <details class="card dsec" ${r.reimburse.length ? 'open' : ''}><summary>Reimburse personal funds <span class="mute">${money2(g.toReimburse)} owed</span></summary>
+      ${r.reimburse.map(x => `<div class="drow"><div><b>${esc(x.name)}</b><div class="mute">claimed ${money2(x.claimed)}${x.paid ? ` · paid back ${money2(x.paid)}` : ''}${x.waiting ? ` · ${money2(x.waiting)} waiting for approval` : ''}</div></div><div class="dright"><b class="${x.owed > 0 ? 'neg' : 'pos'}">${x.owed > 0 ? money2(x.owed) : 'Paid'}</b></div></div>`).join('') || '<div class="mute">Nobody used their own money today.</div>'}</details>
+    <details class="card dsec"><summary>Petty cash</summary><div class="ledger"><span>Put in today</span><b>${money2(r.petty.inToday)}</b><span>Paid out today</span><b>– ${money2(r.petty.outToday)}</b>
+      <span>Month so far: in</span><b>${money2(r.petty.monthIn)}</b><span>Month so far: out</span><b>– ${money2(r.petty.monthOut)}</b><span>Month so far: in less out</span><b class="${r.petty.monthNet < 0 ? 'neg' : ''}">${money2(r.petty.monthNet)}</b>
+      ${r.petty.balance != null ? `<span>Petty cash on record (all cash in less all paid out)</span><b class="${r.petty.balance < 0 ? 'neg' : ''}">${money2(r.petty.balance)}</b>` : ''}</div></details>
+    <details class="card dsec" ${r.outstanding.length ? 'open' : ''}><summary>Outstanding ${r.outstanding.length ? `<span class="bad">${r.outstanding.length}</span>` : ''}</summary>
+      ${r.outstanding.map(o => `<div class="drow open"><div>${esc(o.text)}</div></div>`).join('') || '<div class="mute">Nothing outstanding.</div>'}</details>
+    <div class="card"><b>Sign-off</b>${r.signoffs.map(x => `<div>✓ <b>${esc(x.role)}</b> ${esc(x.by)} <span class="mute">${esc(new Date(x.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</span></div>`).join('') || '<div class="mute">Not signed yet.</div>'}
+      ${r.signoffs.length < 2 && !r.signoffs.some(x => x.by === me.name) ? `<button class="btn sm" id="d-sign" style="margin-top:6px">✍ Sign as ${r.signoffs.length ? 'reviewed' : 'prepared'} by ${esc(me.name.split(' ')[0])}</button>` : ''}</div>
+    <div class="row" style="margin:4px 0 10px"><button class="btn alt" id="d-xlsx" style="flex:1">⬇ Excel</button><button class="btn alt" id="d-pdf" style="flex:1">⬇ PDF</button></div>
+    ${r.canMonthly ? `<button class="btn" id="g-month" style="width:100%;margin-bottom:10px">📅 General Monthly Report</button>` : ''}
+    <details class="card dsec"><summary>⚙ Setup</summary>
+      <div class="dform two"><label>Company name<input id="s-cafe" value="${esc(S.cafeName)}"></label><label>Manager name<input id="s-mgr" value="${esc(S.managerName)}"></label><label>Manager title<input id="s-title" value="${esc(S.managerTitle)}"></label></div>
+      <button class="btn sm" id="s-save" style="margin-top:8px">Save setup</button>${reportTypeBox(r)}</details>`;
+  const reload = () => renderDaily(), go2 = (d) => { dailyDay = d; reload(); };
+  const body = (extra) => ({ day: r.day, ...(r.orgs ? { org: r.org } : {}), ...extra });
+  $('#d-prev').onclick = () => go2(shift(-1)); $('#d-next').onclick = () => go2(shift(1)); $('#d-today')?.addEventListener('click', () => go2(r.today));
+  $('#d-day').onchange = (e) => e.target.value && go2(e.target.value);
+  $('#d-org')?.addEventListener('change', (e) => { dailyOrg = e.target.value; reload(); });
+  wireComments(r.day, r.orgs ? r.org : null, reload);
+  $('#gp-add').onclick = async () => { try { await api('/daily/log', { method: 'POST', json: body({ kind: 'payment', data: { paidTo: $('#gp-to').value, what: $('#gp-what').value, category: $('#gp-cat').value, method: $('#gp-how').value, amount: $('#gp-amt').value, receiptNo: $('#gp-no').value } }) }); toast('Payment added'); reload(); } catch (e) { toast(e.message); } };
+  document.querySelectorAll('[data-dl]').forEach(b => b.onclick = async () => { if (!confirm('Remove this payment?')) return; try { await api('/daily/log/' + b.dataset.dl, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message); } });
+  document.querySelectorAll('[data-person]').forEach(b => b.onclick = () => openPerson(b.dataset.person, 'daily'));
+  $('#d-sign')?.addEventListener('click', async () => { if (!confirm(`Sign the report for ${dname(r.day)}? A sign-off cannot be taken back.`)) return; try { await api('/daily/signoff', { method: 'POST', json: body({}) }); toast('Signed'); reload(); } catch (e) { toast(e.message); } });
+  const exq = DS({ day: r.day, org: r.orgs ? r.org : undefined });
+  $('#d-xlsx').onclick = () => download('/daily/export?' + exq, 'Building the daily report');
+  $('#d-pdf').onclick = () => download('/daily/export?' + exq + '&format=pdf', 'Building the daily report');
+  $('#g-month')?.addEventListener('click', () => { gMonth = r.day.slice(0, 7); go('gmonth'); });
+  wireReportType(r);
+  $('#s-save').onclick = async () => { try { await api('/daily/setup' + (r.orgs ? '?org=' + encodeURIComponent(r.org) : ''), { method: 'PUT', json: { cafeName: $('#s-cafe').value, managerName: $('#s-mgr').value, managerTitle: $('#s-title').value } }); toast('Setup saved'); reload(); } catch (e) { toast(e.message); } };
+}
+
+// The General Monthly Report (the manager, C-suite or the admin): the month's daily reports added up.
+let gMonth = null;
+async function renderGeneralMonth() {
+  const q = DS({ month: gMonth || undefined, org: can.admin() && dailyOrg != null ? dailyOrg : undefined });
+  let m; try { m = await api('/daily/month?' + q); } catch (e) { toast(e.message); return go('daily'); }
+  if (tab !== 'gmonth') return;
+  gMonth = m.month; const g = m.glance, label = Object.fromEntries([['petty', 'Petty cash'], ['personal', 'Personal funds (to reimburse)'], ['company', 'Company card / bank'], ['owed', 'Owed to supplier (on credit)'], ['other', 'Other']]);
+  const thisMonth = m.today.slice(0, 7);
+  $('#view').innerHTML = backBar('General Monthly Report') + `<div class="mute" style="margin:-4px 2px 8px">${esc(m.setup?.cafeName || m.org || '')}</div>
+    <div class="dnav"><input type="month" id="gm-month" value="${esc(m.month)}" max="${esc(thisMonth)}"><button class="btn alt sm" id="gm-back">‹ Daily report</button></div>
+    <div class="card glance"><b>Month at a glance</b><div class="ggrid">
+      <span>Total expenditure (${g.payments} payments)</span><b>${money2(g.spent)}</b><span>Reimbursed (paid back)</span><b>${money2(g.reimbursedPaid)}</b>
+      <span>Still to reimburse</span><b class="${g.toReimburse > 0 ? 'neg' : ''}">${money2(g.toReimburse)}</b><span>Staff hours</span><b>${hmOf(g.staffHours)}</b>
+      <span>Days with spending</span><b>${g.daysWithSpending}</b><span>Days signed off</span><b>${g.daysSigned} of ${m.byDay.length}</b><span>Comments</span><b>${g.comments}</b></div></div>
+    <div class="card"><b>How it was paid</b><div class="ledger">${Object.entries(label).map(([k, l]) => `<span>${esc(l)}</span><b>${money2(m.totals.byMethod[k])}</b>`).join('')}<span><b>Total</b></span><b>${money2(m.totals.total)}</b></div></div>
+    <details class="card dsec" open><summary>Reimbursements <span class="mute">${money2(g.toReimburse)} owed</span></summary>
+      ${m.reimburse.map(x => `<div class="drow"><div><b>${esc(x.name)}</b><div class="mute">claimed ${money2(x.claimed)} · paid back ${money2(x.paid)}${x.waiting ? ` · ${money2(x.waiting)} waiting for approval` : ''}${x.approved ? ` · ${money2(x.approved)} approved, not paid` : ''}</div></div><div class="dright"><b class="${x.owed > 0 ? 'neg' : 'pos'}">${x.owed > 0 ? money2(x.owed) : 'Paid'}</b></div></div>`).join('') || '<div class="mute">No personal funds used this month.</div>'}</details>
+    <details class="card dsec"><summary>Petty cash</summary><div class="ledger"><span>Cash put in</span><b>${money2(m.petty.in)}</b><span>Paid out</span><b>– ${money2(m.petty.out)}</b><span>In less out</span><b class="${m.petty.net < 0 ? 'neg' : ''}">${money2(m.petty.net)}</b>
+      ${m.petty.balance != null ? `<span>Petty cash on record</span><b>${money2(m.petty.balance)}</b>` : ''}</div></details>
+    <details class="card dsec"><summary>By category</summary><div class="ledger">${m.byCategory.map(c => `<span>${esc(c.category)} (${c.count})</span><b>${money2(c.amount)}</b>`).join('') || '<span class="mute">Nothing spent</span><b></b>'}</div></details>
+    <details class="card dsec"><summary>Staff hours <span class="mute">${hmOf(m.hours)}</span></summary>${m.staff.map(p => `<div class="drow"><div><b>${esc(p.name)}</b><div class="mute">${p.days} day${p.days === 1 ? '' : 's'}${p.notClockedOut ? ` · ${p.notClockedOut} not clocked out` : ''}</div></div><div class="dright"><b>${hmOf(p.hours)}</b></div></div>`).join('') || '<div class="mute">No hours this month.</div>'}</details>
+    <details class="card dsec"><summary>Day by day</summary>${m.byDay.map(d => `<div class="drow tap" data-gday="${esc(d.day)}"><div><b>${esc(dname(d.day))}</b><div class="mute">${d.payments} payment${d.payments === 1 ? '' : 's'} · ${d.staff} worked · ${hmOf(d.hours)}${d.comments ? ` · ${d.comments} comment${d.comments === 1 ? '' : 's'}` : ''}${d.signed ? ' · ✓ signed' : ''}</div></div><div class="dright"><b>${money2(d.spent)}</b></div></div>`).join('') || '<div class="mute">Nothing yet this month.</div>'}</details>
+    <details class="card dsec" ${m.outstanding.length ? 'open' : ''}><summary>Outstanding ${m.outstanding.length ? `<span class="bad">${m.outstanding.length}</span>` : ''}</summary>${m.outstanding.map(o => `<div class="drow open"><div><span class="mute">${esc(dname(o.day))}</span> ${esc(o.text)}</div></div>`).join('') || '<div class="mute">Nothing outstanding.</div>'}</details>
+    <div class="row" style="margin:4px 0 10px"><button class="btn alt" id="gm-xlsx" style="flex:1">⬇ Excel</button><button class="btn alt" id="gm-pdf" style="flex:1">⬇ PDF</button></div>`;
+  $('#gm-month').onchange = (e) => { if (e.target.value) { gMonth = e.target.value; renderGeneralMonth(); } };
+  $('#gm-back').onclick = () => go('daily');
+  document.querySelectorAll('[data-gday]').forEach(b => b.onclick = () => { dailyDay = b.dataset.gday; go('daily'); });
+  const xq = DS({ month: m.month, org: can.admin() && dailyOrg != null ? dailyOrg : undefined });
+  $('#gm-xlsx').onclick = () => download('/daily/month/export?' + xq, 'Building the monthly report');
+  $('#gm-pdf').onclick = () => download('/daily/month/export?' + xq + '&format=pdf', 'Building the monthly report');
 }
 
 async function renderAccount() {
@@ -2186,7 +2327,7 @@ function openUserSheet() {
   bg.onclick = (e) => e.target === bg && closeSheet();
   $('#sh-set').onclick = () => { closeSheet(); go('more'); }; $('#sh-acc').onclick = () => { closeSheet(); go('account'); }; $('#sh-out').onclick = signOut; $('#sh-close').onclick = closeSheet;
 }
-const views = { home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
+const views = { gmonth: renderGeneralMonth, home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
 function go(t) { clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
   if (t === 'chat') setChatBadge(0); $('#gear')?.classList.toggle('on', ['more', 'rocks', 'users'].includes(t)); window.scrollTo(0, 0); Promise.resolve().then(views[t]).catch(e => toast(e.message)); }
 // V0.17 (review: after "Switch to voice and text" there was no way back). One tap goes back to Voice only: from Settings, and from a
@@ -2208,7 +2349,7 @@ async function boot() {
   if (!token()) return showLogin();
   loginPage(false);
   try {
-    const m = await api('/me'); cfg = m; me = { ...m.user, settings: m.settings, cats: m.settings.expenseCategories, calCats: m.settings.calendarCategories, notes: m.notes, perms: m.perms };
+    const m = await api('/me'); cfg = m; me = { ...m.user, settings: m.settings, cats: m.settings.expenseCategories, calCats: m.settings.calendarCategories, notes: m.notes, perms: m.perms, dailyType: m.dailyType };
   } catch { return showLogin(); }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   remember(me); if (me.profile === 'voice') keepVoice(me.id, token());

@@ -174,3 +174,43 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   for (const k of Object.keys(process.env)) if (!(k in keep)) delete process.env[k]; Object.assign(process.env, keep);
   console.log('V0.20.5 voice checks passed');
 }
+
+// ---- V0.21: the General Daily Report and the General Monthly Report (pure parts)
+{
+  const { buildGeneral, buildMonthly, cleanGeneralLog, reportTypeOf } = await import('../lib/general.js');
+  assert.equal(reportTypeOf(undefined, 'Matanataki Pte Ltd'), 'general', 'Matanataki starts on General');
+  assert.equal(reportTypeOf(undefined, 'Naivuatolu Co-operative'), 'hospitality', 'everyone else keeps Hospitality');
+  assert.equal(reportTypeOf({ reportType: 'hospitality' }, 'Matanataki Pte Ltd'), 'hospitality', 'a saved choice wins');
+  assert.throws(() => cleanGeneralLog('payment', { paidTo: 'X', amount: 5, method: 'personal' }), /Receipts/);
+  assert.throws(() => cleanGeneralLog('payment', { paidTo: 'X', amount: 0 }), /How much/);
+  assert.throws(() => cleanGeneralLog('comment', { text: '  ' }), /comment/);
+  const day = '2026-12-02', ev = (kind, local) => ({ kind, local });
+  const staff = [{ id: 'a', name: 'Ana', title: 'Associate', notes: [{ text: 'Office: filing' }], summary: { events: [ev('in', '08:00'), ev('break_start', '12:00'), ev('break_end', '12:30'), ev('out', '16:30')], state: 'out', firstIn: '08:00', lastOut: '16:30', workedMinutes: 480, breakMinutes: 30, shift: null } },
+    { id: 'b', name: 'Bill', title: '', summary: { events: [ev('in', '09:15')], state: 'in', firstIn: '09:15', lastOut: null, workedMinutes: 300, breakMinutes: 0, shift: null } }];
+  const receipts = [{ id: 'r1', kind: 'reimbursement', ownerName: 'Ana', amount: 40, party: 'Fuel Co', category: 'Fuel', state: 'approved', receiptId: 'x' },
+    { id: 'r2', kind: 'reimbursement', ownerName: 'Ana', amount: 10, party: 'Shop', state: 'paid', receiptId: 'y' },
+    { id: 'r3', kind: 'petty_cash_out', ownerName: 'Bill', amount: 15.5, party: 'Post', state: 'submitted', receiptId: null },
+    { id: 'r4', kind: 'reimbursement', ownerName: 'Bill', amount: 20, currency: 'AUD', party: 'Online', state: 'submitted', receiptId: 'z' }];
+  const payments = [{ id: 'p1', by: 'Manager', data: cleanGeneralLog('payment', { paidTo: 'Vodafone', amount: 99, method: 'company' }) }, { id: 'p2', by: 'Manager', data: cleanGeneralLog('payment', { paidTo: 'Hardware', what: 'Paint', amount: 60, method: 'owed' }) }];
+  const comments = [{ id: 'c2', by: 'Bill', at: '2026-12-02T03:00:00Z', data: { text: 'Printer out of ink', userId: 'b' } }, { id: 'c1', by: 'Ana', at: '2026-12-02T01:00:00Z', data: { text: 'Courier came late', userId: 'a' } }];
+  const g = buildGeneral({ day, staff, receipts, pettyIn: [{ amount: 100 }], payments, comments, pettyMonth: { in: 300, out: 120 }, pettyAll: { in: 1000, out: 700 } });
+  assert.equal(g.totals.total, 224.5, 'FJD only: 40 + 10 + 15.50 + 99 + 60');
+  assert.deepEqual(g.totals.byMethod, { petty: 15.5, personal: 50, company: 99, owed: 60, other: 0 });
+  assert.deepEqual(g.totals.otherCurrencies, { AUD: 20 }); assert.ok(g.warnings.some(w => /AUD 20.00/.test(w)));
+  assert.deepEqual(g.reimburse.map(r => [r.name, r.claimed, r.paid, r.owed]), [['Ana', 50, 10, 40]]);
+  assert.equal(g.glance.toReimburse, 40); assert.equal(g.glance.hours, 13);
+  assert.equal(g.staff[0].times, '08:00–16:30'); assert.equal(g.staff[0].status, 'Finished'); assert.equal(g.staff[0].work, 'Office: filing');
+  assert.equal(g.staff[1].status, 'Did not clock out', 'not today');
+  assert.deepEqual(g.comments.map(c => c.by), ['Ana', 'Bill'], 'comments in time order, with names');
+  assert.ok(g.outstanding.some(o => o.kind === 'reimburse' && /Ana \$40\.00/.test(o.text)));
+  assert.ok(g.outstanding.some(o => o.kind === 'approve' && /Bill/.test(o.text))); assert.ok(g.outstanding.some(o => o.kind === 'owed' && /Hardware/.test(o.text)));
+  assert.ok(g.outstanding.some(o => o.kind === 'photo' && /15\.50/.test(o.text)));
+  assert.deepEqual([g.petty.inToday, g.petty.outToday, g.petty.monthNet, g.petty.balance], [100, 15.5, 180, 300]);
+  assert.ok(!JSON.stringify(g).includes('vat'), 'no VAT on the General report');
+  const m = buildMonthly({ month: '2026-12', days: [{ day, report: g }, { day: '2026-12-03', report: buildGeneral({ day: '2026-12-03', receipts: [{ id: 'r5', kind: 'reimbursement', ownerName: 'Ana', amount: 5, category: 'Fuel', state: 'submitted' }] }) }] });
+  assert.equal(m.totals.total, 229.5); assert.equal(m.glance.toReimburse, 45); assert.equal(m.glance.reimbursedPaid, 10);
+  assert.equal(m.byCategory[0].category, 'Not given'); assert.equal(m.byCategory.find(c => c.category === 'Fuel').amount, 45);
+  assert.deepEqual(m.staff.map(s => [s.name, s.days, s.hours]), [['Ana', 1, 8], ['Bill', 1, 5]]);
+  assert.equal(m.byDay.length, 2); assert.equal(m.comments.length, 2); assert.equal(m.petty.in, 100);
+  console.log('V0.21 general report checks passed');
+}

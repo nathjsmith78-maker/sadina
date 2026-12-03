@@ -687,7 +687,7 @@ try {
     assert.equal(r.glance.net, Math.round((905 - r.totalExpenses) * 100) / 100); assert.ok(r.kitchen.find(k => k.item === 'Beef curry').left === 2);
     assert.equal((await add('cashup', { counted: 600 })).status, 200, 'the cash-up is one row a day: adding again changes it');
     r = (await call('GET', '/daily', { token: koto })).body; assert.equal(r.cash.overShort, 2); assert.equal(r.totalTakings, 905, 'the rest is kept');
-    assert.equal((await call('GET', '/daily', { token: book })).body.totalTakings, 0, 'another organisation has its own report');
+    assert.equal((await call('GET', '/daily', { token: book })).body.type, 'general', 'V0.21: another organisation has its own report (Matanataki: General)');
     const cid = r.complaints[0].id; assert.equal((await call('PATCH', '/daily/log/' + cid, { token: koto, json: { data: { resolved: 'Y', action: 'Free drink' } } })).status, 200);
     assert.equal((await call('PATCH', '/daily/log/' + cid, { token: book, json: { data: { resolved: 'N' } } })).status, 404, 'not another organisation');
     assert.equal((await call('GET', '/daily', { token: koto })).body.glance.unresolved, 0);
@@ -1140,6 +1140,82 @@ try {
     assert.equal(left.length, 0, 'none left for them'); assert.ok(!(await call('GET', '/entries', { token: ceo })).body.some(e => e.id === c.id));
     assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'receipts-clear'));
     assert.ok((await call('GET', '/notifications', { token: W.tok })).body.some(n => /cleared your old receipts/.test(n.text)));
+  });
+  // ================= V0.21: two kinds of daily report =================
+  await t('V0.21: Matanataki is on the General Daily Report, Koto\'s cafe keeps the Hospitality one', async () => {
+    const k = (await call('GET', `/daily?day=${today}`, { token: koto })).body; assert.equal(k.type, 'hospitality'); assert.equal(k.title, 'Hospitality Daily Report'); assert.ok(k.totalTakings > 0, 'unchanged');
+    const g = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body; assert.equal(g.type, 'general'); assert.equal(g.title, 'General Daily Report');
+    assert.ok(!('totalTakings' in g) && !JSON.stringify(g.glance).includes('vat'), 'no takings, no VAT');
+    assert.equal((await call('GET', '/me', { token: W.tok })).body.dailyType, 'general'); assert.equal((await call('GET', '/me', { token: koto })).body.dailyType, 'hospitality');
+    assert.equal((await call('GET', '/daily/strip', { token: M.tok })).body.type, 'general');
+    assert.equal((await call('POST', '/daily/log', { token: koto, json: { kind: 'payment', day: today, data: { paidTo: 'X', amount: 5, method: 'company' } } })).status, 400, 'payments are for General');
+  });
+  await t('V0.21: staff comment on today\'s report with their name; workers see comments only; the writer or a manager deletes', async () => {
+    assert.equal((await call('GET', '/daily', { token: W.tok })).status, 403, 'the full report is for managers');
+    const c = await call('POST', '/daily/comment', { token: W.tok, json: { text: 'Courier did not come, parcel goes tomorrow' } }); assert.equal(c.status, 200); assert.equal(c.body.by, 'Wora Ker');
+    assert.equal((await call('POST', '/daily/comment', { token: W.tok, json: { text: '  ' } })).status, 400);
+    const yest = new Date(new Date(today + 'T12:00:00Z').getTime() - 86400000).toISOString().slice(0, 10);
+    assert.equal((await call('POST', '/daily/comment', { token: W.tok, json: { day: yest, text: 'late note' } })).status, 403, 'workers: today only');
+    assert.equal((await call('POST', '/daily/comment', { token: M.tok, json: { day: yest, text: 'Manager note for yesterday' } })).status, 200, 'managers: any day so far');
+    const c2 = (await call('POST', '/daily/comment', { token: M.tok, json: { text: 'Thanks, I will chase the courier' } })).body;
+    const w = (await call('GET', '/daily/comments', { token: W.tok })).body; assert.deepEqual(w.comments.map(x => x.by), ['Wora Ker', 'Mana Ger']); assert.equal(w.comments[0].mine, true);
+    assert.equal((await call('DELETE', '/daily/comment/' + c2.id, { token: W.tok })).status, 404, 'not someone else\'s');
+    assert.equal((await call('GET', '/daily/comments', { token: koto })).body.comments.length, 0, 'another organisation does not see them');
+    const g = (await call('GET', '/daily', { token: M.tok })).body; assert.ok(g.comments.some(x => x.by === 'Wora Ker' && /Courier/.test(x.text))); assert.equal(g.glance.comments, 2);
+    assert.equal((await call('DELETE', '/daily/comment/' + c2.id, { token: M.tok })).status, 200);
+    assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'daily-comment'));
+  });
+  await t('V0.21: receipts log into the General report by themselves: paid by, reimburse, petty cash, outstanding; manager adds company and credit payments', async () => {
+    await call('POST', '/clock', { token: W.tok, json: { kind: 'in' } });
+    const mk = async (kind, amount, party, cid) => (await call('POST', '/entries', { token: W.tok, json: { kind, amount, party, date: today, category: 'Fuel & transport', paid_with: 'Cash', clientId: cid } })).body;
+    const before = (await call('GET', '/daily', { token: M.tok })).body;
+    const re = await mk('reimbursement', 25, 'Total Fuel', 'g21-a'), pc = await mk('petty_cash_out', 10, 'Post Fiji', 'g21-b');
+    assert.equal((await call('POST', '/daily/log', { token: M.tok, json: { kind: 'payment', day: today, data: { paidTo: 'Vodafone', what: 'Internet', method: 'company', amount: 100 } } })).status, 200);
+    assert.equal((await call('POST', '/daily/log', { token: M.tok, json: { kind: 'payment', day: today, data: { paidTo: 'Vinod Patel', what: 'Timber', method: 'owed', amount: 240 } } })).status, 200);
+    assert.equal((await call('POST', '/daily/log', { token: M.tok, json: { kind: 'payment', day: today, data: { paidTo: 'Me', method: 'personal', amount: 5 } } })).status, 400, 'personal money goes through Receipts');
+    let g = (await call('GET', '/daily', { token: M.tok })).body;
+    const line = (id) => g.payments.find(p => p.id === id);
+    assert.equal(line(re.id).method, 'personal'); assert.match(line(re.id).methodLabel, /Wora Ker/); assert.equal(line(pc.id).method, 'petty');
+    assert.equal(g.totals.total, Math.round((before.totals.total + 25 + 10 + 100 + 240) * 100) / 100);
+    assert.equal(g.totals.byMethod.owed, before.totals.byMethod.owed + 240); assert.equal(g.totals.byMethod.company, before.totals.byMethod.company + 100);
+    assert.equal(g.reimburse.find(x => x.name === 'Wora Ker').owed, 25); assert.ok(g.outstanding.some(o => /Pay back Wora Ker \$25\.00/.test(o.text))); assert.ok(g.outstanding.some(o => /Owed to Vinod Patel/.test(o.text)));
+    assert.ok(g.staff.some(p => p.name === 'Wora Ker' && p.status === 'Still working'), 'who is working');
+    assert.equal(g.petty.outToday, before.petty.outToday + 10);
+    // approved, then paid back by the bookkeeper: no longer owed
+    assert.equal((await call('POST', `/entries/${re.id}/approve`, { token: ceo, json: { checked: true } })).status, 200);
+    assert.equal((await call('POST', `/entries/${re.id}/paid`, { token: BK.tok, json: {} })).status, 200);
+    g = (await call('GET', '/daily', { token: M.tok })).body; assert.equal(g.reimburse.find(x => x.name === 'Wora Ker').owed, 0); assert.ok(!g.outstanding.some(o => /Pay back Wora Ker \$25\.00/.test(o.text)));
+    const own = g.payments.find(p => p.source === 'manual' && p.paidTo === 'Vodafone'); assert.equal((await call('DELETE', '/daily/log/' + own.id, { token: M.tok })).status, 200);
+    assert.equal((await call('GET', '/daily', { token: M.tok })).body.totals.byMethod.company, before.totals.byMethod.company);
+    assert.equal((await call('POST', '/daily/signoff', { token: M.tok, json: { day: today } })).body.role, 'Prepared by');
+    await call('POST', '/clock', { token: W.tok, json: { kind: 'out' } });
+  });
+  await t('V0.21: the General report downloads as Excel and PDF; only C-suite or the admin switches the kind of report', async () => {
+    const x = await call('GET', `/daily/export?day=${today}`, { token: M.tok }); assert.equal(x.status, 200); assert.ok(Buffer.from(x.body).includes(Buffer.from('xl/worksheets/sheet4.xml')), 'front page, staff, payments, comments');
+    const pdf = Buffer.from((await call('GET', `/daily/export?day=${today}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.match(pdf, /^%PDF/);
+    for (const w of ['General Daily Report', '(Who worked)', '(Payments made \\(FJ$\\))', '(Reimburse personal funds)', '(Outstanding)', '(Comments)']) assert.ok(pdf.includes(w), w);
+    assert.ok(!pdf.includes('(Daily sales)'), 'not the hospitality page');
+    assert.equal((await call('PUT', '/daily/setup', { token: M.tok, json: { reportType: 'hospitality' } })).status, 403, 'a manager cannot switch');
+    assert.equal((await call('PUT', '/daily/setup', { token: M.tok, json: { cafeName: 'Matanataki Pte Ltd', managerName: 'Mana Ger' } })).status, 200, 'but can fill in the rest');
+    assert.equal((await call('GET', '/daily', { token: M.tok })).body.type, 'general', 'saving setup keeps General');
+    assert.equal((await call('PUT', '/daily/setup', { token: C.tok, json: { reportType: 'nonsense' } })).status, 400);
+    assert.equal((await call('PUT', '/daily/setup', { token: C.tok, json: { reportType: 'hospitality' } })).status, 200);
+    assert.equal((await call('GET', '/daily', { token: M.tok })).body.type, 'hospitality');
+    assert.equal((await call('PUT', '/daily/setup', { token: C.tok, json: { reportType: 'general' } })).status, 200);
+    assert.equal((await call('GET', '/daily', { token: M.tok })).body.type, 'general', 'nothing lost going back');
+  });
+  await t('V0.21: the General Monthly Report: manager, C-suite or admin; totals, reimbursements, petty cash, staff hours; Excel and PDF', async () => {
+    const month = today.slice(0, 7);
+    assert.equal((await call('GET', `/daily/month?month=${month}`, { token: W.tok })).status, 403); assert.equal((await call('GET', `/daily/month?month=${month}`, { token: BK.tok })).status, 403, 'the manager makes it');
+    assert.equal((await call('GET', `/daily/month?month=${month}`, { token: koto })).status, 400, 'Hospitality has no monthly report yet');
+    const m = (await call('GET', `/daily/month?month=${month}`, { token: M.tok })).body, d = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body;
+    assert.equal(m.type, 'general-monthly'); assert.ok(m.totals.total >= d.totals.total); assert.ok(m.byDay.some(x => x.day === today && x.signed.includes('Mana Ger')));
+    assert.ok(m.reimburse.some(r => r.name === 'Wora Ker' && r.paid >= 25)); assert.ok(m.staff.some(s => s.name === 'Wora Ker')); assert.ok(m.byCategory.length);
+    assert.equal(Math.round(Object.values(m.totals.byMethod).reduce((a, b) => a + b, 0) * 100) / 100, m.totals.total, 'the methods add up to the total');
+    assert.equal((await call('GET', `/daily/month?month=${month}&org=${encodeURIComponent('Matanataki Pte Ltd')}`, { token: ceo })).status, 200, 'the admin');
+    const x = await call('GET', `/daily/month/export?month=${month}`, { token: M.tok }); assert.equal(x.status, 200); assert.ok(Buffer.from(x.body).includes(Buffer.from('xl/worksheets/sheet7.xml')));
+    const pdf = Buffer.from((await call('GET', `/daily/month/export?month=${month}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.ok(pdf.includes('General Monthly Report')); assert.ok(pdf.includes('(How it was paid (FJ$))') || pdf.includes('(How it was paid \\(FJ$\\))'));
+    assert.equal((await call('GET', '/daily/month?month=2099-01', { token: M.tok })).body.totals.total, 0, 'a month not started yet is empty');
   });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);

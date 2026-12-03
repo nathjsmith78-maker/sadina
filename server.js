@@ -16,6 +16,7 @@ import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
 import { authApi, can, ROLES, PROFILES, LANGS, normEmail, validEmail, normPhone, validPhone, DEFAULT_ROLES, roleLabelOf, splitName, checkPassword, levelOf } from './lib/auth.js';
 import { readPlan, readSchedule, sayScheduleBack, readBreak, sayBreak } from './lib/when.js';
 import { setupOf, cleanSetup, cleanLog, buildReport, vatSoFar, quickRead, LOG_KINDS, PAY_METHODS } from './lib/daily.js';
+import { buildGeneral, buildMonthly, cleanGeneralLog, reportTypeOf, REPORT_TYPES, PAID_BY } from './lib/general.js';
 import { smsReady, sendSms } from './lib/sms.js';
 import { mailReady, sendMail } from './lib/mail.js';
 import { CLOCK_KINDS, LABEL as CLOCK_LABEL, allowedNext, summarise, fmtHours } from './lib/clock.js';
@@ -251,7 +252,7 @@ app.get('/api/me', (req, res) => {
   res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: db.getSettings(req.ws), providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
     roleNames: rolesOf(req.ws), orgs: [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort(),
     notes: { open: openTodos, reviewDue: openTodos >= 15 || (openTodos >= 3 && rv < weekAgo && !!db.get("SELECT 1 FROM todos WHERE user_id=? AND status='open' AND created_at<?", req.user.id, weekAgo)) },
-    version: VERSION, level: levelOf(req.user), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
+    version: VERSION, level: levelOf(req.user), dailyType: dailyType(req.ws, req.user.org || ''), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
     perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
 });
 app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
@@ -1982,23 +1983,147 @@ function dailyReport(ws, org, day) {
   const signoffs = rows.filter(r => r.kind === 'signoff').map(r => ({ by: r.by, at: r.at, role: r.data.role }));
   return { org, ...buildReport({ day, setup, staff, logs, receipts: orgReceipts(ws, org, day, day), isToday: day === todayStr(), signoffs }) };
 }
+// ================= V0.21: two kinds of daily report =================
+// Each organisation picks one in its Setup: the Hospitality Daily Report (above: takings, kitchen, VAT; Koto's co-op restaurant) or the
+// General Daily Report (Matanataki Pte Ltd: who worked and when, payments made and how, what is owed back, petty cash, staff comments).
+// A General organisation also has the General Monthly Report.
+const dailyType = (ws, org) => reportTypeOf((db.getSettings(ws).dailyByOrg || {})[org], org);
+const canMonthly = (u) => ['manager', 'ceo', 'admin'].includes(u.role);   // the month's report: the manager, C-suite or the admin
+const monthOf = (v) => (/^\d{4}-\d{2}$/.test(v || '') ? v : todayStr().slice(0, 7));
+const addDays = (day, n) => { const d = new Date(day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+// Everything a General report needs for one organisation, fetched once (a month's report reuses it for every day).
+function generalData(ws, org, from, to) {
+  const users = db.all('SELECT id, name FROM users WHERE workspace_id=? AND org=?', ws, org), entries = [];
+  for (const u of users) for (const e of db.listEntries(ws, { ownerId: u.id })) if (SPENT.has(e.kind) || e.kind === 'petty_cash_in') entries.push({ ...e, ownerName: u.name });
+  const logs = logRows(ws, org, from, to);
+  const manualPettyAll = db.all("SELECT data, day FROM daily_logs WHERE workspace_id=? AND org=? AND kind='payment'", ws, org).map(r => ({ day: r.day, ...JSON.parse(r.data) })).filter(x => x.method === 'petty');
+  const fj = (e) => (e.currency || 'FJD') === 'FJD', sum = (a) => Math.round(a.reduce((n, x) => n + (Number(x.amount) || 0), 0) * 100) / 100;
+  const pettyBetween = (a, b) => ({ in: sum(entries.filter(e => e.kind === 'petty_cash_in' && fj(e) && e.date >= a && e.date <= b)),
+    out: Math.round((sum(entries.filter(e => e.kind === 'petty_cash_out' && fj(e) && e.date >= a && e.date <= b)) + sum(manualPettyAll.filter(x => x.day >= a && x.day <= b))) * 100) / 100 });
+  return { entries, logs, pettyBetween, pettyAll: pettyBetween('0000-00-00', '9999-12-31') };
+}
+function generalReport(ws, org, day, pre) {
+  pre = pre || generalData(ws, org, day, day);
+  const logs = pre.logs.filter(r => r.day === day), isToday = day === todayStr();
+  const staff = orgUsers(ws, org).map(u => ({ id: u.id, name: u.name, title: u.title, summary: clockSummary(ws, u.id, day) })).filter(p => p.summary.events.length || p.summary.shift).map(p => ({ ...p, notes: p.summary.notes }));
+  const rep = buildGeneral({ day, setup: dailySetup(ws, org), staff, isToday,
+    receipts: pre.entries.filter(e => SPENT.has(e.kind) && e.date === day), pettyIn: pre.entries.filter(e => e.kind === 'petty_cash_in' && e.date === day),
+    payments: logs.filter(r => r.kind === 'payment'), comments: logs.filter(r => r.kind === 'comment'), signoffs: logs.filter(r => r.kind === 'signoff').map(r => ({ by: r.by, at: r.at, role: r.data.role })),
+    pettyMonth: pre.pettyBetween(day.slice(0, 8) + '01', day), pettyAll: pre.pettyAll });
+  return { org, ...rep, setupFull: dailySetup(ws, org) };
+}
+function generalMonth(ws, org, month) {
+  const from = month + '-01', last = addDays(addDays(from, 32).slice(0, 8) + '01', -1), to = last < todayStr() ? last : todayStr();
+  if (from > todayStr()) return { org, ...buildMonthly({ month, days: [] }), from, to: last };
+  const pre = generalData(ws, org, from, to), days = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    const r = generalReport(ws, org, d, pre);
+    if (r.payments.length || r.petty.inToday || r.staff.some(p => p.workedMinutes > 0) || r.comments.length || r.signoffs.length) days.push({ day: d, report: r });
+  }
+  return { org, from, to: last, ...buildMonthly({ month, days, pettyAll: pre.pettyAll }), setup: dailySetup(ws, org) };
+}
+// Comments: anyone in the organisation (workers too) writes one on today's report; their name and the time go with it.
+// Managers and the admin can comment on any earlier day. The writer, a manager of that organisation or the admin can delete one.
+const commentOrg = (req) => (isAdmin(req.user) ? dOrg(req) : req.user.org || '');
+app.get('/api/daily/comments', wrap(async (req, res) => {
+  const org = commentOrg(req), day = dDay(req.query.day);
+  if (!can.review(req.user) && day !== todayStr()) throw bad(403, 'You can see today\'s comments.');
+  res.json({ org, day, today: todayStr(), type: dailyType(req.ws, org), comments: logRows(req.ws, org, day, day, 'comment').map(r => ({ id: r.id, by: r.by, userId: r.data.userId || '', at: r.at, text: r.data.text, mine: r.data.userId === req.user.id })) });
+}));
+app.post('/api/daily/comment', wrap(async (req, res) => {
+  const org = commentOrg(req), day = dDay(req.body.day);
+  if (day > todayStr()) throw bad(400, 'That day has not happened yet.');
+  if (!can.review(req.user) && day !== todayStr()) throw bad(403, 'You can comment on today\'s report.');
+  let data; try { data = { ...cleanGeneralLog('comment', req.body), userId: req.user.id }; } catch (e) { throw bad(400, e.message); }
+  const id = crypto.randomUUID(), at = new Date().toISOString();
+  db.run('INSERT INTO daily_logs(id,workspace_id,org,day,kind,data,by_user,at) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, org, day, 'comment', JSON.stringify(data), req.user.name, at);
+  db.audit(req.ws, 'daily-comment', id, { day, org, text: data.text }, req.user.name);
+  res.json({ id, by: req.user.name, at, text: data.text, day });
+}));
+app.delete('/api/daily/comment/:id', wrap(async (req, res) => {
+  const r = db.get("SELECT * FROM daily_logs WHERE workspace_id=? AND id=? AND kind='comment'", req.ws, req.params.id), d = r ? JSON.parse(r.data) : null;
+  const mine = d && d.userId === req.user.id, boss = r && (isAdmin(req.user) || (can.review(req.user) && r.org === (req.user.org || '')));
+  if (!r || (!mine && !boss)) throw bad(404, 'Not found');
+  db.run('DELETE FROM daily_logs WHERE id=?', r.id); db.audit(req.ws, 'daily-comment-remove', r.id, { day: r.day, org: r.org, by: r.by_user, text: d.text }, req.user.name); res.json({ ok: true });
+}));
+// The General Monthly Report: the manager, C-suite or the admin.
+app.get('/api/daily/month', wrap(async (req, res) => {
+  if (!canMonthly(req.user)) throw bad(403, 'The manager makes the monthly report.');
+  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General Daily Report.');
+  res.json({ ...generalMonth(req.ws, org, monthOf(req.query.month)), today: todayStr() });
+}));
+app.get('/api/daily/month/export', wrap(async (req, res) => {
+  if (!canMonthly(req.user)) throw bad(403, 'The manager makes the monthly report.');
+  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General Daily Report.');
+  const m = generalMonth(req.ws, org, monthOf(req.query.month)), g = m.glance, name = m.setup.cafeName || org || 'SaDina';
+  res.locals.sheetOrg = org; db.audit(req.ws, 'export-general-month', org, { month: m.month }, req.user.name);
+  const monthName = new Date(m.month + '-01T12:00:00Z').toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const hm = (h) => `${Math.floor(h)}h ${String(Math.round((h % 1) * 60)).padStart(2, '0')}m`, lab = Object.fromEntries(PAID_BY);
+  const front = { name: 'Month at a glance', layout: 'report', sections: [
+    { key: 'g-month', type: 'tiles', title: monthName, tiles: [{ label: 'Total spent', value: '$' + g.spent.toFixed(2), note: `${g.payments} payment${g.payments === 1 ? '' : 's'}` }, { label: 'Still to reimburse', value: '$' + g.toReimburse.toFixed(2), note: `$${g.reimbursedPaid.toFixed(2)} paid back` },
+      { label: 'Staff hours', value: hm(g.staffHours), note: `${m.staff.length} people` }, { label: 'Days signed', value: `${g.daysSigned} of ${m.byDay.length}`, note: `${g.comments} comments` }] },
+    { key: 'g-paid', type: 'lines', title: 'How it was paid (FJ$)', lines: [...PAID_BY.map(([k, l]) => ({ label: l, value: m.totals.byMethod[k] || 0, t: 'money' })), { label: 'Total expenditure', value: m.totals.total, t: 'money', style: 'total' }] },
+    { key: 'g-reimb', type: 'lines', title: 'Reimbursements (personal funds)', lines: m.reimburse.length ? [...m.reimburse.map(r => ({ label: `${r.name}: claimed ${r.claimed.toFixed(2)}, paid back ${r.paid.toFixed(2)}`, value: r.owed, t: 'money' })), { label: 'Still owed', value: g.toReimburse, t: 'money', style: 'total' }] : [{ label: 'No personal funds used this month', value: null }] },
+    { key: 'g-petty', type: 'lines', title: 'Petty cash (FJ$)', lines: [{ label: 'Cash put in', value: m.petty.in, t: 'money' }, { label: 'Paid out', value: -Math.abs(m.petty.out), t: 'money' }, { label: 'In less out this month', value: m.petty.net, t: 'money', style: 'key' }, ...(m.petty.balance != null ? [{ label: 'Petty cash on record (all cash in less all paid out)', value: m.petty.balance, t: 'money', style: 'sub' }] : [])] },
+    { key: 'g-cats', type: 'lines', title: 'By category (FJ$)', lines: m.byCategory.length ? m.byCategory.map(c => ({ label: `${c.category} (${c.count})`, value: c.amount, t: 'money' })) : [{ label: 'Nothing spent', value: null }] },
+    { key: 'g-out', type: 'boxes', title: 'Outstanding', empty: 'Nothing outstanding.', boxes: m.outstanding.slice(0, 40).map(o => ({ head: o.day, text: o.text, good: false })) }] };
+  const sheets = [front,
+    { name: 'By day', columns: [C('Date', 16, 'date'), C('Spent', 11, 'money'), C('Payments', 9, 'int'), C(lab.petty, 11, 'money'), C('Personal funds', 12, 'money'), C('Company', 11, 'money'), C('Owed', 10, 'money'), C('Staff', 7, 'int'), C('Hours', 9, 'hours'), C('Comments', 9, 'int'), C('Signed by', 24)],
+      rows: m.byDay.map(d => [d.day, d.spent, d.payments, d.petty, d.personal, d.company, d.owed, d.staff, d.hours, d.comments, d.signed]), total: ['Spent', 'Payments', lab.petty, 'Personal funds', 'Company', 'Owed', 'Hours', 'Comments'] },
+    { name: 'Reimbursements', columns: [C('Name', 24), C('Claimed', 12, 'money'), C('Waiting for approval', 14, 'money'), C('Approved, not paid', 14, 'money'), C('Paid back', 12, 'money'), C('Still owed', 12, 'money')],
+      rows: m.reimburse.map(r => [r.name, r.claimed, r.waiting, r.approved, r.paid, r.owed]), total: ['Claimed', 'Waiting for approval', 'Approved, not paid', 'Paid back', 'Still owed'] },
+    { name: 'Staff hours', columns: [C('Name', 24), C('Role', 18), C('Days worked', 10, 'int'), C('Hours', 10, 'hours'), C('Days not clocked out', 12, 'int')], rows: m.staff.map(s => [s.name, s.role, s.days, s.hours, s.notClockedOut]), total: ['Days worked', 'Hours'] },
+    { name: 'Categories', columns: [C('Category', 28), C('Payments', 10, 'int'), C('Amount (FJ$)', 13, 'money')], rows: m.byCategory.map(c => [c.category, c.count, c.amount]), total: ['Payments', 'Amount (FJ$)'] },
+    { name: 'Suppliers', columns: [C('Paid to', 28), C('Payments', 10, 'int'), C('Amount (FJ$)', 13, 'money')], rows: m.bySupplier.map(c => [c.name, c.count, c.amount]), total: ['Payments', 'Amount (FJ$)'] },
+    { name: 'Comments', columns: [C('Date', 16, 'date'), C('Time', 8), C('Who', 20), C('Comment', 60)], rows: m.comments.map(c => [c.day, localTime(c.at), c.by, c.text]) }];
+  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} General Monthly Report ${m.month}.xlsx`, { title: `${name}: General Monthly Report`, subtitle: `${monthName} · made ${todayStr()} by ${req.user.name}`, sheets }, fmtOf(req));
+}));
+// The General Daily Report as a spreadsheet or PDF.
+const localTime = (iso) => { try { return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: process.env.TZ || 'Pacific/Fiji' }); } catch { return ''; } };
+async function generalExport(req, res) {
+  const org = dOrg(req), day = dDay(req.query.day), r = generalReport(req.ws, org, day), g = r.glance, name = r.setup.companyName || org || 'SaDina';
+  res.locals.sheetOrg = org;
+  const longDay = new Date(day + 'T12:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const hm = (h) => `${Math.floor(h)}h ${String(Math.round((h % 1) * 60)).padStart(2, '0')}m`;
+  const front = { name: 'Day at a glance', layout: 'report', sections: [
+    { key: 'g-day', type: 'tiles', title: 'The day', tiles: [{ label: 'Spent today', value: '$' + g.spent.toFixed(2), note: `${g.payments} payment${g.payments === 1 ? '' : 's'}` }, { label: 'To reimburse', value: '$' + g.toReimburse.toFixed(2), note: 'personal funds' },
+      { label: 'Staff hours', value: hm(g.hours), note: `${g.staff} ${g.staff === 1 ? 'person' : 'people'}` }, { label: 'Comments', value: g.comments, note: 'from staff' }] },
+    { key: 'g-staff', type: 'boxes', title: 'Who worked', empty: 'Nobody clocked in.', boxes: r.staff.map(p => ({ head: `${p.name}${p.role ? ' · ' + p.role : ''}`, tag: `${hm(p.hours)}`, good: p.status === 'Finished' ? true : null, text: `${p.times || 'no times'}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''} · ${p.status}`, foot: p.work })) },
+    { key: 'g-paid', type: 'lines', title: 'Payments made (FJ$)', lines: [...r.paidBy.map(([k, l]) => ({ label: l, value: r.totals.byMethod[k] || 0, t: 'money' })), { label: 'Total spent', value: r.totals.total, t: 'money', style: 'total' }] },
+    { key: 'g-reimb', type: 'lines', title: 'Reimburse personal funds', lines: r.reimburse.length ? r.reimburse.map(x => ({ label: `${x.name}${x.paid ? ` (paid back ${x.paid.toFixed(2)})` : ''}`, value: x.owed, t: 'money' })) : [{ label: 'Nobody used their own money today', value: null }] },
+    { key: 'g-petty', type: 'lines', title: 'Petty cash (FJ$)', lines: [{ label: 'Put in today', value: r.petty.inToday, t: 'money' }, { label: 'Paid out today', value: -Math.abs(r.petty.outToday), t: 'money' }, { label: 'Month so far: in less out', value: r.petty.monthNet, t: 'money', style: 'key' }, ...(r.petty.balance != null ? [{ label: 'Petty cash on record', value: r.petty.balance, t: 'money', style: 'sub' }] : [])] },
+    { key: 'g-out', type: 'boxes', title: 'Outstanding', empty: 'Nothing outstanding.', boxes: r.outstanding.map(o => ({ head: { reimburse: 'To pay back', approve: 'To approve', owed: 'Owed to supplier', photo: 'No receipt photo' }[o.kind] || 'Outstanding', text: o.text, good: false })) },
+    { key: 'g-comments', type: 'boxes', title: 'Comments', empty: 'No comments.', boxes: r.comments.map(c => ({ head: `${c.by} · ${localTime(c.at)}`, text: c.text })) },
+    { key: 'g-signed', type: 'lines', title: 'Signed', lines: r.signoffs.length ? r.signoffs.map(x => ({ label: `${x.role}: ${x.by}`, value: x.at.slice(0, 16).replace('T', ' ') })) : [{ label: 'Not signed yet', value: '' }] }] };
+  const sheets = [front,
+    { name: 'Staff', columns: [C('Name', 22), C('Role', 16), C('Rostered', 13), C('Times worked', 22), C('Break (min)', 10, 'int'), C('Hours', 9, 'hours'), C('Status', 16), C('What they worked on', 40)], rows: r.staff.map(p => [p.name, p.role, p.rostered, p.times, p.breakMinutes, p.hours, p.status, p.work]), total: ['Hours'] },
+    { name: 'Payments', columns: [C('Paid to', 22), C('What for', 26), C('Category', 18), C('Paid by', 30), C('Receipt #', 11), C('Amount', 11, 'money'), C('Currency', 8), C('Status', 18), C('Receipt photo', 11), C('Notes', 24)],
+      rows: r.payments.map(p => [p.paidTo, p.what, p.category, p.methodLabel, p.receiptNo, p.amount, p.currency, p.stateLabel || (p.source === 'manual' ? `Added by ${p.by}` : ''), p.source === 'receipt' ? (p.receiptId ? 'Yes' : 'No') : '', p.notes]), total: ['Amount'] },
+    { name: 'Comments', columns: [C('Time', 8), C('Who', 22), C('Comment', 70)], rows: r.comments.map(c => [localTime(c.at), c.by, c.text]) }];
+  db.audit(req.ws, 'export-general-day', org, { day }, req.user.name);
+  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} General Daily Report ${day}.xlsx`, { title: `${name}: General Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
+}
 app.get('/api/daily', auth.require('review'), (req, res) => {
-  const org = dOrg(req), day = dDay(req.query.day);
-  res.json({ ...dailyReport(req.ws, org, day), today: todayStr(), orgs: isAdmin(req.user) ? [...new Set(db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND org<>''", req.ws).map(r => r.org))].sort() : null,
+  const org = dOrg(req), day = dDay(req.query.day), type = dailyType(req.ws, org);
+  res.json({ ...(type === 'general' ? generalReport(req.ws, org, day) : { type: 'hospitality', title: 'Hospitality Daily Report', ...dailyReport(req.ws, org, day) }), today: todayStr(), reportTypes: REPORT_TYPES, canSetType: canStyle(req, org), canMonthly: canMonthly(req.user), orgs: isAdmin(req.user) ? [...new Set(db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND org<>''", req.ws).map(r => r.org))].sort() : null,
     setupFull: dailySetup(req.ws, org), payMethods: PAY_METHODS });
 });
 app.put('/api/daily/setup', auth.require('review'), wrap(async (req, res) => {
   const org = dOrg(req), S = db.getSettings(req.ws); let next;
+  // V0.21: Hospitality or General. Only C-suite of that organisation or the admin changes it.
+  if (req.body?.reportType !== undefined && req.body.reportType !== dailyType(req.ws, org) && !canStyle(req, org)) throw bad(403, 'C-suite or the admin chooses the kind of daily report.');
   try { next = cleanSetup(req.body || {}, dailySetup(req.ws, org)); } catch (e) { throw bad(400, e.message); }
+  if (next.reportType === undefined) next.reportType = dailyType(req.ws, org);   // V0.21: keep today's choice once anything is saved
   db.setSettings(req.ws, { ...S, dailyByOrg: { ...(S.dailyByOrg || {}), [org]: next } }); db.audit(req.ws, 'daily-setup', org, Object.keys(req.body || {}), req.user.name);
   res.json(next);
 }));
 // Add a row. Takings and the cash-up are one row a day: adding again changes it.
 app.post('/api/daily/log', auth.require('review'), wrap(async (req, res) => {
   const org = dOrg(req), day = dDay(req.body.day), kind = String(req.body.kind || '');
-  if (!LOG_KINDS.includes(kind)) throw bad(400, 'Unknown kind');
+  if (!LOG_KINDS.includes(kind) && kind !== 'payment') throw bad(400, 'Unknown kind');
+  if (kind === 'payment' && dailyType(req.ws, org) !== 'general') throw bad(400, 'Payments are added on the General Daily Report. Use Costs here.');
   if (day > todayStr()) throw bad(400, 'That day has not happened yet.');
-  let data; try { data = cleanLog(kind, req.body.data || {}); } catch (e) { throw bad(400, e.message); }
+  let data; try { data = kind === 'payment' ? cleanGeneralLog(kind, req.body.data || {}) : cleanLog(kind, req.body.data || {}); } catch (e) { throw bad(400, e.message); }
   const at = new Date().toISOString(), had = kind === 'cashup' ? logRows(req.ws, org, day, day, 'cashup').pop() : null;
   if (had) { data = { ...had.data, ...Object.fromEntries(Object.entries(data).filter(([k]) => (req.body.data || {})[k] !== undefined)) }; db.run('UPDATE daily_logs SET data=?, by_user=?, at=? WHERE id=?', JSON.stringify(data), req.user.name, at, had.id); }
   const id = had?.id || crypto.randomUUID();
@@ -2009,7 +2134,8 @@ app.post('/api/daily/log', auth.require('review'), wrap(async (req, res) => {
 const ownLog = (req) => { const r = db.get('SELECT * FROM daily_logs WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!r || (!isAdmin(req.user) && r.org !== (req.user.org || ''))) throw bad(404, 'Not found'); return r; };
 app.patch('/api/daily/log/:id', auth.require('review'), wrap(async (req, res) => {
   const r = ownLog(req); if (r.kind === 'signoff') throw bad(400, 'A sign-off cannot be changed.');
-  let data; try { data = cleanLog(r.kind, { ...JSON.parse(r.data), ...(req.body.data || {}) }); } catch (e) { throw bad(400, e.message); }
+  if (r.kind === 'comment') throw bad(400, 'A comment is changed by deleting it and writing it again.');
+  let data; try { data = r.kind === 'payment' ? cleanGeneralLog(r.kind, { ...JSON.parse(r.data), ...(req.body.data || {}) }) : cleanLog(r.kind, { ...JSON.parse(r.data), ...(req.body.data || {}) }); } catch (e) { throw bad(400, e.message); }
   db.run('UPDATE daily_logs SET data=?, by_user=?, at=? WHERE id=?', JSON.stringify(data), req.user.name, new Date().toISOString(), r.id);
   db.audit(req.ws, 'daily-edit', r.id, { from: JSON.parse(r.data), to: data }, req.user.name); res.json({ id: r.id, data });
 }));
@@ -2033,12 +2159,13 @@ app.post('/api/daily/signoff', auth.require('review'), wrap(async (req, res) => 
   const org = dOrg(req), day = dDay(req.body.day), have = logRows(req.ws, org, day, day, 'signoff');
   if (have.some(r => r.by === req.user.name)) throw bad(409, 'You have already signed this day.');
   if (have.length >= 2) throw bad(409, 'This day is already prepared and reviewed.');
-  const role = have.length ? 'Reviewed by' : 'Prepared by', rep = dailyReport(req.ws, org, day), id = crypto.randomUUID(), at = new Date().toISOString();
+  const role = have.length ? 'Reviewed by' : 'Prepared by', rep = dailyType(req.ws, org) === 'general' ? generalReport(req.ws, org, day) : dailyReport(req.ws, org, day), id = crypto.randomUUID(), at = new Date().toISOString();
   db.run('INSERT INTO daily_logs(id,workspace_id,org,day,kind,data,by_user,at) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, org, day, 'signoff', JSON.stringify({ role, glance: rep.glance }), req.user.name, at);
   db.audit(req.ws, 'daily-signoff', id, { day, org, role, ...rep.glance }, req.user.name); res.json({ by: req.user.name, at, role });
 }));
 // The report as a spreadsheet or PDF (with the company logo), one sheet per section.
 app.get('/api/daily/export', auth.require('review'), wrap(async (req, res) => {
+  if (dailyType(req.ws, dOrg(req)) === 'general') return generalExport(req, res);   // V0.21
   const org = dOrg(req), day = dDay(req.query.day), r = dailyReport(req.ws, org, day), g = r.glance, money = (v) => (v == null ? null : v);
   res.locals.sheetOrg = org;   // V0.20: that organisation's own look
   // V0.19 (review 17): the front page reads like a report: the day in big numbers, the money as ruled lines, a box for each complaint and
@@ -2080,7 +2207,7 @@ app.get('/api/daily/export', auth.require('review'), wrap(async (req, res) => {
     { name: 'Accidents', columns: [C('Time', 8), C('Person', 18), C('Staff / guest', 12), C('Where', 18), C('What happened', 40), C('First aid?', 9), C('Action taken / who was told', 32)], rows: r.accidents.map(a => [a.time, a.person, a.who, a.where, a.what, a.firstAid, a.action]) },
   ];
   const longDay = new Date(day + 'T12:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-  await sendSheets(res, `${(r.setup.cafeName || org || 'SaDina').replace(/[^\w -]/g, '')} daily report ${day}.xlsx`, { title: `${r.setup.cafeName || org || 'SaDina'}: daily manager's report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
+  await sendSheets(res, `${(r.setup.cafeName || org || 'SaDina').replace(/[^\w -]/g, '')} Hospitality Daily Report ${day}.xlsx`, { title: `${r.setup.cafeName || org || 'SaDina'}: Hospitality Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
 }));
 // VAT so far: today, this week and month to date, from the takings on the daily reports and the VAT on receipts.
 app.get('/api/vat/sofar', auth.require('review'), (req, res) => {
@@ -2092,6 +2219,7 @@ app.get('/api/vat/sofar', auth.require('review'), (req, res) => {
 });
 // The money strip at the top of a manager's Home: today's takings, costs, the difference and VAT so far today.
 app.get('/api/daily/strip', auth.require('review'), (req, res) => {
+  if (dailyType(req.ws, dOrg(req)) === 'general') { const g = generalReport(req.ws, dOrg(req), todayStr()).glance; return res.json({ type: 'general', spent: g.spent, toReimburse: g.toReimburse, pettyOut: g.pettyOut, working: g.working, staff: g.staff, comments: g.comments }); }
   const org = dOrg(req), r = dailyReport(req.ws, org, todayStr()), rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
   const v = vatSoFar({ today: todayStr(), rate, setup: dailySetup(req.ws, org), takingsByDay: { [todayStr()]: r.totalTakings }, receipts: orgReceipts(req.ws, org, todayStr(), todayStr()) }).periods[0];
   res.json({ takings: r.glance.takings, costs: r.glance.expenditure, net: r.glance.net, vat: v.net, hasTakings: !!r.cash, staffIn: r.attendance.filter(a => /Still in|On time|Late/.test(a.status) && !a.left).length });

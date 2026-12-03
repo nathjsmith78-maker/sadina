@@ -1,6 +1,6 @@
 # SaDina Assistant (working name; v2 of the MPL Assistant)
 
-**Version 0.20.6 (sadinaOS 0.20.6, pilot, 1 December 2026).** What changed is in `changes/CHANGES-V0.20.6.md`; every earlier version's notes are in the `changes` folder.
+**Version 0.21 (sadinaOS 0.21, pilot, 3 December 2026).** What changed is in `changes/CHANGES-V0.21.md`; every earlier version's notes are in the `changes` folder.
 
 Installable web app (PWA) for recording the MPL timesheet, petty cash and reimbursements by voice, text or receipt photo, with a voice-only profile for people who cannot read, and export into the MPL workbook.
 
@@ -33,6 +33,11 @@ Needs Node 22.13+ and Python 3 with `openpyxl` (export) and `pillow` (the compan
 4. Checks run: receipt versus what was said, VAT, duplicates, odd hours, overlaps, large amounts, no receipt. A record with any flag goes to the **Review** tab with the kept voice note or photo. Records with no flag do not.
 5. A bookkeeper or manager approves (never their own claim, except the CEO, which is recorded) and the bookkeeper marks reimbursements paid. The worker is told by voice next time the app opens.
 6. The CEO signs off the month. Everything is in a tamper-evident audit log.
+
+## Daily reports (V0.21)
+Each organisation uses one of two daily reports, chosen in the report's **Setup** by C-suite or the admin:
+- **Hospitality Daily Report** (cafes and restaurants, e.g. Koto's co-op restaurant): sales and the cash check, kitchen, costs, complaints, accidents, VAT so far. Unchanged from V0.15–V0.20.
+- **General Daily Report** (Matanataki Pte Ltd and other offices): who worked and when, every payment made and how it was paid (petty cash, personal funds to reimburse, company card or bank, owed to a supplier), what is owed back to whom, petty cash, what is outstanding, and comments from the staff with their names. No VAT. Receipts log into it by themselves. Staff add comments from Home ("Today's report"). The **General Monthly Report** adds up the month; the manager, C-suite or the admin makes it.
 
 ## The assistant (agent-ready foundation, off by default)
 Today's capture is a fixed workflow. The assistant layer adds a model that can decide what to look up or ask next, inside hard limits. Every person starts at **level 0 (off)**; an administrator sets it per person in **More > People**.
