@@ -180,7 +180,7 @@ async function renderHome() {
   const wasVoice = localStorage.getItem('sadina_wasvoice_' + me.id) === '1';
   $('#view').innerHTML = `<div class="home home3 ${mgr ? 'home5' : ''}"><div class="hello">Bula ${esc(me.name.split(' ')[0])}!</div>
     ${wasVoice ? `<button class="tovoice" id="home-tovoice"><span class="hcoin">${micCoin()}</span><b>Back to voice only</b></button>` : ''}
-    ${mgr && strip?.type === 'general' ? `<button class="mstrip" data-go="daily"><span><small>Spent today</small><b>${$$(strip.spent)}</b></span><span><small>Petty cash out</small><b>${$$(strip.pettyOut)}</b></span>
+    ${mgr && strip?.type === 'general' ? `<button class="mstrip" data-go="daily"><span><small>Spent today</small><b>${$$(strip.spent)}</b></span><span><small>Month to date</small><b>${$$(strip.month)}</b></span>
       <span class="${strip.toReimburse > 0 ? 'neg' : ''}"><small>To reimburse</small><b>${$$(strip.toReimburse)}</b></span><span><small>Working now</small><b>${strip.working} of ${strip.staff}</b></span></button>` : ''}
     ${mgr && strip && strip.type !== 'general' ? `<button class="mstrip" data-go="daily"><span><small>Sales today</small><b>${strip.hasTakings ? $$(strip.takings) : '–'}</b></span><span><small>Costs</small><b>${$$(strip.costs)}</b></span>
       <span class="${strip.net < 0 ? 'neg' : ''}"><small>Difference</small><b>${strip.hasTakings ? $$(strip.net) : '–'}</b></span><span><small>VAT today</small><b>${$$(strip.vat)}</b></span></button>` : ''}
@@ -1228,7 +1228,7 @@ function wireActions(redraw) {
 // ---------- V0.12: the money part of the Receipts page ----------
 // Managers and bookkeepers: what needs checking first. Everyone: the expenditure ledger (their own; managers see their organisation).
 // Approvers: the VAT estimate. And the Excel downloads.
-let ledgerWho = 'mine';
+let ledgerWho = null;   // V0.21.1: managers start on their team's receipts, everyone else on their own
 async function drawMoney() {
   const el = $('#lower'); if (!el) return;
   // V0.13.2: the VAT card only loads when its small VAT button is open
@@ -1237,9 +1237,13 @@ async function drawMoney() {
   if (tab !== 'receipts') return;
   q = q.filter(e => e.kind !== 'event');   // V0.13: Receipts checks money records only (shifts are checked on Schedules and timesheets)
   await Promise.all([...q, ...all.filter(e => e.id === open)].filter(e => e.receiptId).map(e => loadReceipt(e.receiptId)));
+  if (ledgerWho == null) ledgerWho = can.seeAll() ? 'team' : 'mine';
   const mineOnly = !can.seeAll() || ledgerWho === 'mine';
   const list = all.filter(e => (mineOnly ? e.ownerId === me.id : true) && (ledgerKind === 'petty' ? e.kind.startsWith('petty') : e.kind === 'reimbursement'));
   const spent = list.filter(e => e.kind !== 'petty_cash_in'), total = moneyBy(spent);
+  // V0.21.1: the top of the ledger is this month: spent, approved (or paid), waiting for approval
+  const mon = (cfg?.today || '').slice(0, 7), thisMonth = spent.filter(e => (e.date || '').slice(0, 7) === mon);
+  const mSpent = moneyBy(thisMonth), mApproved = moneyBy(thisMonth.filter(e => e.state === 'approved' || e.state === 'paid')), mWaiting = moneyBy(thisMonth.filter(e => e.state === 'submitted'));
   const bal = ledgerKind === 'petty' ? list.filter(e => e.kind === 'petty_cash_in').reduce((s, e) => s + (e.amount || 0), 0) - fjdOnly(spent) : null;   // V0.18: the float is Fiji dollars
   // V0.13 (review note 14): swipe left on a receipt that can still be deleted to show a red Delete button.
   const card = (e, extra = '') => { const inner = `<div class="item"><div><b>${esc(e.party || e.description || 'Record')}</b><span class="mute">${esc(e.date)} · ${esc(e.category || (e.kind === 'petty_cash_in' ? 'cash in' : ''))}${e.ownerId !== me.id ? ' · ' + esc(e.ownerName) : ''}</span></div>
@@ -1250,7 +1254,9 @@ async function drawMoney() {
     <h2 class="sect">Expenditure ledger</h2>
     <div class="tabs">${[['reimbursement', 'Reimbursements'], ['petty', 'Petty cash']].map(([k, l]) => `<button data-lk="${k}" class="${k === ledgerKind ? 'on' : ''}">${l}</button>`).join('')}</div>
     ${can.seeAll() ? `<div class="tabs mini" style="margin:6px 0">${[['mine', 'Mine'], ['team', me.org || 'Team']].map(([k, l]) => `<button data-lw="${k}" class="${k === ledgerWho ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>` : ''}
-    <div class="sum"><div><b>${total}</b><span class="mute">${ledgerKind === 'petty' ? 'paid out' : 'to claim'}</span></div>${bal != null ? `<div><b>${money(bal)}</b><span class="mute">float balance</span></div>` : ''}<div><b>${spent.filter(e => e.needsReview && !e.reviewed).length}</b><span class="mute">to check</span></div></div>
+    <div class="mute" style="margin:2px 2px 4px">This month${mineOnly ? ', mine' : `, ${esc(me.org || 'team')}`}</div>
+    <div class="sum"><div><b>${mSpent}</b><span class="mute">${ledgerKind === 'petty' ? 'paid out' : 'spent'}</span></div><div><b>${mApproved}</b><span class="mute">approved</span></div><div><b>${mWaiting}</b><span class="mute">waiting</span></div></div>
+    <div class="mute" style="margin:6px 2px 8px">All time: ${total} ${ledgerKind === 'petty' ? 'paid out' : 'claimed'}${bal != null ? ` · float balance ${money(bal)}` : ''} · ${spent.filter(e => e.needsReview && !e.reviewed).length} to check</div>
     ${list.map(e => card(e)).join('') || '<p class="mute">Nothing yet.</p>'}
     <div class="row" style="justify-content:center;gap:10px">${pageShare('rx-me', 'Receipts')}${can.review() ? pageShare('rx-team', esc(me.org || 'Team')) : ''}</div>
     ${can.approve() ? `<button class="btn alt sm pshare" id="vat-toggle" aria-expanded="${vatOpen}">VAT ${vatOpen ? '▴' : '▾'}</button>${vatOpen ? simpleVat(vr, v) : ''}` : ''}`;
@@ -1957,9 +1963,16 @@ async function renderGeneral(r) {
     ${r.warnings.map(w => `<div class="dwarn">⚠ ${esc(w)}</div>`).join('')}
     <div class="card glance"><b>Day at a glance</b><div class="ggrid">
       <span>Spent today (${g.payments} payment${g.payments === 1 ? '' : 's'})</span><b>${money2(g.spent)}</b>
+      <span>Approved</span><b class="pos">${money2(g.approved)}</b><span>Waiting for approval</span><b class="${g.waiting > 0 ? 'neg' : ''}">${money2(g.waiting)}</b>
       <span>Petty cash paid out</span><b>${money2(g.pettyOut)}</b><span>Company card / bank</span><b>${money2(g.company)}</b>
       <span>Owed to suppliers</span><b>${money2(g.owed)}</b><span>Still to reimburse (personal funds)</span><b class="${g.toReimburse > 0 ? 'neg' : ''}">${money2(g.toReimburse)}</b>
       <span>Staff hours (${g.staff} ${g.staff === 1 ? 'person' : 'people'})</span><b>${hmOf(g.hours)}</b><span>Comments</span><b>${g.comments}</b></div></div>
+    ${r.monthToDate ? `<div class="card glance"><b>Month to date</b> <span class="mute">${esc(dname(r.monthToDate.from))} to ${esc(dname(r.day))}</span><div class="ggrid">
+      <span>Spent (${r.monthToDate.count} payment${r.monthToDate.count === 1 ? '' : 's'})</span><b>${money2(r.monthToDate.spent)}</b><span>Approved</span><b class="pos">${money2(r.monthToDate.approved)}</b>
+      <span>Waiting for approval</span><b class="${r.monthToDate.waiting > 0 ? 'neg' : ''}">${money2(r.monthToDate.waiting)}</b><span>Paid back to staff</span><b>${money2(r.monthToDate.paidBack)}</b>
+      <span>Still to reimburse</span><b class="${r.monthToDate.toReimburse > 0 ? 'neg' : ''}">${money2(r.monthToDate.toReimburse)}</b><span>Petty cash paid out</span><b>${money2(r.monthToDate.pettyOut)}</b></div></div>` : ''}
+    ${r.sentIn?.length ? `<div class="card"><b>Sent in ${today ? 'today' : 'this day'}, dated another day</b><div class="mute">These count on the date on the receipt. If a date is wrong, open the receipt and fix it.</div>
+      ${r.sentIn.map(p => `<div class="drow"><div><b>${money2(p.amount)}</b> ${esc(p.paidTo || p.what || '')}<div class="mute">${esc(dname(p.date))} · ${esc([p.methodLabel, p.stateLabel].filter(Boolean).join(' · '))}</div></div><button class="btn alt sm" data-gday="${esc(p.date)}">Open day</button></div>`).join('')}</div>` : ''}
     <div class="card"><b>Comments</b><div class="mute">From the team. Each shows who wrote it and when. Staff add theirs from Home.</div>
       <div style="margin-top:6px">${commentList(r.comments, () => true)}</div>${commentBox()}</div>
     <details class="card dsec" open><summary>Who worked <span class="mute">${hmOf(g.hours)}</span></summary>
@@ -1999,6 +2012,7 @@ async function renderGeneral(r) {
   $('#gp-add').onclick = async () => { try { await api('/daily/log', { method: 'POST', json: body({ kind: 'payment', data: { paidTo: $('#gp-to').value, what: $('#gp-what').value, category: $('#gp-cat').value, method: $('#gp-how').value, amount: $('#gp-amt').value, receiptNo: $('#gp-no').value } }) }); toast('Payment added'); reload(); } catch (e) { toast(e.message); } };
   document.querySelectorAll('[data-dl]').forEach(b => b.onclick = async () => { if (!confirm('Remove this payment?')) return; try { await api('/daily/log/' + b.dataset.dl, { method: 'DELETE' }); reload(); } catch (e) { toast(e.message); } });
   document.querySelectorAll('[data-person]').forEach(b => b.onclick = () => openPerson(b.dataset.person, 'daily'));
+  document.querySelectorAll('#view [data-gday]').forEach(b => b.onclick = () => go2(b.dataset.gday));
   $('#d-sign')?.addEventListener('click', async () => { if (!confirm(`Sign the report for ${dname(r.day)}? A sign-off cannot be taken back.`)) return; try { await api('/daily/signoff', { method: 'POST', json: body({}) }); toast('Signed'); reload(); } catch (e) { toast(e.message); } });
   const exq = DS({ day: r.day, org: r.orgs ? r.org : undefined });
   $('#d-xlsx').onclick = () => download('/daily/export?' + exq, 'Building the daily report');

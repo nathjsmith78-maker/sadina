@@ -214,3 +214,19 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.equal(m.byDay.length, 2); assert.equal(m.comments.length, 2); assert.equal(m.petty.in, 100);
   console.log('V0.21 general report checks passed');
 }
+
+// ---- V0.21.1: receipt dates are day first; spent, approved and waiting
+{
+  const { receiptDate, dateSwap } = await import('../lib/receipt.js');
+  const { summaryOf, linesOf } = await import('../lib/general.js');
+  const T = '2026-12-03';
+  assert.equal(receiptDate('2026-03-12', T), '2026-12-03', '12 March read for 3 December');
+  assert.equal(receiptDate('2026-01-12', T), '2026-12-01', 'month-first misread of 1 December');
+  assert.equal(receiptDate('2026-11-20', T), '2026-11-20'); assert.equal(receiptDate('2026-05-05', T), '2026-05-05'); assert.equal(receiptDate('2026-12-25', T), T, 'after today: today');
+  assert.equal(receiptDate('2026-07-12', T), '2026-07-12', 'swapping would be after today: kept'); assert.equal(receiptDate(null, T), T);
+  assert.equal(dateSwap('2026-03-12', T), '2026-12-03'); assert.equal(dateSwap('2026-12-25', T), null, 'a future date is not hidden'); assert.equal(dateSwap(T, T), null);
+  const L = linesOf([{ id: 1, kind: 'reimbursement', amount: 10, state: 'submitted' }, { id: 2, kind: 'reimbursement', amount: 20, state: 'approved' }, { id: 3, kind: 'reimbursement', amount: 5, state: 'paid' }, { id: 4, kind: 'petty_cash_out', amount: 4, state: 'approved' }, { id: 5, kind: 'reimbursement', amount: 9, currency: 'NZD', state: 'submitted' }],
+    [{ id: 'm', by: 'M', data: { paidTo: 'X', amount: 100, method: 'company' } }]);
+  assert.deepEqual(summaryOf(L), { spent: 139, count: 6, waiting: 10, approved: 129, paidBack: 5, toReimburse: 30, pettyOut: 4 });
+  console.log('V0.21.1 receipt date and approval checks passed');
+}

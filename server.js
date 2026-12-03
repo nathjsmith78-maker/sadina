@@ -16,14 +16,14 @@ import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
 import { authApi, can, ROLES, PROFILES, LANGS, normEmail, validEmail, normPhone, validPhone, DEFAULT_ROLES, roleLabelOf, splitName, checkPassword, levelOf } from './lib/auth.js';
 import { readPlan, readSchedule, sayScheduleBack, readBreak, sayBreak } from './lib/when.js';
 import { setupOf, cleanSetup, cleanLog, buildReport, vatSoFar, quickRead, LOG_KINDS, PAY_METHODS } from './lib/daily.js';
-import { buildGeneral, buildMonthly, cleanGeneralLog, reportTypeOf, REPORT_TYPES, PAID_BY } from './lib/general.js';
+import { buildGeneral, buildMonthly, cleanGeneralLog, reportTypeOf, REPORT_TYPES, PAID_BY, linesOf } from './lib/general.js';
 import { smsReady, sendSms } from './lib/sms.js';
 import { mailReady, sendMail } from './lib/mail.js';
 import { CLOCK_KINDS, LABEL as CLOCK_LABEL, allowedNext, summarise, fmtHours } from './lib/clock.js';
 import * as vat from './lib/vat.js';
 import { computeFlags } from './lib/flags.js';
 import { readbackEn, readbackReceipt } from './lib/readback.js';
-import { prepareImages, draftFromReceipt, missingFor, promptFor, mergeSpoken } from './lib/receipt.js';
+import { prepareImages, draftFromReceipt, missingFor, promptFor, mergeSpoken, dateSwap } from './lib/receipt.js';
 import { currencyFor, okCurrency, currencyName, currencyFromWords, CUR_SHORT } from './lib/currency.js';
 import { makeTools } from './lib/agent/tools.js';
 import { runAgent, SYSTEM, LIMITS, claudeModel, openaiModel, mockModel } from './lib/agent/loop.js';
@@ -548,7 +548,9 @@ app.post('/api/receipt', upload.array('image', 8), wrap(async (req, res) => {
   display.forEach((buf, i) => fs.writeFileSync(path.join(RECEIPTS, id + (i ? `-${i + 1}` : '') + '.jpg'), buf));
   let hint = {}; try { hint = JSON.parse(req.body.hint || '{}'); } catch {}
   const S = db.getSettings(req.ws), today = todayStr();
-  const extracted = await readReceipt(model.map(b => ({ mime: 'image/jpeg', base64: b.toString('base64') })), hint, S.expenseCategories);
+  const extracted = await readReceipt(model.map(b => ({ mime: 'image/jpeg', base64: b.toString('base64') })), hint, S.expenseCategories, today);
+  // V0.21.1: a day-first date read month first (12 March for 3 December) is turned round, and the person is asked to check it
+  const swapped = extracted.error ? null : dateSwap(extracted.date, today); if (swapped) { extracted.date_as_read = extracted.date; extracted.date = swapped; }
   const sha = crypto.createHash('sha256'); for (const r of raws) sha.update(r);
   const rec = { id, workspaceId: req.ws, ownerId: req.user.id, sha256: sha.digest('hex'), ahash, hasExif: !!meta.exif, uploadedAt: new Date().toISOString(), pages: display.length, extracted };
   db.putReceipt(rec); db.audit(req.ws, 'receipt-upload', id, { sha256: rec.sha256, bytes: raws.reduce((n, r) => n + r.length, 0), photos: raws.length, parts: model.length }, req.user.name);
@@ -557,6 +559,7 @@ app.post('/api/receipt', upload.array('image', 8), wrap(async (req, res) => {
   const cur = currencyFor(extracted);
   const draft = { ...draftFromReceipt(extracted, S, today, cur.currency), receiptId: id }, missing = missingFor(draft);
   const notes = [];
+  if (swapped) notes.push(`The date was read as ${extracted.date_as_read}. It is now ${swapped} (receipts here put the day first). Check it.`);
   if (cut) notes.push('This receipt is very long, so only the first part was read. Check the total.');
   if (extracted.parts_missing) notes.push('Part of the receipt looks cut off. If it is long, add another photo of the rest.');
   if (extracted.legibility === 'poor') notes.push('The photo is hard to read. Retake it flat, in good light.');
@@ -2003,13 +2006,17 @@ function generalData(ws, org, from, to) {
   return { entries, logs, pettyBetween, pettyAll: pettyBetween('0000-00-00', '9999-12-31') };
 }
 function generalReport(ws, org, day, pre) {
-  pre = pre || generalData(ws, org, day, day);
+  const solo = !pre, from = day.slice(0, 8) + '01';
+  pre = pre || generalData(ws, org, from, day);
   const logs = pre.logs.filter(r => r.day === day), isToday = day === todayStr();
   const staff = orgUsers(ws, org).map(u => ({ id: u.id, name: u.name, title: u.title, summary: clockSummary(ws, u.id, day) })).filter(p => p.summary.events.length || p.summary.shift).map(p => ({ ...p, notes: p.summary.notes }));
   const rep = buildGeneral({ day, setup: dailySetup(ws, org), staff, isToday,
     receipts: pre.entries.filter(e => SPENT.has(e.kind) && e.date === day), pettyIn: pre.entries.filter(e => e.kind === 'petty_cash_in' && e.date === day),
     payments: logs.filter(r => r.kind === 'payment'), comments: logs.filter(r => r.kind === 'comment'), signoffs: logs.filter(r => r.kind === 'signoff').map(r => ({ by: r.by, at: r.at, role: r.data.role })),
-    pettyMonth: pre.pettyBetween(day.slice(0, 8) + '01', day), pettyAll: pre.pettyAll });
+    pettyMonth: pre.pettyBetween(from, day), pettyAll: pre.pettyAll,
+    // V0.21.1: sent in this day but dated another day; and the month so far (a single day's report only, not inside the monthly one)
+    sentIn: pre.entries.filter(e => SPENT.has(e.kind) && e.date !== day && localDay(e.createdAt) === day),
+    monthLines: solo ? linesOf(pre.entries.filter(e => SPENT.has(e.kind) && e.date >= from && e.date <= day), pre.logs.filter(r => r.kind === 'payment' && r.day >= from && r.day <= day)) : null });
   return { org, ...rep, setupFull: dailySetup(ws, org) };
 }
 function generalMonth(ws, org, month) {
@@ -2088,6 +2095,10 @@ async function generalExport(req, res) {
   const front = { name: 'Day at a glance', layout: 'report', sections: [
     { key: 'g-day', type: 'tiles', title: 'The day', tiles: [{ label: 'Spent today', value: '$' + g.spent.toFixed(2), note: `${g.payments} payment${g.payments === 1 ? '' : 's'}` }, { label: 'To reimburse', value: '$' + g.toReimburse.toFixed(2), note: 'personal funds' },
       { label: 'Staff hours', value: hm(g.hours), note: `${g.staff} ${g.staff === 1 ? 'person' : 'people'}` }, { label: 'Comments', value: g.comments, note: 'from staff' }] },
+    { key: 'g-approval', type: 'lines', title: 'Spent today (FJ$)', lines: [{ label: 'Approved', value: g.approved, t: 'money' }, { label: 'Waiting for approval', value: g.waiting, t: 'money' }, { label: 'Spent today', value: g.spent, t: 'money', style: 'total' }] },
+    ...(r.monthToDate ? [{ key: 'g-mtd', type: 'lines', title: 'Month to date (FJ$)', lines: [{ label: 'Spent', value: r.monthToDate.spent, t: 'money', style: 'key' }, { label: 'Approved', value: r.monthToDate.approved, t: 'money' }, { label: 'Waiting for approval', value: r.monthToDate.waiting, t: 'money' },
+      { label: 'Paid back to staff', value: r.monthToDate.paidBack, t: 'money' }, { label: 'Still to reimburse', value: r.monthToDate.toReimburse, t: 'money' }, { label: 'Petty cash paid out', value: r.monthToDate.pettyOut, t: 'money' }] }] : []),
+    ...(r.sentIn.length ? [{ key: 'g-sentin', type: 'boxes', title: 'Sent in this day, dated another day', boxes: r.sentIn.map(p => ({ head: `${p.date} · $${p.amount.toFixed(2)}`, text: `${p.paidTo || p.what || ''} · ${p.methodLabel}${p.stateLabel ? ' · ' + p.stateLabel : ''}` })) }] : []),
     { key: 'g-staff', type: 'boxes', title: 'Who worked', empty: 'Nobody clocked in.', boxes: r.staff.map(p => ({ head: `${p.name}${p.role ? ' · ' + p.role : ''}`, tag: `${hm(p.hours)}`, good: p.status === 'Finished' ? true : null, text: `${p.times || 'no times'}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''} · ${p.status}`, foot: p.work })) },
     { key: 'g-paid', type: 'lines', title: 'Payments made (FJ$)', lines: [...r.paidBy.map(([k, l]) => ({ label: l, value: r.totals.byMethod[k] || 0, t: 'money' })), { label: 'Total spent', value: r.totals.total, t: 'money', style: 'total' }] },
     { key: 'g-reimb', type: 'lines', title: 'Reimburse personal funds', lines: r.reimburse.length ? r.reimburse.map(x => ({ label: `${x.name}${x.paid ? ` (paid back ${x.paid.toFixed(2)})` : ''}`, value: x.owed, t: 'money' })) : [{ label: 'Nobody used their own money today', value: null }] },
@@ -2219,7 +2230,7 @@ app.get('/api/vat/sofar', auth.require('review'), (req, res) => {
 });
 // The money strip at the top of a manager's Home: today's takings, costs, the difference and VAT so far today.
 app.get('/api/daily/strip', auth.require('review'), (req, res) => {
-  if (dailyType(req.ws, dOrg(req)) === 'general') { const g = generalReport(req.ws, dOrg(req), todayStr()).glance; return res.json({ type: 'general', spent: g.spent, toReimburse: g.toReimburse, pettyOut: g.pettyOut, working: g.working, staff: g.staff, comments: g.comments }); }
+  if (dailyType(req.ws, dOrg(req)) === 'general') { const r = generalReport(req.ws, dOrg(req), todayStr()), g = r.glance; return res.json({ type: 'general', spent: g.spent, approved: g.approved, waiting: g.waiting, month: r.monthToDate?.spent || 0, toReimburse: g.toReimburse, pettyOut: g.pettyOut, working: g.working, staff: g.staff, comments: g.comments, sentIn: r.sentIn.length }); }
   const org = dOrg(req), r = dailyReport(req.ws, org, todayStr()), rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
   const v = vatSoFar({ today: todayStr(), rate, setup: dailySetup(req.ws, org), takingsByDay: { [todayStr()]: r.totalTakings }, receipts: orgReceipts(req.ws, org, todayStr(), todayStr()) }).periods[0];
   res.json({ takings: r.glance.takings, costs: r.glance.expenditure, net: r.glance.net, vat: v.net, hasTakings: !!r.cash, staffIn: r.attendance.filter(a => /Still in|On time|Late/.test(a.status) && !a.left).length });

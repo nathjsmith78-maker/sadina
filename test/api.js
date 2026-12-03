@@ -1218,6 +1218,36 @@ try {
     const pdf = Buffer.from((await call('GET', `/daily/month/export?month=${month}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.ok(pdf.includes('Monthly Report')); assert.ok(pdf.includes('(How it was paid (FJ$))') || pdf.includes('(How it was paid \\(FJ$\\))'));
     assert.equal((await call('GET', '/daily/month?month=2099-01', { token: M.tok })).body.totals.total, 0, 'a month not started yet is empty');
   });
+  // ================= V0.21.1: a receipt sent in shows straight away =================
+  await t('V0.21.1: a day-first date read month first is turned round, and the receipt shows on today\'s report straight away', async () => {
+    const [y, mo, dd] = today.split('-'), flipped = `${y}-${dd}-${mo}`;
+    const img = await sharp({ create: { width: 320, height: 420, channels: 3, background: '#fdfdfd' } }).jpeg().toBuffer();
+    const fd = new FormData(); fd.append('image', new Blob([img], { type: 'image/jpeg' }), 'r.jpg'); fd.append('hint', JSON.stringify({ amount: 33.3, party: 'Hot Bread Kitchen', date: flipped, receipt_no: 'HB-77' }));
+    const r = (await call('POST', '/receipt', { token: W.tok, form: fd })).body;
+    if (+dd <= 12 && dd !== mo) { assert.equal(r.draft.date, today, 'turned round to today'); assert.equal(r.extracted.date_as_read, flipped); assert.ok(r.notes.some(n => /day first/.test(n))); }
+    else assert.equal(r.draft.date, today, 'a date after today falls back to today');
+    const before = (await call('GET', '/daily', { token: M.tok })).body, beforeStrip = (await call('GET', '/daily/strip', { token: M.tok })).body;
+    const e = (await call('POST', '/entries', { token: W.tok, json: { ...r.draft, kind: 'reimbursement', receiptId: r.receiptId, clientId: 'v2111-a' } })).body;
+    const g = (await call('GET', '/daily', { token: M.tok })).body, strip = (await call('GET', '/daily/strip', { token: M.tok })).body;
+    assert.ok(g.payments.some(p => p.id === e.id), 'on today\'s report');
+    assert.equal(g.glance.spent, Math.round((before.glance.spent + 33.3) * 100) / 100); assert.equal(g.glance.waiting, Math.round((before.glance.waiting + 33.3) * 100) / 100, 'waiting for approval');
+    assert.equal(strip.spent, Math.round((beforeStrip.spent + 33.3) * 100) / 100, 'Home strip'); assert.equal(strip.month, Math.round((beforeStrip.month + 33.3) * 100) / 100, 'month to date on Home');
+    assert.equal(g.monthToDate.spent, Math.round((before.monthToDate.spent + 33.3) * 100) / 100);
+    assert.equal((await call('POST', `/entries/${e.id}/approve`, { token: ceo, json: { checked: true, override: 'test receipt' } })).status, 200);
+    const a = (await call('GET', '/daily', { token: M.tok })).body;
+    assert.equal(a.glance.approved, Math.round((g.glance.approved + 33.3) * 100) / 100, 'approved straight away'); assert.equal(a.glance.waiting, before.glance.waiting);
+    assert.equal(a.monthToDate.approved, Math.round((g.monthToDate.approved + 33.3) * 100) / 100);
+    assert.equal(Math.round((a.glance.approved + a.glance.waiting) * 100) / 100, a.glance.spent, 'approved and waiting add up to spent');
+  });
+  await t('V0.21.1: a receipt sent in today but dated another day is listed under Sent in today, and counts on its own day', async () => {
+    const d = new Date(today + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - 3); const older = d.toISOString().slice(0, 10);
+    const e = (await call('POST', '/entries', { token: W.tok, json: { kind: 'petty_cash_out', amount: 7.5, party: 'Courier Post', date: older, clientId: 'v2111-b' } })).body;
+    const g = (await call('GET', '/daily', { token: M.tok })).body;
+    assert.ok(!g.payments.some(p => p.id === e.id)); const s = g.sentIn.find(p => p.id === e.id); assert.ok(s); assert.equal(s.date, older);
+    assert.ok((await call('GET', `/daily?day=${older}`, { token: M.tok })).body.payments.some(p => p.id === e.id), 'on the day printed on it');
+    const pdf = Buffer.from((await call('GET', `/daily/export?day=${today}&format=pdf`, { token: M.tok })).body).toString('latin1');
+    assert.ok(pdf.includes('(Month to date \\(FJ$\\))') && pdf.includes('(Sent in this day, dated another day)'));
+  });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);
     assert.equal((await call('POST', '/backup', { token: M.tok, json: {} })).status, 403);
