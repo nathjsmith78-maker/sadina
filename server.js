@@ -51,8 +51,8 @@ if (!process.env.DATA_DIR && !process.env.FRESH_START && !fs.existsSync(path.joi
     process.exit(1);
   }
 }
-const RECEIPTS = path.join(DATA, 'receipts'), VOICE = path.join(DATA, 'voice'), PHOTOS = path.join(DATA, 'photos'), LOGOS = path.join(DATA, 'logos');
-for (const d of [RECEIPTS, VOICE, PHOTOS, LOGOS]) fs.mkdirSync(d, { recursive: true });
+const RECEIPTS = path.join(DATA, 'receipts'), VOICE = path.join(DATA, 'voice'), PHOTOS = path.join(DATA, 'photos'), LOGOS = path.join(DATA, 'logos'), PROBLEMS = path.join(DATA, 'problems');
+for (const d of [RECEIPTS, VOICE, PHOTOS, LOGOS, PROBLEMS]) fs.mkdirSync(d, { recursive: true });
 // V0.14: the version shown in Account, General ("sadinaOS 0.14.0"). It comes from package.json, so it changes with every update.
 const VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
 const db = openDb(DATA);
@@ -166,7 +166,12 @@ const inScope = (req, ownerId) => ownerId === req.user.id || (can.seeAll(req.use
 const scopeIds = (req) => new Set(db.all('SELECT id, org FROM users WHERE workspace_id=?', req.ws).filter(u => isAdmin(req.user) || u.org === (req.user.org || '')).map(u => u.id));
 const reviewers = (ws, org) => db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager') AND org=?", ws, org || '');
 const decorate = (e) => ({ ...e, ownerName: userName(e.ownerId) });
-const decorateFor = (req) => (e) => ({ ...decorate(e), canDelete: e.state === 'submitted' && (e.ownerId === req.user.id || isAdmin(req.user)) });
+// V0.21.2: managers and C-suite delete any receipt of anyone in their own organisation (their own too), approved or paid as well.
+// The admin deletes any. Everyone else: their own, while it is waiting. Every delete is in the audit log and the owner is told.
+const orgOfUser = (id) => db.get('SELECT org FROM users WHERE id=?', id)?.org || '';
+const canManageDelete = (u, ownerId) => isAdmin(u) || (['manager', 'ceo'].includes(u.role) && !!(u.org || '') && orgOfUser(ownerId) === u.org);
+const decorateFor = (req) => { const memo = new Map(), boss = (id) => (memo.has(id) ? memo.get(id) : memo.set(id, canManageDelete(req.user, id)).get(id));
+  return (e) => ({ ...decorate(e), canDelete: boss(e.ownerId) || (e.state === 'submitted' && e.ownerId === req.user.id) }); };
 const visible = (req, e) => e && inScope(req, e.ownerId);
 // V0.18 (review 1 and 2): the two roles tied to a job (C-suite signs off the month, Bookkeeper marks paid) are given and taken away by
 // the admin only, and nobody but the admin changes their own role. A manager sets passwords and gets sign-in links only for people at
@@ -653,7 +658,7 @@ app.patch('/api/entries/:id', wrap(async (req, res) => {
 }));
 // V0.13 (review note 14): the admin and C-suite can also delete someone else's record that is not approved yet (for example a
 // wrong receipt waiting in "To check"). It is kept in the audit log and the owner is told.
-const canDelete = (req, e) => e.ownerId === req.user.id || isAdmin(req.user);   // V0.14: only the admin deletes someone else's
+const canDelete = (req, e) => e.ownerId === req.user.id || canManageDelete(req.user, e.ownerId);   // V0.21.2: and managers / C-suite in their organisation
 // V0.20.6 (review 0.20.5): the admin deletes any record, approved or paid, and in a month that is shut, to clean up (old tests).
 // Everyone else: only their own, and only while it is waiting. The receipt photo goes with it, unless another record uses it.
 function purgeEntry(ws, e) {
@@ -666,8 +671,8 @@ function purgeEntry(ws, e) {
 app.delete('/api/entries/:id', wrap(async (req, res) => {
   const e = db.getEntry(req.ws, req.params.id);
   if (!e || !visible(req, e) || !canDelete(req, e)) throw bad(404, 'Not found');
-  const admin = isAdmin(req.user);
-  if (e.state !== 'submitted' && !admin) throw bad(409, 'Approved records can only be deleted by the admin');
+  const admin = isAdmin(req.user), boss = canManageDelete(req.user, e.ownerId);
+  if (e.state !== 'submitted' && !boss) throw bad(409, 'Approved records can only be deleted by a manager, C-suite or the admin');
   if (e.kind !== 'event' && !admin) notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
   db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date }, req.user.name); purgeEntry(req.ws, e);
   if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} deleted your ${e.party ? e.party + ' ' : ''}record from ${e.date}.`, 'review');
@@ -677,15 +682,65 @@ app.delete('/api/entries/:id', wrap(async (req, res) => {
 // V0.20.6: a clean slate for one person: the admin deletes all their receipts, reimbursements and petty cash, whatever their state.
 // The admin types the person's first name to confirm. Each record is in the audit log, and the total too.
 app.post('/api/people/:id/clear-receipts', wrap(async (req, res) => {
-  if (!isAdmin(req.user)) throw bad(403, 'Only the admin can clear someone\'s receipts.');
   const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, String(req.params.id)); if (!u) throw bad(404, 'No such person');
+  // V0.21.2: the admin, or a manager / C-suite for anyone in their organisation (themselves too: "Clear all my receipts")
+  if (!canManageDelete(req.user, u.id)) throw bad(403, 'Only a manager, C-suite or the admin can clear receipts.');
   const first = String(u.name).split(' ')[0].toLowerCase();
   if (String(req.body.confirm || '').trim().toLowerCase() !== first) throw bad(400, `Type ${String(u.name).split(' ')[0]} to confirm.`);
-  const list = db.listEntries(req.ws).filter(e => e.ownerId === u.id && (MONEY.has(e.kind) || e.kind === 'petty_cash_in'));
+  const all = db.listEntries(req.ws).filter(e => e.ownerId === u.id && (MONEY.has(e.kind) || e.kind === 'petty_cash_in'));
+  const list = isAdmin(req.user) ? all : all.filter(e => !monthLocked(req.ws, u.id, e.date)), skipped = all.length - list.length;   // V0.21.2: a closed month stays, except for the admin
   for (const e of list) { db.audit(req.ws, 'entry-delete', e.id, { owner: u.name, kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date, clear: true }, req.user.name); purgeEntry(req.ws, e); }
   db.audit(req.ws, 'receipts-clear', u.id, { name: u.name, records: list.length }, req.user.name);
   if (list.length && u.id !== req.user.id) db.notify(u.id, `${req.user.name} cleared your old receipts (${list.length}).`, 'review');
-  res.json({ ok: true, deleted: list.length });
+  res.json({ ok: true, deleted: list.length, skipped });
+}));
+// ================= V0.21.2: Report a problem =================
+// Anyone can report a problem from Settings: what went wrong in their words, a screenshot from their phone if they have one, and the
+// details SaDina adds by itself (which screen, the version, the phone and browser, the last error the app hit). It goes to the admin as
+// a chat message from that person and into Settings > Problems with the screenshot. When the admin marks it fixed, the person gets a
+// chat message back. Every step is in the audit log.
+const PROBLEM_STATUS = { open: 'Open', fixed: 'Fixed' };
+const problemOut = (r, admin) => ({ id: r.id, by: r.by_name, userId: r.user_id, org: r.org || '', at: r.at, text: r.text, status: r.status, statusLabel: PROBLEM_STATUS[r.status] || r.status,
+  photo: !!r.photo, fixedAt: r.fixed_at, fixedBy: r.fixed_by, reply: r.reply || '', ...(admin ? { details: JSON.parse(r.details || '{}') } : {}) });
+const problemLimiter = new Map();
+app.post('/api/problems', upload.single('image'), wrap(async (req, res) => {
+  const text = String(req.body.text || '').trim().slice(0, 2000); if (!text) throw bad(400, 'Say or type what went wrong.');
+  const now = Date.now(), recent = (problemLimiter.get(req.user.id) || []).filter(t => now - t < 86400000); if (recent.length >= 20) throw bad(429, 'That is a lot of reports today. Please send the rest tomorrow, or message the admin in Chat.');
+  const s = (v, n) => String(v ?? '').slice(0, n);
+  const details = { screen: s(req.body.screen, 60), version: VERSION, appVersion: s(req.body.appVersion, 20), phone: s(req.body.ua, 300), lastError: s(req.body.lastError, 600), size: s(req.body.size, 30), role: req.user.role, profile: req.user.profile || '' };
+  const id = crypto.randomUUID(); let photo = 0;
+  if (req.file) { try { const src = await readablePhoto(req.file.buffer); const buf = await sharp(src).rotate().resize(1400, 2600, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 80 }).toBuffer(); fs.writeFileSync(path.join(PROBLEMS, id + '.jpg'), buf); photo = 1; } catch { throw bad(400, 'That does not look like a photo or screenshot.'); } }
+  db.run('INSERT INTO problems(id,workspace_id,user_id,by_name,org,at,text,details,photo) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, req.user.name, req.user.org || '', new Date().toISOString(), text, JSON.stringify(details), photo);
+  recent.push(now); problemLimiter.set(req.user.id, recent);
+  db.audit(req.ws, 'problem-report', id, { text: text.slice(0, 200), screen: details.screen, photo: !!photo }, req.user.name);
+  for (const a of db.all("SELECT id FROM users WHERE workspace_id=? AND role='admin' AND active=1", req.ws)) if (a.id !== req.user.id)
+    postChat(req, a.id, { text: `🐞 Problem report: ${text}\n(${details.screen || 'app'} screen · SaDina ${VERSION}${photo ? ' · screenshot attached' : ''}. Settings > Problems has the details.)` });
+  res.json({ ok: true, id });
+}));
+app.get('/api/problems', wrap(async (req, res) => {
+  const admin = isAdmin(req.user);
+  const rows = admin ? db.all('SELECT * FROM problems WHERE workspace_id=? ORDER BY (status=\'open\') DESC, at DESC LIMIT 200', req.ws) : db.all('SELECT * FROM problems WHERE workspace_id=? AND user_id=? ORDER BY at DESC LIMIT 50', req.ws, req.user.id);
+  res.json({ admin, open: rows.filter(r => r.status === 'open').length, problems: rows.map(r => problemOut(r, admin)) });
+}));
+app.get('/api/problems/:id/image', (req, res) => {
+  const r = db.get('SELECT * FROM problems WHERE workspace_id=? AND id=?', req.ws, req.params.id);
+  if (!r || !r.photo || (!isAdmin(req.user) && r.user_id !== req.user.id)) return res.status(404).end();
+  res.set('Cache-Control', 'private, max-age=3600'); res.type('jpg'); res.sendFile(path.join(PROBLEMS, r.id + '.jpg'));
+});
+app.post('/api/problems/:id/status', wrap(async (req, res) => {
+  if (!isAdmin(req.user)) throw bad(403, 'Only the admin marks problems fixed.');
+  const r = db.get('SELECT * FROM problems WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!r) throw bad(404, 'Not found');
+  const status = req.body.status === 'open' ? 'open' : 'fixed', reply = String(req.body.reply || '').trim().slice(0, 1000);
+  db.run('UPDATE problems SET status=?, fixed_at=?, fixed_by=?, reply=? WHERE id=?', status, status === 'fixed' ? new Date().toISOString() : null, status === 'fixed' ? req.user.name : null, reply || r.reply || null, r.id);
+  db.audit(req.ws, 'problem-' + status, r.id, { reply }, req.user.name);
+  if (status === 'fixed' && r.user_id !== req.user.id) postChat(req, r.user_id, { text: `✅ Fixed: the problem you reported ("${r.text.slice(0, 120)}${r.text.length > 120 ? '…' : ''}").${reply ? ' ' + reply : ''}` });
+  res.json(problemOut(db.get('SELECT * FROM problems WHERE id=?', r.id), true));
+}));
+app.delete('/api/problems/:id', wrap(async (req, res) => {
+  if (!isAdmin(req.user)) throw bad(403, 'Only the admin deletes problem reports.');
+  const r = db.get('SELECT * FROM problems WHERE workspace_id=? AND id=?', req.ws, req.params.id); if (!r) throw bad(404, 'Not found');
+  db.run('DELETE FROM problems WHERE id=?', r.id); fs.rmSync(path.join(PROBLEMS, r.id + '.jpg'), { force: true });
+  db.audit(req.ws, 'problem-delete', r.id, { by: r.by_name, text: r.text.slice(0, 200) }, req.user.name); res.json({ ok: true });
 }));
 // ---- review queue: only records the agent was unsure about
 app.get('/api/review-queue', auth.require('review'), (req, res) => {

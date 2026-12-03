@@ -1122,16 +1122,16 @@ try {
     const left = new DatabaseSync(path.join(dir, 'mpl.sqlite')); assert.equal(left.prepare('SELECT COUNT(*) n FROM todos WHERE id=?').get(c.id).n, 0); left.close();
     assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'todo-tidy'));
   });
-  await t('V0.20.6: the admin deletes any record (approved, paid) and clears one person\'s receipts; nobody else can', async () => {
+  await t('V0.20.6: the admin deletes any record (approved, paid) and clears one person\'s receipts; nobody outside the organisation can (V0.21.2: its managers can)', async () => {
     const mk = async (amount, party) => (await call('POST', '/entries', { token: W.tok, json: { kind: 'reimbursement', amount, party, date: today, category: 'Other', paid_with: 'Cash', clientId: 'clr-' + party } })).body;
     const a = await mk(12.5, 'Test Shop A'), b = await mk(30, 'Test Shop B'), c = await mk(7, 'Test Shop C');
     assert.equal((await call('POST', `/entries/${a.id}/approve`, { token: ceo, json: { checked: true } })).status, 200);
     assert.equal((await call('DELETE', '/entries/' + a.id, { token: W.tok })).status, 409, 'approved: not the worker');
-    assert.equal((await call('DELETE', '/entries/' + a.id, { token: M.tok })).status, 404, 'not a manager');
+    assert.equal((await call('DELETE', '/entries/' + a.id, { token: koto })).status, 404, 'V0.21.2: not a manager of another organisation');
     assert.equal((await call('DELETE', '/entries/' + a.id, { token: ceo })).status, 200, 'the admin can');
     assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'entry-delete' && x.detail?.state === 'approved' || (x.action === 'entry-delete' && JSON.stringify(x).includes('approved'))));
     // a clean slate: only the admin, and only with the first name typed
-    assert.equal((await call('POST', `/people/${W.u.id}/clear-receipts`, { token: M.tok, json: { confirm: W.u.name.split(' ')[0] } })).status, 403);
+    assert.equal((await call('POST', `/people/${W.u.id}/clear-receipts`, { token: koto, json: { confirm: W.u.name.split(' ')[0] } })).status, 403, 'V0.21.2: not another organisation');
     assert.equal((await call('POST', `/people/${W.u.id}/clear-receipts`, { token: ceo, json: { confirm: 'nope' } })).status, 400);
     await call('POST', `/entries/${b.id}/approve`, { token: ceo, json: { checked: true } });
     const clr = await call('POST', `/people/${W.u.id}/clear-receipts`, { token: ceo, json: { confirm: W.u.name.split(' ')[0].toUpperCase() } });
@@ -1247,6 +1247,53 @@ try {
     assert.ok((await call('GET', `/daily?day=${older}`, { token: M.tok })).body.payments.some(p => p.id === e.id), 'on the day printed on it');
     const pdf = Buffer.from((await call('GET', `/daily/export?day=${today}&format=pdf`, { token: M.tok })).body).toString('latin1');
     assert.ok(pdf.includes('(Month to date \\(FJ$\\))') && pdf.includes('(Sent in this day, dated another day)'));
+  });
+  // ================= V0.21.2: managers delete receipts; clear all my receipts; report a problem =================
+  await t('V0.21.2: managers and C-suite delete any receipt in their own organisation, approved or paid too; nobody else does', async () => {
+    const mk = async (cid, amt) => (await call('POST', '/entries', { token: W.tok, json: { kind: 'reimbursement', amount: amt, party: 'Test Shop ' + cid, date: today, clientId: cid } })).body;
+    const a = await mk('v2112-a', 11), b = await mk('v2112-b', 12), c = await mk('v2112-c', 13);
+    for (const e of [a, b]) assert.equal((await call('POST', `/entries/${e.id}/approve`, { token: ceo, json: { checked: true, override: 'test' } })).status, 200);
+    assert.equal((await call('POST', `/entries/${b.id}/paid`, { token: BK.tok, json: {} })).status, 200);
+    assert.equal((await call('DELETE', `/entries/${a.id}`, { token: W.tok })).status, 409, 'staff: not once approved');
+    assert.equal((await call('DELETE', `/entries/${a.id}`, { token: koto })).status, 404, 'a manager of another organisation');
+    assert.equal((await call('DELETE', `/entries/${a.id}`, { token: BK.tok })).status, 404, 'a bookkeeper');
+    const seen = (await call('GET', '/entries?scope=team', { token: M.tok })).body; const list = Array.isArray(seen) ? seen : seen.entries || [];
+    if (list.length) assert.equal(list.find(e => e.id === a.id)?.canDelete, true, 'the manager sees Delete on an approved one');
+    assert.equal((await call('DELETE', `/entries/${a.id}`, { token: M.tok })).status, 200, 'manager: approved');
+    assert.equal((await call('DELETE', `/entries/${b.id}`, { token: C.tok })).status, 200, 'C-suite: paid');
+    assert.equal((await call('DELETE', `/entries/${c.id}`, { token: M.tok })).status, 200, 'manager: waiting');
+    const au = (await call('GET', '/audit', { token: ceo })).body.records.filter(x => x.action === 'entry-delete' && [a.id, b.id, c.id].includes(x.ref));
+    assert.equal(au.length, 3, 'every delete is in the audit log'); assert.equal(au.filter(x => x.who === 'Mana Ger').length, 2);
+  });
+  await t('V0.21.2: Clear all my receipts: the admin, managers and C-suite, for themselves; managers clear their own organisation only', async () => {
+    for (const cid of ['v2112-m1', 'v2112-m2']) await call('POST', '/entries', { token: M.tok, json: { kind: 'petty_cash_out', amount: 3, party: 'Mine ' + cid, date: today, clientId: cid } });
+    const meM = (await call('GET', '/me', { token: M.tok })).body.user, meW = (await call('GET', '/me', { token: W.tok })).body.user;
+    assert.equal((await call('POST', `/people/${meM.id}/clear-receipts`, { token: M.tok, json: { confirm: 'wrong' } })).status, 400, 'type the first name');
+    const r = await call('POST', `/people/${meM.id}/clear-receipts`, { token: M.tok, json: { confirm: meM.name.split(' ')[0] } }); assert.equal(r.status, 200); assert.ok(r.body.deleted >= 2);
+    assert.equal((await call('GET', '/entries', { token: M.tok })).body.filter(e => e.ownerId === meM.id && ['reimbursement', 'petty_cash_out', 'petty_cash_in'].includes(e.kind)).length, 0, 'none of mine left');
+    assert.equal((await call('POST', `/people/${meW.id}/clear-receipts`, { token: W.tok, json: { confirm: meW.name.split(' ')[0] } })).status, 403, 'staff cannot');
+    const kotoMe = (await call('GET', '/me', { token: koto })).body.user;
+    assert.equal((await call('POST', `/people/${kotoMe.id}/clear-receipts`, { token: M.tok, json: { confirm: kotoMe.name.split(' ')[0] } })).status, 403, 'not another organisation');
+  });
+  await t('V0.21.2: Report a problem: with a screenshot, to the admin as a chat message and in Problems; fixed tells the person', async () => {
+    const img = await sharp({ create: { width: 390, height: 844, channels: 3, background: '#fde' } }).png().toBuffer();
+    const fd = new FormData(); fd.append('text', 'The receipt total did not show on the daily report'); fd.append('screen', 'Daily Report'); fd.append('ua', 'Mozilla/5.0 (iPhone)'); fd.append('lastError', 'GET /daily: 500 boom');
+    fd.append('image', new Blob([img], { type: 'image/png' }), 'shot.png');
+    const r = await call('POST', '/problems', { token: W.tok, form: fd }); assert.equal(r.status, 200);
+    const empty = new FormData(); empty.append('text', '  '); assert.equal((await call('POST', '/problems', { token: W.tok, form: empty })).status, 400);
+    const adm = (await call('GET', '/problems', { token: ceo })).body; const p = adm.problems.find(x => x.id === r.body.id);
+    assert.ok(adm.admin && adm.open >= 1); assert.equal(p.by, 'Wora Ker'); assert.equal(p.details.screen, 'Daily Report'); assert.equal(p.details.lastError, 'GET /daily: 500 boom'); assert.equal(p.photo, true); assert.match(p.details.version, /^0\.21\.2/);
+    const pic = await call('GET', `/problems/${p.id}/image`, { token: ceo }); assert.equal(pic.status, 200);
+    assert.equal((await call('GET', `/problems/${p.id}/image`, { token: koto })).status, 404, 'not someone else');
+    const mine = (await call('GET', '/problems', { token: W.tok })).body; assert.equal(mine.admin, false); assert.ok(mine.problems.every(x => !x.details)); assert.equal(mine.problems[0].status, 'open');
+    assert.equal((await call('GET', '/problems', { token: koto })).body.problems.length, 0, 'only your own');
+    const un = (await call('GET', '/chat/unread', { token: ceo })).body; assert.ok(un.some(m => m.fromName === 'Wora Ker' && /Problem report: The receipt total/.test(m.text)), 'a chat message to the admin');
+    assert.equal((await call('POST', `/problems/${p.id}/status`, { token: W.tok, json: { status: 'fixed' } })).status, 403);
+    const f = await call('POST', `/problems/${p.id}/status`, { token: ceo, json: { status: 'fixed', reply: 'Fixed in 0.21.2' } }); assert.equal(f.body.status, 'fixed'); assert.equal(f.body.fixedBy, 'Jodi Smith');
+    assert.ok((await call('GET', '/chat/unread', { token: W.tok })).body.some(m => /✅ Fixed/.test(m.text) && /0\.21\.2/.test(m.text)), 'they are told');
+    assert.equal((await call('GET', '/problems', { token: W.tok })).body.problems[0].statusLabel, 'Fixed');
+    assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'problem-report'));
+    assert.equal((await call('DELETE', `/problems/${p.id}`, { token: ceo })).status, 200); assert.equal((await call('GET', `/problems/${p.id}/image`, { token: ceo })).status, 404);
   });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);

@@ -28,6 +28,10 @@ const DICTATE = { en: 'en-GB', fj: 'en-GB', hif: 'hi-IN', rtm: 'en-GB', all: 'en
 const isText = () => me?.profile === 'text';   // V1.1: typing only, no mic
 const curLang = () => { const l = localStorage.getItem('sadina_lang_' + me.id); return LANG_SHORT[l] ? l : LANG_SHORT[me.lang] ? me.lang : 'en'; };
 
+// V0.21.2: for Report a problem: the last screen before Settings, and the last error the app hit
+let lastScreen = 'home', lastProblem = '';
+window.addEventListener('error', (e) => { lastProblem = `${e.message || 'error'}${e.filename ? ' (' + String(e.filename).split('/').pop() + ':' + e.lineno + ')' : ''}`; });
+window.addEventListener('unhandledrejection', (e) => { lastProblem = String(e.reason?.message || e.reason || 'error'); });
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (token()) headers.authorization = 'Bearer ' + token();
@@ -35,7 +39,7 @@ async function api(path, opts = {}) {
   const r = await fetch('/api' + path, { ...opts, headers });
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && token() && !path.startsWith('/login')) { localStorage.removeItem('mpl_token'); showLogin(); throw new Error('Please sign in again'); }
-  if (!r.ok) { const e = new Error(j.error || r.statusText); e.data = j; e.status = r.status; throw e; }
+  if (!r.ok) { const e = new Error(j.error || r.statusText); e.data = j; e.status = r.status; lastProblem = `${opts.method || 'GET'} ${path.split('?')[0]}: ${r.status} ${e.message}`; throw e; }
   return j;
 }
 // V0.18 (review 10): pictures, receipts and recordings open with a file key (only opens files, 12 hours), not the sign-in key
@@ -1257,6 +1261,7 @@ async function drawMoney() {
     <div class="mute" style="margin:2px 2px 4px">This month${mineOnly ? ', mine' : `, ${esc(me.org || 'team')}`}</div>
     <div class="sum"><div><b>${mSpent}</b><span class="mute">${ledgerKind === 'petty' ? 'paid out' : 'spent'}</span></div><div><b>${mApproved}</b><span class="mute">approved</span></div><div><b>${mWaiting}</b><span class="mute">waiting</span></div></div>
     <div class="mute" style="margin:6px 2px 8px">All time: ${total} ${ledgerKind === 'petty' ? 'paid out' : 'claimed'}${bal != null ? ` · float balance ${money(bal)}` : ''} · ${spent.filter(e => e.needsReview && !e.reviewed).length} to check</div>
+    ${mineOnly && (me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && me.org)) ? `<div style="text-align:right;margin:-2px 0 8px"><button class="btn bad sm" id="lg-clearmine">🗑 Clear all my receipts</button></div>` : ''}
     ${list.map(e => card(e)).join('') || '<p class="mute">Nothing yet.</p>'}
     <div class="row" style="justify-content:center;gap:10px">${pageShare('rx-me', 'Receipts')}${can.review() ? pageShare('rx-team', esc(me.org || 'Team')) : ''}</div>
     ${can.approve() ? `<button class="btn alt sm pshare" id="vat-toggle" aria-expanded="${vatOpen}">VAT ${vatOpen ? '▴' : '▾'}</button>${vatOpen ? simpleVat(vr, v) : ''}` : ''}`;
@@ -1264,10 +1269,16 @@ async function drawMoney() {
   el.querySelectorAll('[data-lw]').forEach(b => b.onclick = () => { ledgerWho = b.dataset.lw; drawMoney(); });
   el.querySelectorAll('.card[data-id] .item').forEach(it => it.onclick = () => { const c = it.closest('.card'); if (c.classList.contains('opened') || Date.now() - (c._swiped || 0) < 500) return closeSwipes(el); const id = c.dataset.id; open = open === id ? null : id; approving = null; editing = null; drawMoney(); });
   wireSwipe(el, async (id, party) => {
-    if (!confirm(`Delete the ${party} receipt? This cannot be undone.`)) return closeSwipes(el);
+    const st = list.find(x => x.id === id)?.state; if (!confirm(`Delete the ${party} receipt${st && st !== 'submitted' ? `, which is ${st === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`)) return closeSwipes(el);
     try { await api('/entries/' + id, { method: 'DELETE' }); toast('Deleted'); if (open === id) open = null; } catch (e) { toast(e.message); }
     drawMoney();
   });
+  // V0.21.2: a clean slate for my own receipts (the admin, managers and C-suite). Type your first name to confirm.
+  $('#lg-clearmine')?.addEventListener('click', async () => { const first = me.name.split(' ')[0];
+    const typed = prompt(`This deletes ALL of your own receipts, reimbursements and petty cash, from every month, approved and paid too, with their photos. It cannot be undone. Tap Back up now in Settings first if you are not sure.\n\nType ${first} to confirm.`);
+    if (typed == null) return;
+    try { const x = await api(`/people/${encodeURIComponent(me.id)}/clear-receipts`, { method: 'POST', json: { confirm: typed } }); toast(`Deleted ${x.deleted} record${x.deleted === 1 ? '' : 's'}${x.skipped ? `. ${x.skipped} in a closed month stayed` : ''}`); } catch (e) { toast(e.message); }
+    drawMoney(); });
   $('#rx-me').onclick = () => pageFile('/export/receipts', 'Building your receipts list');
   $('#rx-team')?.addEventListener('click', () => pageFile('/export/receipts?scope=team', 'Building the receipts list'));
   wireActions(drawMoney); wireVat(v, drawMoney);
@@ -1422,6 +1433,49 @@ function backupCard(b) {
     ${b.sameDisk ? '<div class="mute">This folder is on the same Mac, so it does not help if the Mac is lost. Ask for help to point BACKUP_DIR at an external drive or iCloud Drive.</div>' : ''}
     <button class="btn alt" id="bk-now" style="width:100%;margin-top:8px">Back up now</button></div>`;
 }
+// ---------- V0.21.2: Report a problem (everyone) and Problems (the admin) ----------
+const SCREEN_NAME = { home: 'Home', chat: 'Chat', receipts: 'Receipts', time: 'Schedule & timesheets', daily: 'Daily Report', gmonth: 'Monthly Report', vat: 'VAT', notes: 'Notes', files: 'Shares', account: 'Account', person: 'Person', people: 'Users' };
+function problemCards() {
+  return `<div class="card" id="pb-card"><b>🐞 Report a problem</b><div class="mute">Something wrong or confusing? Say what happened. Take a screenshot on your phone first if you can, then add it here. The admin gets it as a chat message.</div>
+    <textarea id="pb-text" rows="3" placeholder="What went wrong? What did you expect?" style="margin-top:8px"></textarea>
+    <label class="btn alt sm" style="margin-top:6px;display:inline-block">📷 Add a screenshot<input type="file" id="pb-img" accept="image/*" hidden></label> <span class="mute" id="pb-imgname"></span>
+    <button class="btn" id="pb-send" style="width:100%;margin-top:8px">Send report</button>
+    <div class="mute" style="margin-top:6px">SaDina adds which screen you were on (${esc(SCREEN_NAME[lastScreen] || lastScreen)}), the version, your phone, and the last error.</div>
+    <div id="pb-mine"></div></div>
+  ${me.role === 'admin' ? `<div class="card"><b>Problems</b> <span id="pb-count"></span><div class="mute">Reports from the team, newest first. Mark one fixed and the person gets a chat message.</div><div id="pb-all"><div class="mute">Loading…</div></div></div>` : ''}`;
+}
+async function wireProblems() {
+  const img = $('#pb-img'); if (!img) return;
+  img.onchange = () => { $('#pb-imgname').textContent = img.files[0] ? '✓ ' + img.files[0].name : ''; };
+  $('#pb-send').onclick = async () => {
+    const text = $('#pb-text').value.trim(); if (!text) return toast('Say or type what went wrong');
+    const fd = new FormData(); fd.append('text', text); fd.append('screen', SCREEN_NAME[lastScreen] || lastScreen); fd.append('ua', navigator.userAgent); fd.append('lastError', lastProblem); fd.append('size', `${innerWidth}x${innerHeight}`);
+    if (img.files[0]) fd.append('image', img.files[0]);
+    const b = $('#pb-send'); b.disabled = true; b.textContent = 'Sending…';
+    try { await api('/problems', { method: 'POST', body: fd }); toast('Sent. Thank you!'); $('#pb-text').value = ''; img.value = ''; $('#pb-imgname').textContent = ''; } catch (e) { toast(e.message); }
+    b.disabled = false; b.textContent = 'Send report'; drawProblems();
+  };
+  drawProblems();
+}
+async function drawProblems() {
+  let r; try { r = await api('/problems'); } catch { return; }
+  const pic = (p) => p.photo ? `<a href="/api/problems/${encodeURIComponent(p.id)}/image?${fileQ()}" target="_blank" rel="noopener"><img class="pbthumb" alt="Screenshot" src="/api/problems/${encodeURIComponent(p.id)}/image?${fileQ()}"></a>` : '';
+  const when = (iso) => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  if (!r.admin && $('#pb-mine')) $('#pb-mine').innerHTML = r.problems.length ? `<div style="margin-top:10px"><b>Your reports</b>${r.problems.map(p => `<div class="drow"><div>${esc(p.text)}<div class="mute">${esc(when(p.at))} · <span class="${p.status === 'fixed' ? 'pos' : ''}">${esc(p.statusLabel)}</span>${p.reply ? ` · ${esc(p.reply)}` : ''}</div></div>${pic(p)}</div>`).join('')}</div>` : '';
+  if (!r.admin) return;
+  $('#pb-count').innerHTML = r.open ? `<span class="obadge">${r.open}</span>` : '';
+  $('#pb-all').innerHTML = r.problems.map(p => { const d = p.details || {};
+    return `<div class="drow pbrow ${p.status}"><div style="flex:1;min-width:0"><b>${esc(p.by)}</b> <span class="mute">${esc(p.org)} · ${esc(when(p.at))}</span><div>${esc(p.text)}</div>
+      <div class="mute">${esc([d.screen && `Screen: ${d.screen}`, d.version && `SaDina ${d.version}`, d.size, d.profile === 'voice' ? 'voice only' : ''].filter(Boolean).join(' · '))}</div>
+      ${d.lastError ? `<div class="mute">Last error: ${esc(d.lastError)}</div>` : ''}${d.phone ? `<details><summary class="mute">Phone</summary><div class="mute" style="word-break:break-all">${esc(d.phone)}</div></details>` : ''}
+      <div class="mute">${p.status === 'fixed' ? `<span class="pos">✓ Fixed</span> by ${esc(p.fixedBy || '')} ${esc(p.fixedAt ? when(p.fixedAt) : '')}${p.reply ? ` · "${esc(p.reply)}"` : ''}` : '<span class="bad">Open</span>'}</div>
+      <div class="row" style="margin-top:6px;gap:6px">${p.status === 'open' ? `<button class="btn sm" data-pbfix="${esc(p.id)}">✓ Mark fixed</button>` : `<button class="btn alt sm" data-pbopen="${esc(p.id)}">Reopen</button>`}<button class="btn alt sm" data-pbdel="${esc(p.id)}">Delete</button></div></div>${pic(p)}</div>`; }).join('') || '<div class="mute">No problems reported. 🎉</div>';
+  document.querySelectorAll('[data-pbfix]').forEach(b => b.onclick = async () => { const reply = prompt('Mark fixed. Add a note for them? (optional, e.g. "Fixed in 0.21.2, close and open SaDina")', ''); if (reply == null) return;
+    try { await api(`/problems/${b.dataset.pbfix}/status`, { method: 'POST', json: { status: 'fixed', reply } }); toast('Marked fixed. They have been told.'); } catch (e) { toast(e.message); } drawProblems(); });
+  document.querySelectorAll('[data-pbopen]').forEach(b => b.onclick = async () => { try { await api(`/problems/${b.dataset.pbopen}/status`, { method: 'POST', json: { status: 'open' } }); } catch (e) { toast(e.message); } drawProblems(); });
+  document.querySelectorAll('[data-pbdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this report and its screenshot?')) return; try { await api(`/problems/${b.dataset.pbdel}`, { method: 'DELETE' }); } catch (e) { toast(e.message); } drawProblems(); });
+}
+
 async function renderMore() {
   const mem = (me.autonomy || 0) >= 1 ? await api('/agent/memory').catch(() => []) : [];
   const assistantCard = (me.autonomy || 0) >= 1 ? `<div class="card"><b>Assistant</b>
@@ -1435,8 +1489,9 @@ async function renderMore() {
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
       ${me.perms?.editPeople ? `<button class="btn alt" id="users">👥 Users</button>` : ''}
       <button class="btn alt" id="out">Sign out</button></div></div>
-  ${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
+  ${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
   $('#ss-open')?.addEventListener('click', () => sheetStyleCard());
+  wireProblems();
   // V0.20.1 (review 0.20): the admin's list of every group chat, with Delete
   const groupsCard = async () => { const box = $('#gc-box'); if (!box) return; let gs; try { gs = await api('/chat/groups-all'); } catch (e) { return toast(e.message); }
     box.innerHTML = gs.length ? gs.map(g => `<div class="item" style="cursor:default"><span><b>${esc(g.name)}</b><br><span class="mute">${g.members.length} people · ${g.messages} message${g.messages === 1 ? '' : 's'}</span><br><span class="mute">${esc(g.members.join(', '))}</span></span><button class="btn bad sm" data-gdel="${esc(g.id)}" data-gname="${esc(g.name)}">Delete</button></div>`).join('') : '<p class="mute">No group chats.</p>';
@@ -1668,7 +1723,7 @@ async function renderPerson() {
   // Receipts: each with its photo (tap for full size) and its own Approve, Resubmit and Ask buttons
   const status = (e) => e.state === 'paid' ? 'Paid' : e.state === 'approved' ? `Approved${e.approvedBy ? ' by ' + esc(e.approvedBy) : ''}` : e.query?.open ? (e.query.why === 'explain' ? 'Asked to explain' : 'Sent back to resubmit') : e.query?.answer ? 'Answered: check again' : e.toCheck ? 'To check' : 'To approve';
   // V0.20.6: the admin has a bin on every receipt (approved and paid too), and "Clear all" for a clean slate
-  const adminDel = me.role === 'admin';
+  const adminDel = me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && !!me.org && (P.org || '') === me.org);   // V0.21.2: managers and C-suite in their organisation
   const rc = (adminDel ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn bad sm" id="rc-clear">🗑 Clear all of ${esc(P.name.split(' ')[0])}'s receipts</button></div>` : '') + r.receipts.map(e => { const open = personOpenRc === e.id;
     return `<div class="rcard ${e.state === 'submitted' ? 'wait' : ''}"><div class="rtop">${adminDel ? `<button class="sact bin rcbin" data-rcdel="${esc(e.id)}" aria-label="Delete this record">${BIN_SVG}</button>` : ''}${e.receiptId ? `<button class="rphoto" data-zoom="${esc(e.receiptId)}" data-pages="${e.pages || 1}" aria-label="See the receipt full size"><img alt="Receipt" src="/api/receipts/${e.receiptId}/image${tokenQ()}"><span>🔍</span></button>` : '<div class="rphoto none">No photo</div>'}
       <div style="flex:1;min-width:0"><b class="ramt">${e.kind === 'petty_cash_in' ? '+' : ''}${money(e.amount, e.currency)}</b>${e.currency && e.currency !== 'FJD' ? ` <span class="curtag">${esc(e.currency)}</span>` : ''} ${esc(e.party)}<div class="mute">${esc(dname(e.date))} · ${esc(e.kindName)}${e.category ? ' · ' + esc(e.category) : ''}${e.vat != null ? ` · VAT ${$$(e.vat)}` : ''}</div>${e.description ? `<div class="mute">${esc(e.description)}</div>` : ''}
@@ -2348,7 +2403,7 @@ function openUserSheet() {
   $('#sh-set').onclick = () => { closeSheet(); go('more'); }; $('#sh-acc').onclick = () => { closeSheet(); go('account'); }; $('#sh-out').onclick = signOut; $('#sh-close').onclick = closeSheet;
 }
 const views = { gmonth: renderGeneralMonth, home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
-function go(t) { clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
+function go(t) { if (t !== 'more' && tab !== 'more') lastScreen = tab; clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
   if (t === 'chat') setChatBadge(0); $('#gear')?.classList.toggle('on', ['more', 'rocks', 'users'].includes(t)); window.scrollTo(0, 0); Promise.resolve().then(views[t]).catch(e => toast(e.message)); }
 // V0.17 (review: after "Switch to voice and text" there was no way back). One tap goes back to Voice only: from Settings, and from a
 // big button on Home for anyone who came from Voice only.

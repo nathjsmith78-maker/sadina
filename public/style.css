@@ -644,3 +644,6 @@ img.thumb{cursor:zoom-in}
 
 /* V0.20.6: the admin's bin on a receipt */
 .rcard .rtop{position:relative}.rcard .rcbin{position:absolute;top:0;right:0;z-index:1}
+
+/* V0.21.2: problem reports */
+.pbthumb{width:64px;height:96px;object-fit:cover;border-radius:8px;border:1px solid var(--line);margin-left:8px;flex:none}.pbrow.fixed{opacity:.75}
