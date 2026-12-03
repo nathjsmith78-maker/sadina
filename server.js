@@ -10,6 +10,8 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { placeFromModel } from './lib/providers.js';
 import { readPlace, placeFromAnswer, withPlace } from './lib/place.js';
+import { cleanWorkTypes, workTypesOf, pickWorkType, DEFAULT_WORK_TYPES } from './lib/worktypes.js';
+import webpush from 'web-push';
 import { parseNote, readReceipt, describeProviders, transcribe, speak, replyIntent, langIntent, translate, readDaily, isSovereign, roleConfig, extractActions, similarTo } from './lib/providers.js';
 import { verifyReceipt, noReceiptChecks } from './lib/verify.js';
 import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
@@ -1005,7 +1007,7 @@ const nowLocal = () => { const d = new Date(); return `${pad(d.getHours())}:${pa
 const dayEvents = (ws, userId, day) => db.all('SELECT id, kind, local, at, by_user AS byUser, note FROM clock_events WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day);
 const shiftsFor = (ws, userId, day) => db.listEntries(ws, { ownerId: userId, kind: 'event' }).filter(e => e.date === day && e.category === 'Shift').map(e => ({ start: e.start, end: e.end, title: e.title, id: e.id }));
 // V0.20.1: the place goes in front of the words ("Kitchen: made the bread") everywhere the note is shown or exported
-const workNotes = (ws, userId, day) => db.all('SELECT text, at, place FROM clock_notes WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day).map(n => ({ text: withPlace(n.text, n.place), at: n.at, place: n.place || null }));
+const workNotes = (ws, userId, day) => db.all('SELECT id, text, at, place, work_type FROM clock_notes WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day).map(n => ({ id: n.id, text: (n.work_type ? n.work_type + ' · ' : '') + withPlace(n.text, n.place), note: withPlace(n.text, n.place), at: n.at, place: n.place || null, type: n.work_type || '' }));
 const clockSummary = (ws, userId, day) => ({ ...summarise(dayEvents(ws, userId, day), shiftsFor(ws, userId, day), day === todayStr() ? nowLocal() : null, db.getSettings(ws)), notes: workNotes(ws, userId, day) });
 app.get('/api/clock', (req, res) => {
   const day = todayStr(), sm = clockSummary(req.ws, req.user.id, day);
@@ -1088,9 +1090,10 @@ app.post('/api/clock/note', upload.single('audio'), wrap(async (req, res) => {
   if (!text) throw bad(400, 'Say or type what you worked on.');
   const day = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') ? req.body.day : todayStr();
   const place = String(req.body.place || '').trim().slice(0, 60) || readPlace(text) || await placeFromModel(text) || '', id = crypto.randomUUID();
-  db.run('INSERT INTO clock_notes(id,workspace_id,user_id,day,text,at,voice_id,place) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, text.slice(0, 1000), new Date().toISOString(), voiceId, place);
-  db.audit(req.ws, 'work-note', req.user.id, { day, chars: text.length, voice: !!voiceId, place: place || null }, req.user.name);
-  res.json({ ok: true, id, text, day, place: place || null, askPlace: !place });
+  const types = workTypesOf(db.getSettings(req.ws), req.user.org), type = pickWorkType(req.body.type, text, types);   // V0.21.3
+  db.run('INSERT INTO clock_notes(id,workspace_id,user_id,day,text,at,voice_id,place,work_type) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, text.slice(0, 1000), new Date().toISOString(), voiceId, place, type);
+  db.audit(req.ws, 'work-note', req.user.id, { day, chars: text.length, voice: !!voiceId, place: place || null, type: type || null }, req.user.name);
+  res.json({ ok: true, id, text, day, place: place || null, askPlace: !place, type, types });
 }));
 // V0.20.1: the answer to "Where were you working?", said or typed. The person's own note only.
 app.post('/api/clock/note/:id/place', upload.single('audio'), wrap(async (req, res) => {
@@ -1102,6 +1105,24 @@ app.post('/api/clock/note/:id/place', upload.single('audio'), wrap(async (req, r
   db.run('UPDATE clock_notes SET place=? WHERE id=?', place, n.id);
   db.audit(req.ws, 'work-note-place', req.user.id, { day: n.day, place }, req.user.name);
   res.json({ ok: true, transcript: text, place, text: withPlace(n.text, place) });
+}));
+// V0.21.3: the type of work. The list for my organisation (the admin can ask for another), changing a note's type (my own note),
+// and the list itself (managers, C-suite and the admin of that organisation).
+const wtOrg = (req) => (isAdmin(req.user) && typeof req.query.org === 'string' ? req.query.org : isAdmin(req.user) && typeof req.body?.org === 'string' ? req.body.org : req.user.org || '');
+const canWorkTypes = (u, org) => isAdmin(u) || (['manager', 'ceo'].includes(u.role) && (u.org || '') === org);
+app.get('/api/worktypes', (req, res) => { const org = wtOrg(req); res.json({ org, types: workTypesOf(db.getSettings(req.ws), org), defaults: DEFAULT_WORK_TYPES, canEdit: canWorkTypes(req.user, org), orgs: isAdmin(req.user) ? db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND active=1 ORDER BY org", req.ws).map(r => r.org) : undefined }); });
+app.put('/api/worktypes', wrap(async (req, res) => {
+  const org = wtOrg(req); if (!canWorkTypes(req.user, org)) throw bad(403, 'A manager, C-suite or the admin changes the types of work.');
+  let types; try { types = cleanWorkTypes(req.body.types); } catch (e) { throw bad(400, e.message); }
+  const S = db.getSettings(req.ws); db.setSettings(req.ws, { ...S, workTypesByOrg: { ...(S.workTypesByOrg || {}), [org]: types } });
+  db.audit(req.ws, 'work-types', org, { types }, req.user.name); res.json({ org, types });
+}));
+app.post('/api/clock/note/:id/type', wrap(async (req, res) => {
+  const n = db.get('SELECT * FROM clock_notes WHERE id=? AND workspace_id=? AND user_id=?', String(req.params.id), req.ws, req.user.id); if (!n) throw bad(404, 'No such note');
+  const type = req.body.type ? pickWorkType(req.body.type, '', workTypesOf(db.getSettings(req.ws), req.user.org)) : '';
+  if (req.body.type && !type) throw bad(400, 'That type of work is not on the list.');
+  db.run('UPDATE clock_notes SET work_type=? WHERE id=?', type, n.id); db.audit(req.ws, 'work-note-type', req.user.id, { day: n.day, type }, req.user.name);
+  res.json({ ok: true, type });
 }));
 // V1.1: my own timesheet and schedule: the last 14 days and the next 14.
 app.get('/api/clock/mine', (req, res) => {
@@ -1171,8 +1192,63 @@ function postChat(req, thread, { text, voiceId = null, original = null, fromLang
   db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind);
   markRead(req.user.id, thread, m.at);
   if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
+  if (kind !== 'system') chatAlert(req, thread, m);   // V0.21.3: a phone alert for everyone it went to
   return m;
 }
+// ================= V0.21.3: phone alerts for chat messages (web push) =================
+// Each person turns on "Alert me when a chat message comes in" in Settings, on each phone. The alert shows who it is from and the first
+// line; tapping it opens that chat. Muted and archived chats send nothing, and nobody is alerted about their own message.
+// On iPhone this works only when SaDina is added to the Home Screen and opened from there (iOS 16.4 or later).
+// The keys are made once and kept with the data (vapid.json on the volume), or set as VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY.
+const VAPID = (() => {
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY) return { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY };
+  const f = path.join(DATA, 'vapid.json');
+  try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { const k = webpush.generateVAPIDKeys(); fs.writeFileSync(f, JSON.stringify(k), { mode: 0o600 }); return k; }
+})();
+webpush.setVapidDetails('mailto:' + (process.env.PUSH_CONTACT || 'admin@sadina.app'), VAPID.publicKey, VAPID.privateKey);
+function sendPush(ws, userId, payload) {
+  const subs = db.all('SELECT * FROM push_subs WHERE workspace_id=? AND user_id=?', ws, userId), now = () => new Date().toISOString(), body = JSON.stringify(payload);
+  for (const sub of subs) {
+    if (process.env.MOCK === '1' || process.env.PUSH_DRY === '1') { db.run('UPDATE push_subs SET last_sent_at=?, last_error=NULL WHERE id=?', now(), sub.id); continue; }   // tests: nothing leaves the machine
+    webpush.sendNotification({ endpoint: sub.endpoint, keys: JSON.parse(sub.keys) }, body, { TTL: 6 * 3600, urgency: 'high' })
+      .then(() => db.run('UPDATE push_subs SET last_sent_at=?, last_error=NULL WHERE id=?', now(), sub.id))
+      .catch(e => { if (e.statusCode === 404 || e.statusCode === 410) db.run('DELETE FROM push_subs WHERE id=?', sub.id); else db.run('UPDATE push_subs SET last_error=? WHERE id=?', String(e.statusCode || e.message).slice(0, 200), sub.id); });
+  }
+}
+function chatAlert(req, thread, m) {
+  try {
+    let to, title, theirThread;
+    if (thread === 'team') { to = db.all('SELECT id FROM users WHERE workspace_id=? AND active=1 AND org=?', req.ws, req.user.org || '').map(u => u.id); title = `${req.user.name} · ${req.user.org || 'Team'} group`; theirThread = 'team'; }
+    else if (isGroup(thread)) { const g = db.get('SELECT name FROM chat_groups WHERE id=?', gid(thread)); to = groupMembers(gid(thread)).map(u => u.id); title = `${req.user.name} · ${g?.name || 'Group'}`; theirThread = thread; }
+    else { to = [thread]; title = req.user.name; theirThread = req.user.id; }
+    const text = m.voice_id ? `🎤 ${m.text || 'Voice message'}` : m.text, body = text.length > 140 ? text.slice(0, 139) + '…' : text;
+    for (const uid of new Set(to)) {
+      if (uid === req.user.id) continue;
+      const p = prefsOf(uid, theirThread); if (p.muted || p.archived) continue;
+      sendPush(req.ws, uid, { title, body, thread: theirThread, tag: 'chat-' + theirThread, url: '/?chat=' + encodeURIComponent(theirThread) });
+    }
+  } catch (e) { console.error('chat alert:', e.message); }
+}
+app.get('/api/push', (req, res) => {
+  const mine = db.all('SELECT id, device, created_at, last_sent_at, last_error, endpoint FROM push_subs WHERE workspace_id=? AND user_id=?', req.ws, req.user.id);
+  res.json({ publicKey: VAPID.publicKey, devices: mine.map(d => ({ id: d.id, device: d.device || '', since: d.created_at, lastAlert: d.last_sent_at, problem: d.last_error || null, endpoint: d.endpoint })) });
+});
+app.post('/api/push/subscribe', wrap(async (req, res) => {
+  const sub = req.body?.subscription || {}, endpoint = String(sub.endpoint || ''), keys = sub.keys || {};
+  if (!/^https:\/\//.test(endpoint) || endpoint.length > 1000 || !keys.p256dh || !keys.auth) throw bad(400, 'That phone did not give a usable alert address.');
+  const device = String(req.body.device || '').slice(0, 80), have = db.get('SELECT * FROM push_subs WHERE endpoint=?', endpoint);
+  if (have) db.run('UPDATE push_subs SET workspace_id=?, user_id=?, keys=?, device=?, last_error=NULL WHERE id=?', req.ws, req.user.id, JSON.stringify({ p256dh: String(keys.p256dh), auth: String(keys.auth) }), device, have.id);
+  else db.run('INSERT INTO push_subs(id,workspace_id,user_id,endpoint,keys,device,created_at) VALUES(?,?,?,?,?,?,?)', crypto.randomUUID(), req.ws, req.user.id, endpoint, JSON.stringify({ p256dh: String(keys.p256dh), auth: String(keys.auth) }), device, new Date().toISOString());
+  db.audit(req.ws, 'push-on', req.user.id, { device }, req.user.name); res.json({ ok: true });
+}));
+app.post('/api/push/unsubscribe', wrap(async (req, res) => {
+  const endpoint = String(req.body?.endpoint || ''); db.run('DELETE FROM push_subs WHERE user_id=? AND endpoint=?', req.user.id, endpoint);
+  db.audit(req.ws, 'push-off', req.user.id, {}, req.user.name); res.json({ ok: true });
+}));
+app.post('/api/push/test', wrap(async (req, res) => {
+  if (!db.get('SELECT 1 FROM push_subs WHERE user_id=?', req.user.id)) throw bad(400, 'Turn on alerts on this phone first.');
+  sendPush(req.ws, req.user.id, { title: 'SaDina', body: 'Alerts are working. Chat messages will show up like this.', tag: 'test', url: '/' }); res.json({ ok: true });
+}));
 app.get('/api/chat/threads', (req, res) => {
   const me = req.user.id, names = chatNames(req.ws), unread = chatUnread(req), P = allPrefs(me);
   const count = (t) => unread.filter(m => m.thread === t).length;
@@ -2151,8 +2227,8 @@ async function generalExport(req, res) {
     { key: 'g-day', type: 'tiles', title: 'The day', tiles: [{ label: 'Spent today', value: '$' + g.spent.toFixed(2), note: `${g.payments} payment${g.payments === 1 ? '' : 's'}` }, { label: 'To reimburse', value: '$' + g.toReimburse.toFixed(2), note: 'personal funds' },
       { label: 'Staff hours', value: hm(g.hours), note: `${g.staff} ${g.staff === 1 ? 'person' : 'people'}` }, { label: 'Comments', value: g.comments, note: 'from staff' }] },
     { key: 'g-approval', type: 'lines', title: 'Spent today (FJ$)', lines: [{ label: 'Approved', value: g.approved, t: 'money' }, { label: 'Waiting for approval', value: g.waiting, t: 'money' }, { label: 'Spent today', value: g.spent, t: 'money', style: 'total' }] },
-    ...(r.monthToDate ? [{ key: 'g-mtd', type: 'lines', title: 'Month to date (FJ$)', lines: [{ label: 'Spent', value: r.monthToDate.spent, t: 'money', style: 'key' }, { label: 'Approved', value: r.monthToDate.approved, t: 'money' }, { label: 'Waiting for approval', value: r.monthToDate.waiting, t: 'money' },
-      { label: 'Paid back to staff', value: r.monthToDate.paidBack, t: 'money' }, { label: 'Still to reimburse', value: r.monthToDate.toReimburse, t: 'money' }, { label: 'Petty cash paid out', value: r.monthToDate.pettyOut, t: 'money' }] }] : []),
+    ...(r.atWork ? [{ key: 'g-atwork', type: 'boxes', title: `At work now: ${r.atWork.people.length} · ${hm(r.atWork.hoursToday)} worked so far today`, empty: 'Nobody is at work right now.', boxes: r.atWork.people.map(p => ({ head: p.name, tag: hm(p.hours), text: `On since ${p.since}${p.onBreak ? ' · on a break' : ''}` })) }] : []),
+    ...(r.monthToDate ? [{ key: 'g-mtd', type: 'lines', title: 'Month to date (FJ$)', lines: [{ label: 'Spent month to date', value: r.monthToDate.spent, t: 'money', style: 'total' }] }] : []),
     ...(r.sentIn.length ? [{ key: 'g-sentin', type: 'boxes', title: 'Sent in this day, dated another day', boxes: r.sentIn.map(p => ({ head: `${p.date} · $${p.amount.toFixed(2)}`, text: `${p.paidTo || p.what || ''} · ${p.methodLabel}${p.stateLabel ? ' · ' + p.stateLabel : ''}` })) }] : []),
     { key: 'g-staff', type: 'boxes', title: 'Who worked', empty: 'Nobody clocked in.', boxes: r.staff.map(p => ({ head: `${p.name}${p.role ? ' · ' + p.role : ''}`, tag: `${hm(p.hours)}`, good: p.status === 'Finished' ? true : null, text: `${p.times || 'no times'}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''} · ${p.status}`, foot: p.work })) },
     { key: 'g-paid', type: 'lines', title: 'Payments made (FJ$)', lines: [...r.paidBy.map(([k, l]) => ({ label: l, value: r.totals.byMethod[k] || 0, t: 'money' })), { label: 'Total spent', value: r.totals.total, t: 'money', style: 'total' }] },

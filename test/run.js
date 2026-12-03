@@ -230,3 +230,15 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.deepEqual(summaryOf(L), { spent: 139, count: 6, waiting: 10, approved: 129, paidBack: 5, toReimburse: 30, pettyOut: 4 });
   console.log('V0.21.1 receipt date and approval checks passed');
 }
+
+// ---- V0.21.3: the type of work
+{
+  const { pickWorkType, cleanWorkTypes, DEFAULT_WORK_TYPES: D } = await import('../lib/worktypes.js');
+  assert.equal(pickWorkType('meetings', 'whatever', D), 'Meetings'); assert.equal(pickWorkType('Surfing', 'had a meeting', D), '', 'a pick not on the list is not guessed');
+  assert.equal(pickWorkType('', 'Sorted the invoices and emails', D), 'Admin'); assert.equal(pickWorkType('', 'Flew to Suva', D), 'Travel');
+  assert.equal(pickWorkType('', 'Site inspection at Namaka', D), 'Site visit'); assert.equal(pickWorkType('', 'Zoom with the bank', D), 'Meetings'); assert.equal(pickWorkType('', 'Cleaned up', D), '');
+  assert.equal(pickWorkType('', 'Did the stocktake', [...D, 'Stocktake']), 'Stocktake', 'a type the manager added is found by its name');
+  assert.equal(pickWorkType('', 'Admin for the site visit', ['Site visit', 'Admin']), 'Site visit', 'the list order wins');
+  assert.deepEqual(cleanWorkTypes(' Admin \n\nadmin\nTravel '), ['Admin', 'Travel']); assert.throws(() => cleanWorkTypes([]), /at least one/);
+  console.log('V0.21.3 work type checks passed');
+}

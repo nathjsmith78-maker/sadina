@@ -719,18 +719,20 @@ function wireTimeEdit() {
   };
 }
 // After finishing for the day: "What did you do with the time?" Typed or spoken, saved with the timesheet.
-let workRec = null;
+let workRec = null, workTypes = null, workType = '';   // V0.21.3: the type of work, picked from the organisation's list
 function drawWorkAsk() {
   const el = $('#workask'); if (!el) return;
-  if (!workAsk) { el.innerHTML = ''; return; }
+  if (!workAsk) { el.innerHTML = ''; workType = ''; return; }
+  if (!workTypes) { workTypes = []; api('/worktypes').then(r => { workTypes = r.types; drawWorkAsk(); }).catch(() => {}); }
   // V0.20.1 (review 0.20): "Tell me about your shift"; then "Where were you working?" if the place was not in it
   const placeFor = typeof workAsk === 'object' ? workAsk.placeFor : null, qn = placeFor ? 'Where were you working?' : 'Tell me about your shift';
   el.innerHTML = `<div class="ask"><div class="q"><span>${qn}</span>${isText() ? '' : `<button class="hear" id="wa-hear" aria-label="Hear the question">${speakerCoin()}</button>`}</div>
-    ${placeFor ? '' : '<div class="mute">Where you worked and what you did.</div>'}
+    ${placeFor ? '' : `<div class="mute">Type of work, where you worked and what you did.</div>${workTypes?.length ? `<div class="chips wtchips" style="margin:6px 0">${workTypes.map(t => `<button class="chip ${t === workType ? 'on' : ''}" data-wt="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}`}
     <div class="notebox" style="min-height:${placeFor ? 56 : 96}px"><textarea id="wa-text" placeholder="${placeFor ? 'For example: the kitchen' : isText() ? 'Type a line or two' : 'Tap the mic and say it, or type'}"></textarea></div>
     <div class="row" style="margin-top:8px;align-items:center">${isText() ? '' : `<button class="bigbtn mic small" id="wa-mic" aria-label="Talk"><span class="disc">${micCoin()}</span></button>`}
       <button class="btn" id="wa-save">Save</button><button class="btn alt" id="wa-skip">Skip</button></div></div>`;
   $('#wa-hear')?.addEventListener('click', () => speak(qn, true));
+  document.querySelectorAll('[data-wt]').forEach(b => b.onclick = () => { const keep = $('#wa-text').value; workType = workType === b.dataset.wt ? '' : b.dataset.wt; drawWorkAsk(); $('#wa-text').value = keep; });
   // after the note: ask where, or finish. With a place: saved with the note.
   const done = (r, msg) => { if (r?.askPlace && r.id) { workAsk = { placeFor: r.id }; drawWorkAsk(); return; } workAsk = false; toast(msg); renderTime(); };
   const sendPlace = async (body) => { const r = await api(`/clock/note/${encodeURIComponent(placeFor)}/place`, { method: 'POST', ...body });
@@ -738,7 +740,7 @@ function drawWorkAsk() {
   $('#wa-skip').onclick = () => { workAsk = false; drawWorkAsk(); };
   $('#wa-save').onclick = async () => {
     const text = $('#wa-text').value.trim(); if (!text) return toast(placeFor ? 'Say or type where you worked' : 'Say or type what you worked on');
-    try { if (placeFor) return await sendPlace({ json: { text, lang: curLang() } }); done(await api('/clock/note', { method: 'POST', json: { text, lang: curLang() } }), '✓ Saved with your timesheet'); } catch (e) { toast(e.message); }
+    try { if (placeFor) return await sendPlace({ json: { text, lang: curLang() } }); const r = await api('/clock/note', { method: 'POST', json: { text, lang: curLang(), type: workType } }); done(r, `✓ Saved${r.type ? ' as ' + r.type : ''} with your timesheet`); } catch (e) { toast(e.message); }
   };
   $('#wa-mic')?.addEventListener('click', async () => {
     const b = $('#wa-mic');
@@ -750,9 +752,9 @@ function drawWorkAsk() {
         workRec = () => new Promise(res => { mr.onstop = async () => {
           stream.getTracks().forEach(t => t.stop());
           const blob = recBlob(chunks, mr); if (tooShort(blob)) return res();
-          const fd = new FormData(); fd.append('audio', blob, 'work.webm'); fd.append('lang', curLang());
+          const fd = new FormData(); fd.append('audio', blob, 'work.webm'); fd.append('lang', curLang()); if (!placeFor && workType) fd.append('type', workType);
           if (cfg.providers.stt.provider === 'mock' && window.__mockTranscript) fd.append('mockTranscript', window.__mockTranscript);
-          try { if (placeFor) await withBusy('Writing it down', () => sendPlace({ body: fd })); else { const r = await withBusy('Writing it down', () => api('/clock/note', { method: 'POST', body: fd })); done(r, '✓ Saved: ' + r.text.slice(0, 60)); } } catch (e) { toast(e.message); }
+          try { if (placeFor) await withBusy('Writing it down', () => sendPlace({ body: fd })); else { const r = await withBusy('Writing it down', () => api('/clock/note', { method: 'POST', body: fd })); done(r, '✓ Saved: ' + (r.type ? r.type + ' · ' : '') + r.text.slice(0, 60)); } } catch (e) { toast(e.message); }
           res();
         }; mr.stop(); });
       } catch { toast('Allow the microphone'); }
@@ -1476,6 +1478,67 @@ async function drawProblems() {
   document.querySelectorAll('[data-pbdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this report and its screenshot?')) return; try { await api(`/problems/${b.dataset.pbdel}`, { method: 'DELETE' }); } catch (e) { toast(e.message); } drawProblems(); });
 }
 
+// ---------- V0.21.3: phone alerts for chat messages ----------
+// Per phone: Settings > "Alert me when a chat message comes in". On iPhone, SaDina must be on the Home Screen and opened from there.
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushOk = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const deviceName = () => { const u = navigator.userAgent; return (isIOS() ? (/iPad/.test(u) ? 'iPad' : 'iPhone') : /Android/.test(u) ? 'Android phone' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows computer' : 'This device') + (/CriOS|Chrome/.test(u) && !/Edg/.test(u) ? ' (Chrome)' : /Firefox|FxiOS/.test(u) ? ' (Firefox)' : /Edg/.test(u) ? ' (Edge)' : /Safari/.test(u) ? ' (Safari)' : ''); };
+const keyBytes = (s) => { const r = atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...r].map(c => c.charCodeAt(0))); };
+async function pushSub() { if (!pushOk()) return null; try { const reg = await navigator.serviceWorker.ready; return await reg.pushManager.getSubscription(); } catch { return null; } }
+async function pushOn() {
+  if (!pushOk()) throw new Error(isIOS() && !isStandalone() ? 'On iPhone, add SaDina to the Home Screen first (Share, then Add to Home Screen), open it from there, and turn this on again.' : 'This phone or browser cannot show alerts.');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Alerts are blocked for SaDina. Allow notifications for SaDina in the phone\'s Settings, then turn this on again.');
+  const { publicKey } = await api('/push'), reg = await navigator.serviceWorker.ready, key = keyBytes(publicKey);
+  let sub = await reg.pushManager.getSubscription();
+  try { if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); }
+  catch { if (sub) await sub.unsubscribe().catch(() => {}); sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); }
+  await api('/push/subscribe', { method: 'POST', json: { subscription: sub.toJSON(), device: deviceName() } });
+}
+async function pushOff() { const sub = await pushSub(); if (!sub) return; try { await api('/push/unsubscribe', { method: 'POST', json: { endpoint: sub.endpoint } }); } catch {} try { await sub.unsubscribe(); } catch {} }
+// After signing in: if this phone already has alerts on, make sure they go to whoever is signed in now
+async function pushRefresh() { const sub = await pushSub(); if (sub && Notification.permission === 'granted') api('/push/subscribe', { method: 'POST', json: { subscription: sub.toJSON(), device: deviceName() } }).catch(() => {}); }
+async function wireAlerts() {
+  const box = $('#alerts'), note = $('#alerts-note'); if (!box) return;
+  const draw = async () => {
+    const sub = await pushSub(), on = !!sub && pushOk() && Notification.permission === 'granted';
+    let srv = null; try { srv = await api('/push'); } catch {}
+    const mine = srv?.devices?.find(d => sub && d.endpoint === sub.endpoint);
+    box.checked = on && !!mine;
+    if (!pushOk()) note.innerHTML = isIOS() && !isStandalone() ? 'On iPhone, alerts work once SaDina is on the Home Screen: tap <b>Share</b>, then <b>Add to Home Screen</b>, open SaDina from there, and turn this on.' : 'This browser cannot show alerts.';
+    else if (pushOk() && Notification.permission === 'denied') note.textContent = 'Alerts are blocked for SaDina on this phone. Allow notifications for SaDina in the phone\'s Settings.';
+    else if (box.checked) note.innerHTML = `On for this ${esc(deviceName().split(' (')[0])}. Muted chats stay quiet. <button class="linkbtn" id="alerts-test">Send a test alert</button>`;
+    else note.textContent = 'Off on this phone. Turn it on to hear about new messages even when SaDina is closed.';
+    $('#alerts-test')?.addEventListener('click', async () => { try { await api('/push/test', { method: 'POST', json: {} }); toast('Test alert sent'); } catch (e) { toast(e.message); } });
+  };
+  box.onchange = async () => { const want = box.checked; box.disabled = true;
+    try { if (want) { await pushOn(); toast('Alerts on'); } else { await pushOff(); toast('Alerts off'); } } catch (e) { toast(e.message); }
+    box.disabled = false; draw(); };
+  draw();
+}
+async function openChatFrom(id) {
+  if (me?.profile === 'voice') return;
+  let t = null; try { const r = await api('/chat/threads'); t = [...r.threads, ...(r.archived || [])].find(x => x.id === id); } catch {}
+  chatThread = { id, name: t?.name || 'Chat', group: !!t?.group }; go('chat');
+}
+
+// ---------- V0.21.3: types of work ("Tell me about your shift"), per organisation ----------
+let wtOrg = null;
+async function drawWorkTypesCard() {
+  const box = $('#wt-card'); if (!box) return;
+  let r; try { r = await api('/worktypes' + (wtOrg != null ? '?org=' + encodeURIComponent(wtOrg) : '')); } catch { return; }
+  if (!r.canEdit) return;
+  box.innerHTML = `<div class="card"><b>Types of work</b><div class="mute">What people pick when they say what they worked on. It shows on timesheets and the Daily Report. One per line.</div>
+    ${r.orgs ? `<select id="wt-org" style="margin-top:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o || '(no organisation)')}</option>`).join('')}</select>` : `<div class="mute">${esc(r.org)}</div>`}
+    <textarea id="wt-list" rows="6" style="margin-top:8px">${esc(r.types.join('\n'))}</textarea>
+    <div class="row" style="margin-top:8px"><button class="btn sm" id="wt-save">Save types of work</button><button class="btn alt sm" id="wt-reset">Back to the usual list</button></div></div>`;
+  $('#wt-org')?.addEventListener('change', (e) => { wtOrg = e.target.value; drawWorkTypesCard(); });
+  const save = async (types) => { try { await api('/worktypes', { method: 'PUT', json: { types, ...(r.orgs ? { org: r.org } : {}) } }); toast('Types of work saved'); drawWorkTypesCard(); } catch (e) { toast(e.message); } };
+  $('#wt-save').onclick = () => save($('#wt-list').value.split('\n'));
+  $('#wt-reset').onclick = () => { if (confirm(`Go back to: ${r.defaults.join(', ')}?`)) save(r.defaults); };
+}
+
 async function renderMore() {
   const mem = (me.autonomy || 0) >= 1 ? await api('/agent/memory').catch(() => []) : [];
   const assistantCard = (me.autonomy || 0) >= 1 ? `<div class="card"><b>Assistant</b>
@@ -1484,14 +1547,15 @@ async function renderMore() {
   const tog = (id, on, label) => `<label class="switch go setrow"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span>${label}</span></label>`;
   $('#view').innerHTML = backBar('Settings') + `<div class="card"><div class="setname">${avatar(me)}<div><b style="font-size:19px">${esc(me.name)}</b><div class="mute">${esc(me.roleLabel || me.role)}${me.org ? ' · ' + esc(me.org) : ''}</div></div></div>
     ${tog('speak', speakOn(), 'Speak questions out loud')}
+    ${tog('alerts', false, 'Alert me when a chat message comes in')}<div class="mute" id="alerts-note" style="margin:-4px 0 6px"></div>
     <div class="setrow"><b>Voice</b><div class="vgrid">${Object.entries(VOICES).map(([k, v]) => `<button class="chip ${voiceKey() === k ? 'on' : ''}" data-voice="${k}">${v.label}</button>`).join('')}</div></div>
     ${tog('consent', me.speechConsent, 'Use recordings to help SaDina learn')}
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
       ${me.perms?.editPeople ? `<button class="btn alt" id="users">👥 Users</button>` : ''}
       <button class="btn alt" id="out">Sign out</button></div></div>
-  ${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
+  <div id="wt-card"></div>${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
   $('#ss-open')?.addEventListener('click', () => sheetStyleCard());
-  wireProblems();
+  wireProblems(); drawWorkTypesCard();
   // V0.20.1 (review 0.20): the admin's list of every group chat, with Delete
   const groupsCard = async () => { const box = $('#gc-box'); if (!box) return; let gs; try { gs = await api('/chat/groups-all'); } catch (e) { return toast(e.message); }
     box.innerHTML = gs.length ? gs.map(g => `<div class="item" style="cursor:default"><span><b>${esc(g.name)}</b><br><span class="mute">${g.members.length} people · ${g.messages} message${g.messages === 1 ? '' : 's'}</span><br><span class="mute">${esc(g.members.join(', '))}</span></span><button class="btn bad sm" data-gdel="${esc(g.id)}" data-gname="${esc(g.name)}">Delete</button></div>`).join('') : '<p class="mute">No group chats.</p>';
@@ -1504,6 +1568,7 @@ async function renderMore() {
   $('#out').onclick = signOut; $('#howto').onclick = () => showWelcome(2);
   $('#tovoice').onclick = () => toVoiceOnly(); $('#toboth')?.addEventListener('click', async () => { try { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } catch (e) { toast(e.message); } });
   $('#users')?.addEventListener('click', () => go('users'));
+  wireAlerts();
   $('#speak').onchange = (e) => { localStorage.setItem('sadina_speak13', e.target.checked ? '1' : '0'); if (e.target.checked) speak('I will read questions out loud.'); };
   $('#consent').onchange = async (e) => { try { await api('/me/consent', { method: 'POST', json: { speech: e.target.checked } }); me.speechConsent = e.target.checked; toast(e.target.checked ? 'On' : 'Off'); } catch (err) { toast(err.message); } };
   document.querySelectorAll('[data-forget]').forEach(b => b.onclick = async () => { await api(`/agent/memory/${b.dataset.forget}`, { method: 'DELETE' }); renderMore(); });
@@ -2022,10 +2087,9 @@ async function renderGeneral(r) {
       <span>Petty cash paid out</span><b>${money2(g.pettyOut)}</b><span>Company card / bank</span><b>${money2(g.company)}</b>
       <span>Owed to suppliers</span><b>${money2(g.owed)}</b><span>Still to reimburse (personal funds)</span><b class="${g.toReimburse > 0 ? 'neg' : ''}">${money2(g.toReimburse)}</b>
       <span>Staff hours (${g.staff} ${g.staff === 1 ? 'person' : 'people'})</span><b>${hmOf(g.hours)}</b><span>Comments</span><b>${g.comments}</b></div></div>
-    ${r.monthToDate ? `<div class="card glance"><b>Month to date</b> <span class="mute">${esc(dname(r.monthToDate.from))} to ${esc(dname(r.day))}</span><div class="ggrid">
-      <span>Spent (${r.monthToDate.count} payment${r.monthToDate.count === 1 ? '' : 's'})</span><b>${money2(r.monthToDate.spent)}</b><span>Approved</span><b class="pos">${money2(r.monthToDate.approved)}</b>
-      <span>Waiting for approval</span><b class="${r.monthToDate.waiting > 0 ? 'neg' : ''}">${money2(r.monthToDate.waiting)}</b><span>Paid back to staff</span><b>${money2(r.monthToDate.paidBack)}</b>
-      <span>Still to reimburse</span><b class="${r.monthToDate.toReimburse > 0 ? 'neg' : ''}">${money2(r.monthToDate.toReimburse)}</b><span>Petty cash paid out</span><b>${money2(r.monthToDate.pettyOut)}</b></div></div>` : ''}
+    ${r.atWork ? `<div class="card"><b>At work now</b> <span class="mute">${r.atWork.people.length ? `${r.atWork.people.length} ${r.atWork.people.length === 1 ? 'person' : 'people'} at work · ${hmOf(r.atWork.hoursToday)} worked so far today` : 'Nobody is at work right now'}</span>
+      ${r.atWork.people.map(p => `<div class="drow"><div><b>${esc(p.name)}</b>${p.role ? ` <span class="mute">${esc(p.role)}</span>` : ''}<div class="mute">On since ${esc(p.since)}${p.onBreak ? ' · <b>on a break</b>' : ''}</div></div><div class="dright"><b>${hmOf(p.hours)}</b><span class="mute">worked</span></div></div>`).join('')}</div>` : ''}
+    ${r.monthToDate ? `<div class="card glance"><div class="ggrid"><span><b>Spent month to date</b> <span class="mute">${esc(dname(r.monthToDate.from))} to ${esc(dname(r.day))}</span></span><b>${money2(r.monthToDate.spent)}</b></div></div>` : ''}
     ${r.sentIn?.length ? `<div class="card"><b>Sent in ${today ? 'today' : 'this day'}, dated another day</b><div class="mute">These count on the date on the receipt. If a date is wrong, open the receipt and fix it.</div>
       ${r.sentIn.map(p => `<div class="drow"><div><b>${money2(p.amount)}</b> ${esc(p.paidTo || p.what || '')}<div class="mute">${esc(dname(p.date))} · ${esc([p.methodLabel, p.stateLabel].filter(Boolean).join(' · '))}</div></div><button class="btn alt sm" data-gday="${esc(p.date)}">Open day</button></div>`).join('')}</div>` : ''}
     <div class="card"><b>Comments</b><div class="mute">From the team. Each shows who wrote it and when. Staff add theirs from Home.</div>
@@ -2369,10 +2433,10 @@ function showSetPin(after, upgrade = false) {
 }
 async function endSession() {
   if (me?.profile === 'voice') keepVoice(me.id, token());   // keep it, so a voice user can be switched back to with one tap
-  else { try { await api('/logout', { method: 'POST', json: {} }); } catch {} }
+  else { await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} }
   localStorage.removeItem('mpl_token'); drafts = []; questions = []; noteText = ''; rcptText = '';
 }
-async function signOut() { if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
+async function signOut() { if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
 async function switchUser() { await endSession(); closeSheet(); showLogin('Tap your name, or type your email, then your password.'); }
 // V0.12: tapping the sand dollar goes back one screen: a chat to the chat list, Rocks to Settings, any page to Home.
 // Unsaved receipts and notes are kept (they are still there when you come back).
@@ -2446,5 +2510,9 @@ async function boot() {
   document.querySelectorAll('#nav button').forEach(b => b.onclick = () => go(b.dataset.tab));
   go('home');
   if (!localStorage.getItem('sadina_welcomed_' + me.id)) showWelcome();
+  // V0.21.3: tapping a chat alert opens that chat (SaDina already open: a message from the service worker; closed: ?chat= in the address)
+  navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open-chat' && e.data.thread) openChatFrom(e.data.thread); });
+  const fromAlert = new URLSearchParams(location.search).get('chat'); if (fromAlert) { history.replaceState({}, '', '/'); openChatFrom(fromAlert); }
+  pushRefresh();
 }
 boot();

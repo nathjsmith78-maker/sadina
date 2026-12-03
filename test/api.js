@@ -1282,7 +1282,7 @@ try {
     const r = await call('POST', '/problems', { token: W.tok, form: fd }); assert.equal(r.status, 200);
     const empty = new FormData(); empty.append('text', '  '); assert.equal((await call('POST', '/problems', { token: W.tok, form: empty })).status, 400);
     const adm = (await call('GET', '/problems', { token: ceo })).body; const p = adm.problems.find(x => x.id === r.body.id);
-    assert.ok(adm.admin && adm.open >= 1); assert.equal(p.by, 'Wora Ker'); assert.equal(p.details.screen, 'Daily Report'); assert.equal(p.details.lastError, 'GET /daily: 500 boom'); assert.equal(p.photo, true); assert.match(p.details.version, /^0\.21\.2/);
+    assert.ok(adm.admin && adm.open >= 1); assert.equal(p.by, 'Wora Ker'); assert.equal(p.details.screen, 'Daily Report'); assert.equal(p.details.lastError, 'GET /daily: 500 boom'); assert.equal(p.photo, true); assert.match(p.details.version, /^0\.2\d\./, 'the version');
     const pic = await call('GET', `/problems/${p.id}/image`, { token: ceo }); assert.equal(pic.status, 200);
     assert.equal((await call('GET', `/problems/${p.id}/image`, { token: koto })).status, 404, 'not someone else');
     const mine = (await call('GET', '/problems', { token: W.tok })).body; assert.equal(mine.admin, false); assert.ok(mine.problems.every(x => !x.details)); assert.equal(mine.problems[0].status, 'open');
@@ -1294,6 +1294,63 @@ try {
     assert.equal((await call('GET', '/problems', { token: W.tok })).body.problems[0].statusLabel, 'Fixed');
     assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'problem-report'));
     assert.equal((await call('DELETE', `/problems/${p.id}`, { token: ceo })).status, 200); assert.equal((await call('GET', `/problems/${p.id}/image`, { token: ceo })).status, 404);
+  });
+  // ================= V0.21.3: types of work; phone alerts for chat =================
+  await t('V0.21.3: the type of work: picked, or read from what was said; managers add types; it shows on the Daily Report', async () => {
+    const wt = (await call('GET', '/worktypes', { token: W.tok })).body; assert.deepEqual(wt.types, ['Admin', 'Site visit', 'Meetings', 'Travel', 'Other']); assert.equal(wt.canEdit, false);
+    const a = (await call('POST', '/clock/note', { token: W.tok, json: { text: 'Checked the fence at the Nadi block', type: 'site visit' } })).body; assert.equal(a.type, 'Site visit');
+    assert.equal((await call('POST', '/clock/note', { token: W.tok, json: { text: 'Had a meeting with the council about the lease' } })).body.type, 'Meetings', 'read from what was said');
+    assert.equal((await call('POST', '/clock/note', { token: W.tok, json: { text: 'Drove to Lautoka for parts' } })).body.type, 'Travel');
+    assert.equal((await call('POST', '/clock/note', { token: W.tok, json: { text: 'Helped out', type: 'Surfing' } })).body.type, '', 'not on the list');
+    assert.equal((await call('PUT', '/worktypes', { token: W.tok, json: { types: ['X'] } })).status, 403, 'staff cannot change the list');
+    assert.equal((await call('PUT', '/worktypes', { token: koto, json: { types: ['X'] } })).body.org, (await call('GET', '/me', { token: koto })).body.user.org, 'another manager changes only their own organisation');
+    const put = await call('PUT', '/worktypes', { token: M.tok, json: { types: ['Admin', 'Site visit', 'Meetings', 'Travel', 'Training', 'Other', 'admin', ' '] } });
+    assert.equal(put.status, 200); assert.deepEqual(put.body.types, ['Admin', 'Site visit', 'Meetings', 'Travel', 'Training', 'Other'], 'tidied: no repeats, no blanks');
+    assert.equal((await call('PUT', '/worktypes', { token: M.tok, json: { types: [] } })).status, 400);
+    const tr = (await call('POST', '/clock/note', { token: W.tok, json: { text: 'First aid course', type: 'training' } })).body; assert.equal(tr.type, 'Training');
+    assert.equal((await call('POST', `/clock/note/${tr.id}/type`, { token: W.tok, json: { type: 'Admin' } })).body.type, 'Admin', 'changed afterwards');
+    assert.equal((await call('POST', `/clock/note/${tr.id}/type`, { token: M.tok, json: { type: 'Travel' } })).status, 404, 'my own note only');
+    assert.deepEqual((await call('GET', '/worktypes', { token: koto })).body.types, ['X']);
+    const g = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body, w = g.staff.find(p => p.name === 'Wora Ker');
+    assert.ok(w && /Site visit · /.test(w.work) && /Meetings · /.test(w.work), 'on the Daily Report');
+    await call('PUT', '/worktypes', { token: koto, json: { types: ['Admin', 'Site visit', 'Meetings', 'Travel', 'Other'] } });
+  });
+  await t('V0.21.3: chat alerts: turned on per phone; a message alerts the person it went to, never the sender; muted chats stay quiet', async () => {
+    const k = (await call('GET', '/push', { token: W.tok })).body; assert.ok(k.publicKey.length > 60); assert.equal(k.devices.length, 0);
+    const sub = (n) => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/test-' + n, keys: { p256dh: 'BKeyKeyKey' + n, auth: 'auth' + n } });
+    assert.equal((await call('POST', '/push/subscribe', { token: W.tok, json: { subscription: { endpoint: 'http://bad' } } })).status, 400);
+    assert.equal((await call('POST', '/push/subscribe', { token: W.tok, json: { subscription: sub('w'), device: 'iPhone (Safari)' } })).status, 200);
+    assert.equal((await call('POST', '/push/subscribe', { token: M.tok, json: { subscription: sub('m'), device: 'Android phone (Chrome)' } })).status, 200);
+    const last = async (tok) => (await call('GET', '/push', { token: tok })).body.devices[0]?.lastAlert || null;
+    const meM = (await call('GET', '/me', { token: M.tok })).body.user, meW = (await call('GET', '/me', { token: W.tok })).body.user;
+    assert.equal((await call('POST', `/chat/${meW.id}`, { token: M.tok, json: { text: 'Can you send me the site photos?' } })).status, 200);
+    const t1 = await last(W.tok); assert.ok(t1, 'Wora is alerted'); assert.equal(await last(M.tok), null, 'not the sender');
+    assert.equal((await call('POST', `/chat/${meM.id}/prefs`, { token: W.tok, json: { muted: true } })).status, 200);
+    await new Promise(r => setTimeout(r, 15)); await call('POST', `/chat/${meW.id}`, { token: M.tok, json: { text: 'Muted one' } });
+    assert.equal(await last(W.tok), t1, 'a muted chat stays quiet');
+    await call('POST', `/chat/${meM.id}/prefs`, { token: W.tok, json: { muted: false } });
+    await new Promise(r => setTimeout(r, 15)); await call('POST', '/chat/team', { token: M.tok, json: { text: 'Team: staff meeting at 3' } });
+    assert.ok((await last(W.tok)) > t1, 'the team group alerts too');
+    await call('POST', `/chat/${meM.id}`, { token: W.tok, json: { text: 'Sending now' } }); assert.ok(await last(M.tok), 'and back the other way');
+    assert.equal((await call('POST', '/push/test', { token: W.tok, json: {} })).status, 200);
+    assert.equal((await call('POST', '/push/test', { token: koto, json: {} })).status, 400, 'not turned on');
+    // the same phone, someone else signs in: it moves to them
+    assert.equal((await call('POST', '/push/subscribe', { token: M.tok, json: { subscription: sub('w') } })).status, 200);
+    assert.equal((await call('GET', '/push', { token: W.tok })).body.devices.length, 0); assert.equal((await call('GET', '/push', { token: M.tok })).body.devices.length, 2);
+    for (const n of ['w', 'm']) await call('POST', '/push/unsubscribe', { token: M.tok, json: { endpoint: sub(n).endpoint } });
+    assert.equal((await call('GET', '/push', { token: M.tok })).body.devices.length, 0, 'turned off');
+    assert.ok((await call('GET', '/audit', { token: ceo })).body.records.some(x => x.action === 'push-on'));
+  });
+  await t('V0.21.3: the Daily Report says who is at work now and how long they have worked; month to date is the spend only', async () => {
+    await call('POST', '/clock', { token: W.tok, json: { kind: 'in' } });
+    const g = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body, w = g.atWork.people.find(p => p.name === 'Wora Ker');
+    assert.ok(w && /^\d{2}:\d{2}$/.test(w.since), 'Wora is at work, with the time she started'); assert.equal(typeof g.atWork.hoursToday, 'number');
+    assert.ok(typeof g.monthToDate.spent === 'number');
+    const pdf = Buffer.from((await call('GET', `/daily/export?day=${today}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.ok(pdf.includes('At work now'), 'on the PDF');
+    await call('POST', '/clock', { token: W.tok, json: { kind: 'out' } });
+    assert.ok(!(await call('GET', `/daily?day=${today}`, { token: M.tok })).body.atWork.people.some(p => p.name === 'Wora Ker'), 'gone once she finishes');
+    const d = new Date(today + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - 1);
+    assert.equal((await call('GET', `/daily?day=${d.toISOString().slice(0, 10)}`, { token: M.tok })).body.atWork, null, 'only on today\'s report');
   });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);
