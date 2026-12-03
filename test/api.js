@@ -1143,8 +1143,8 @@ try {
   });
   // ================= V0.21: two kinds of daily report =================
   await t('V0.21: Matanataki is on the General Daily Report, Koto\'s cafe keeps the Hospitality one', async () => {
-    const k = (await call('GET', `/daily?day=${today}`, { token: koto })).body; assert.equal(k.type, 'hospitality'); assert.equal(k.title, 'Hospitality Daily Report'); assert.ok(k.totalTakings > 0, 'unchanged');
-    const g = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body; assert.equal(g.type, 'general'); assert.equal(g.title, 'General Daily Report');
+    const k = (await call('GET', `/daily?day=${today}`, { token: koto })).body; assert.equal(k.type, 'hospitality'); assert.equal(k.title, 'Daily Report'); assert.ok(k.totalTakings > 0, 'unchanged');
+    const g = (await call('GET', `/daily?day=${today}`, { token: M.tok })).body; assert.equal(g.type, 'general'); assert.equal(g.title, 'Daily Report');
     assert.ok(!('totalTakings' in g) && !JSON.stringify(g.glance).includes('vat'), 'no takings, no VAT');
     assert.equal((await call('GET', '/me', { token: W.tok })).body.dailyType, 'general'); assert.equal((await call('GET', '/me', { token: koto })).body.dailyType, 'hospitality');
     assert.equal((await call('GET', '/daily/strip', { token: M.tok })).body.type, 'general');
@@ -1193,7 +1193,7 @@ try {
   await t('V0.21: the General report downloads as Excel and PDF; only C-suite or the admin switches the kind of report', async () => {
     const x = await call('GET', `/daily/export?day=${today}`, { token: M.tok }); assert.equal(x.status, 200); assert.ok(Buffer.from(x.body).includes(Buffer.from('xl/worksheets/sheet4.xml')), 'front page, staff, payments, comments');
     const pdf = Buffer.from((await call('GET', `/daily/export?day=${today}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.match(pdf, /^%PDF/);
-    for (const w of ['General Daily Report', '(Who worked)', '(Payments made \\(FJ$\\))', '(Reimburse personal funds)', '(Outstanding)', '(Comments)']) assert.ok(pdf.includes(w), w);
+    for (const w of ['Daily Report', '(Who worked)', '(Payments made \\(FJ$\\))', '(Reimburse personal funds)', '(Outstanding)', '(Comments)']) assert.ok(pdf.includes(w), w);
     assert.ok(!pdf.includes('(Daily sales)'), 'not the hospitality page');
     assert.equal((await call('PUT', '/daily/setup', { token: M.tok, json: { reportType: 'hospitality' } })).status, 403, 'a manager cannot switch');
     assert.equal((await call('PUT', '/daily/setup', { token: M.tok, json: { cafeName: 'Matanataki Pte Ltd', managerName: 'Mana Ger' } })).status, 200, 'but can fill in the rest');
@@ -1203,6 +1203,7 @@ try {
     assert.equal((await call('GET', '/daily', { token: M.tok })).body.type, 'hospitality');
     assert.equal((await call('PUT', '/daily/setup', { token: C.tok, json: { reportType: 'general' } })).status, 200);
     assert.equal((await call('GET', '/daily', { token: M.tok })).body.type, 'general', 'nothing lost going back');
+    const ss = (await call('GET', '/sheets/style', { token: C.tok })).body; assert.equal(ss.reportType, 'general', 'Settings shows the type'); assert.equal(ss.reportTypes.length, 2);
   });
   await t('V0.21: the General Monthly Report: manager, C-suite or admin; totals, reimbursements, petty cash, staff hours; Excel and PDF', async () => {
     const month = today.slice(0, 7);
@@ -1214,7 +1215,7 @@ try {
     assert.equal(Math.round(Object.values(m.totals.byMethod).reduce((a, b) => a + b, 0) * 100) / 100, m.totals.total, 'the methods add up to the total');
     assert.equal((await call('GET', `/daily/month?month=${month}&org=${encodeURIComponent('Matanataki Pte Ltd')}`, { token: ceo })).status, 200, 'the admin');
     const x = await call('GET', `/daily/month/export?month=${month}`, { token: M.tok }); assert.equal(x.status, 200); assert.ok(Buffer.from(x.body).includes(Buffer.from('xl/worksheets/sheet7.xml')));
-    const pdf = Buffer.from((await call('GET', `/daily/month/export?month=${month}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.ok(pdf.includes('General Monthly Report')); assert.ok(pdf.includes('(How it was paid (FJ$))') || pdf.includes('(How it was paid \\(FJ$\\))'));
+    const pdf = Buffer.from((await call('GET', `/daily/month/export?month=${month}&format=pdf`, { token: M.tok })).body).toString('latin1'); assert.ok(pdf.includes('Monthly Report')); assert.ok(pdf.includes('(How it was paid (FJ$))') || pdf.includes('(How it was paid \\(FJ$\\))'));
     assert.equal((await call('GET', '/daily/month?month=2099-01', { token: M.tok })).body.totals.total, 0, 'a month not started yet is empty');
   });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {

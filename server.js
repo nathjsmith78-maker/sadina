@@ -1862,7 +1862,7 @@ const canStyle = (req, org) => isAdmin(req.user) || (req.user.role === 'ceo' && 
 app.get('/api/sheets/style', wrap(async (req, res) => {
   const org = isAdmin(req.user) ? String(req.query.org ?? req.user.org ?? '') : req.user.org || '';
   if (!canStyle(req, org)) throw bad(403, 'C-suite or the admin sets up the spreadsheets.');
-  res.json({ org, orgs: isAdmin(req.user) ? db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND active=1 ORDER BY org", req.ws).map(r => r.org) : undefined, style: sheetStyle(req.ws, org), themes: Object.entries(SHEET_THEMES).map(([k, t]) => ({ key: k, ...t })), columns: SHEET_COLUMNS, dailyParts: DAILY_PARTS.map(([key, label]) => ({ key, label })) });
+  res.json({ org, orgs: isAdmin(req.user) ? db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND active=1 ORDER BY org", req.ws).map(r => r.org) : undefined, style: sheetStyle(req.ws, org), reportType: dailyType(req.ws, org), reportTypes: REPORT_TYPES, themes: Object.entries(SHEET_THEMES).map(([k, t]) => ({ key: k, ...t })), columns: SHEET_COLUMNS, dailyParts: DAILY_PARTS.map(([key, label]) => ({ key, label })) });
 }));
 app.put('/api/sheets/style', wrap(async (req, res) => {
   const org = isAdmin(req.user) ? String(req.body.org ?? req.user.org ?? '') : req.user.org || '';
@@ -2049,12 +2049,12 @@ app.delete('/api/daily/comment/:id', wrap(async (req, res) => {
 // The General Monthly Report: the manager, C-suite or the admin.
 app.get('/api/daily/month', wrap(async (req, res) => {
   if (!canMonthly(req.user)) throw bad(403, 'The manager makes the monthly report.');
-  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General Daily Report.');
+  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General type of daily report (Settings).');
   res.json({ ...generalMonth(req.ws, org, monthOf(req.query.month)), today: todayStr() });
 }));
 app.get('/api/daily/month/export', wrap(async (req, res) => {
   if (!canMonthly(req.user)) throw bad(403, 'The manager makes the monthly report.');
-  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General Daily Report.');
+  const org = dOrg(req); if (dailyType(req.ws, org) !== 'general') throw bad(400, 'The monthly report is for organisations on the General type of daily report (Settings).');
   const m = generalMonth(req.ws, org, monthOf(req.query.month)), g = m.glance, name = m.setup.cafeName || org || 'SaDina';
   res.locals.sheetOrg = org; db.audit(req.ws, 'export-general-month', org, { month: m.month }, req.user.name);
   const monthName = new Date(m.month + '-01T12:00:00Z').toLocaleDateString('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' });
@@ -2076,7 +2076,7 @@ app.get('/api/daily/month/export', wrap(async (req, res) => {
     { name: 'Categories', columns: [C('Category', 28), C('Payments', 10, 'int'), C('Amount (FJ$)', 13, 'money')], rows: m.byCategory.map(c => [c.category, c.count, c.amount]), total: ['Payments', 'Amount (FJ$)'] },
     { name: 'Suppliers', columns: [C('Paid to', 28), C('Payments', 10, 'int'), C('Amount (FJ$)', 13, 'money')], rows: m.bySupplier.map(c => [c.name, c.count, c.amount]), total: ['Payments', 'Amount (FJ$)'] },
     { name: 'Comments', columns: [C('Date', 16, 'date'), C('Time', 8), C('Who', 20), C('Comment', 60)], rows: m.comments.map(c => [c.day, localTime(c.at), c.by, c.text]) }];
-  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} General Monthly Report ${m.month}.xlsx`, { title: `${name}: General Monthly Report`, subtitle: `${monthName} · made ${todayStr()} by ${req.user.name}`, sheets }, fmtOf(req));
+  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} Monthly Report ${m.month}.xlsx`, { title: `${name}: Monthly Report`, subtitle: `${monthName} · made ${todayStr()} by ${req.user.name}`, sheets }, fmtOf(req));
 }));
 // The General Daily Report as a spreadsheet or PDF.
 const localTime = (iso) => { try { return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: process.env.TZ || 'Pacific/Fiji' }); } catch { return ''; } };
@@ -2101,17 +2101,17 @@ async function generalExport(req, res) {
       rows: r.payments.map(p => [p.paidTo, p.what, p.category, p.methodLabel, p.receiptNo, p.amount, p.currency, p.stateLabel || (p.source === 'manual' ? `Added by ${p.by}` : ''), p.source === 'receipt' ? (p.receiptId ? 'Yes' : 'No') : '', p.notes]), total: ['Amount'] },
     { name: 'Comments', columns: [C('Time', 8), C('Who', 22), C('Comment', 70)], rows: r.comments.map(c => [localTime(c.at), c.by, c.text]) }];
   db.audit(req.ws, 'export-general-day', org, { day }, req.user.name);
-  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} General Daily Report ${day}.xlsx`, { title: `${name}: General Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
+  await sendSheets(res, `${name.replace(/[^\w -]/g, '')} Daily Report ${day}.xlsx`, { title: `${name}: Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
 }
 app.get('/api/daily', auth.require('review'), (req, res) => {
   const org = dOrg(req), day = dDay(req.query.day), type = dailyType(req.ws, org);
-  res.json({ ...(type === 'general' ? generalReport(req.ws, org, day) : { type: 'hospitality', title: 'Hospitality Daily Report', ...dailyReport(req.ws, org, day) }), today: todayStr(), reportTypes: REPORT_TYPES, canSetType: canStyle(req, org), canMonthly: canMonthly(req.user), orgs: isAdmin(req.user) ? [...new Set(db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND org<>''", req.ws).map(r => r.org))].sort() : null,
+  res.json({ ...(type === 'general' ? generalReport(req.ws, org, day) : { type: 'hospitality', title: 'Daily Report', ...dailyReport(req.ws, org, day) }), today: todayStr(), reportTypes: REPORT_TYPES, canSetType: canStyle(req, org), canMonthly: canMonthly(req.user), orgs: isAdmin(req.user) ? [...new Set(db.all("SELECT DISTINCT org FROM users WHERE workspace_id=? AND org<>''", req.ws).map(r => r.org))].sort() : null,
     setupFull: dailySetup(req.ws, org), payMethods: PAY_METHODS });
 });
 app.put('/api/daily/setup', auth.require('review'), wrap(async (req, res) => {
   const org = dOrg(req), S = db.getSettings(req.ws); let next;
   // V0.21: Hospitality or General. Only C-suite of that organisation or the admin changes it.
-  if (req.body?.reportType !== undefined && req.body.reportType !== dailyType(req.ws, org) && !canStyle(req, org)) throw bad(403, 'C-suite or the admin chooses the kind of daily report.');
+  if (req.body?.reportType !== undefined && req.body.reportType !== dailyType(req.ws, org) && !canStyle(req, org)) throw bad(403, 'C-suite or the admin chooses the type of daily report.');
   try { next = cleanSetup(req.body || {}, dailySetup(req.ws, org)); } catch (e) { throw bad(400, e.message); }
   if (next.reportType === undefined) next.reportType = dailyType(req.ws, org);   // V0.21: keep today's choice once anything is saved
   db.setSettings(req.ws, { ...S, dailyByOrg: { ...(S.dailyByOrg || {}), [org]: next } }); db.audit(req.ws, 'daily-setup', org, Object.keys(req.body || {}), req.user.name);
@@ -2121,7 +2121,7 @@ app.put('/api/daily/setup', auth.require('review'), wrap(async (req, res) => {
 app.post('/api/daily/log', auth.require('review'), wrap(async (req, res) => {
   const org = dOrg(req), day = dDay(req.body.day), kind = String(req.body.kind || '');
   if (!LOG_KINDS.includes(kind) && kind !== 'payment') throw bad(400, 'Unknown kind');
-  if (kind === 'payment' && dailyType(req.ws, org) !== 'general') throw bad(400, 'Payments are added on the General Daily Report. Use Costs here.');
+  if (kind === 'payment' && dailyType(req.ws, org) !== 'general') throw bad(400, 'Payments are for the General type of daily report. Use Costs here.');
   if (day > todayStr()) throw bad(400, 'That day has not happened yet.');
   let data; try { data = kind === 'payment' ? cleanGeneralLog(kind, req.body.data || {}) : cleanLog(kind, req.body.data || {}); } catch (e) { throw bad(400, e.message); }
   const at = new Date().toISOString(), had = kind === 'cashup' ? logRows(req.ws, org, day, day, 'cashup').pop() : null;
@@ -2207,7 +2207,7 @@ app.get('/api/daily/export', auth.require('review'), wrap(async (req, res) => {
     { name: 'Accidents', columns: [C('Time', 8), C('Person', 18), C('Staff / guest', 12), C('Where', 18), C('What happened', 40), C('First aid?', 9), C('Action taken / who was told', 32)], rows: r.accidents.map(a => [a.time, a.person, a.who, a.where, a.what, a.firstAid, a.action]) },
   ];
   const longDay = new Date(day + 'T12:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
-  await sendSheets(res, `${(r.setup.cafeName || org || 'SaDina').replace(/[^\w -]/g, '')} Hospitality Daily Report ${day}.xlsx`, { title: `${r.setup.cafeName || org || 'SaDina'}: Hospitality Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
+  await sendSheets(res, `${(r.setup.cafeName || org || 'SaDina').replace(/[^\w -]/g, '')} Daily Report ${day}.xlsx`, { title: `${r.setup.cafeName || org || 'SaDina'}: Daily Report`, subtitle: `${longDay}${r.setup.managerName ? ' · Manager ' + r.setup.managerName : ''}${r.signoffs.length ? ' · signed by ' + r.signoffs.map(x => x.by).join(', ') : ' · not signed yet'}`, sheets }, fmtOf(req));
 }));
 // VAT so far: today, this week and month to date, from the takings on the daily reports and the VAT on receipts.
 app.get('/api/vat/sofar', auth.require('review'), (req, res) => {

@@ -35,9 +35,9 @@ Needs Node 22.13+ and Python 3 with `openpyxl` (export) and `pillow` (the compan
 6. The CEO signs off the month. Everything is in a tamper-evident audit log.
 
 ## Daily reports (V0.21)
-Each organisation uses one of two daily reports, chosen in the report's **Setup** by C-suite or the admin:
-- **Hospitality Daily Report** (cafes and restaurants, e.g. Koto's co-op restaurant): sales and the cash check, kitchen, costs, complaints, accidents, VAT so far. Unchanged from V0.15–V0.20.
-- **General Daily Report** (Matanataki Pte Ltd and other offices): who worked and when, every payment made and how it was paid (petty cash, personal funds to reimburse, company card or bank, owed to a supplier), what is owed back to whom, petty cash, what is outstanding, and comments from the staff with their names. No VAT. Receipts log into it by themselves. Staff add comments from Home ("Today's report"). The **General Monthly Report** adds up the month; the manager, C-suite or the admin makes it.
+Each organisation uses one of two types of **Daily Report**, chosen in **Settings > Daily report and spreadsheets** (or the report's Setup) by C-suite or the admin:
+- **Hospitality** (cafes and restaurants, e.g. Koto's co-op restaurant): sales and the cash check, kitchen, costs, complaints, accidents, VAT so far. Unchanged from V0.15–V0.20.
+- **General** (Matanataki Pte Ltd and other offices): who worked and when, every payment made and how it was paid (petty cash, personal funds to reimburse, company card or bank, owed to a supplier), what is owed back to whom, petty cash, what is outstanding, and comments from the staff with their names. No VAT. Receipts log into it by themselves. Staff add comments from Home ("Today's report"). The **Monthly Report** adds up the month; the manager, C-suite or the admin makes it.
 
 ## The assistant (agent-ready foundation, off by default)
 Today's capture is a fixed workflow. The assistant layer adds a model that can decide what to look up or ask next, inside hard limits. Every person starts at **level 0 (off)**; an administrator sets it per person in **More > People**.

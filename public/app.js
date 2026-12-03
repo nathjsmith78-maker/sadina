@@ -188,8 +188,8 @@ async function renderHome() {
     ${tile('notes', noteCoin(), 'Notes', me.notes?.open ? `${me.notes.open} to do` : '', 0)}
     ${tile('time', clockCoin(), 'Schedule &amp; timesheets', esc(t), 0)}
     ${tile('receipts', receiptCoin(), 'Receipts', '', waiting('receipts'))}
-    ${mgr && strip?.type === 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'General daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
-    ${mgr && strip?.type !== 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Hospitality daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
+    ${mgr && strip?.type === 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
+    ${mgr && strip?.type !== 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
     ${!mgr && me.dailyType === 'general' ? tile('daily', reportCoin(), 'Today\'s report', 'Add a comment for the manager', 0) : ''}</div>`;
   setChatBadge(chat?.unread || 0);
   $('#home-tovoice')?.addEventListener('click', toVoiceOnly);
@@ -1386,18 +1386,24 @@ function rolesCard(roles) {   // V0.12: roles and what each one can do. V0.14: m
 async function sheetStyleCard(org) {
   let r; try { r = await api('/sheets/style' + (org != null ? '?org=' + encodeURIComponent(org) : '')); } catch (e) { return toast(e.message); }
   const st = r.style, pick = { theme: st.theme, hide: { Timesheet: [...st.hide.Timesheet], Schedule: [...st.hide.Schedule] }, daily: [...st.daily] };
+  let rtype = r.reportType;   // V0.21: Hospitality or General
   const draw = () => {
     $('#ss-box').innerHTML = `${r.orgs ? `<label>Organisation</label><select id="ss-org">${r.orgs.map(o => `<option value="${esc(o)}" ${o === r.org ? 'selected' : ''}>${esc(o || 'No organisation')}</option>`).join('')}</select>` : ''}
+      <label>Type of daily report</label><select id="ss-rtype">${(r.reportTypes || []).map(([k, l]) => `<option value="${k}" ${k === rtype ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      <div class="mute">Hospitality: sales, cash check, kitchen, VAT. General: payments, reimbursements, petty cash, staff hours and comments, plus a monthly report. Nothing saved is lost when you switch.</div>
       <label>Colours</label><div class="sswatch">${r.themes.map(t => `<button class="${pick.theme === t.key ? 'on' : ''}" data-th="${t.key}" title="${esc(t.name)}"><i style="background:#${t.band}"></i><i style="background:#${t.head}"></i><span>${esc(t.name)}</span></button>`).join('')}</div>
       ${['Timesheet', 'Schedule'].map(n => `<label>${n} columns <span class="mute">(tap to leave one out)</span></label><div class="chips sscols">${r.columns[n].map(c => `<button class="chip ${pick.hide[n].includes(c) ? 'off' : 'on'}" data-col="${n}" data-c="${esc(c)}">${pick.hide[n].includes(c) ? '' : '✓ '}${esc(c)}</button>`).join('')}</div>`).join('')}
       <label>Daily report front page</label><div class="chips sscols">${r.dailyParts.map(d => `<button class="chip ${pick.daily.includes(d.key) ? 'off' : 'on'}" data-dp="${d.key}">${pick.daily.includes(d.key) ? '' : '✓ '}${esc(d.label)}</button>`).join('')}</div>
       <div class="mute" style="margin-top:6px">Name and Date always show.${st.updatedBy ? ` Last changed by ${esc(st.updatedBy)}.` : ''}</div>
       <button class="btn" id="ss-save" style="width:100%;margin-top:10px">Save for ${esc(r.org || 'No organisation')}</button>`;
     $('#ss-org')?.addEventListener('change', (e) => sheetStyleCard(e.target.value));
+    $('#ss-rtype').onchange = (e) => { rtype = e.target.value; };
     document.querySelectorAll('[data-th]').forEach(b => b.onclick = () => { pick.theme = b.dataset.th; draw(); });
     document.querySelectorAll('[data-col]').forEach(b => b.onclick = () => { const l = pick.hide[b.dataset.col], c = b.dataset.c; pick.hide[b.dataset.col] = l.includes(c) ? l.filter(x => x !== c) : [...l, c]; draw(); });
     document.querySelectorAll('[data-dp]').forEach(b => b.onclick = () => { const k = b.dataset.dp; pick.daily = pick.daily.includes(k) ? pick.daily.filter(x => x !== k) : [...pick.daily, k]; draw(); });
-    $('#ss-save').onclick = async () => { try { await api('/sheets/style', { method: 'PUT', json: { org: r.org, ...pick } }); toast(`✓ Saved. ${r.org || 'Their'} downloads use it now.`); } catch (e) { toast(e.message); } };
+    $('#ss-save').onclick = async () => { try { await api('/sheets/style', { method: 'PUT', json: { org: r.org, ...pick } });
+      if (rtype !== r.reportType) { await api('/daily/setup?org=' + encodeURIComponent(r.org), { method: 'PUT', json: { org: r.org, reportType: rtype } }); r.reportType = rtype; if ((r.org || '') === (me.org || '')) me.dailyType = rtype; }
+      toast(`✓ Saved. ${r.org || 'Their'} downloads use it now.`); } catch (e) { toast(e.message); } };
   };
   draw();
 }
@@ -1423,7 +1429,7 @@ async function renderMore() {
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
       ${me.perms?.editPeople ? `<button class="btn alt" id="users">👥 Users</button>` : ''}
       <button class="btn alt" id="out">Sign out</button></div></div>
-  ${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Spreadsheets</b><div class="mute">Colours, columns and the daily report's parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the spreadsheets</button></div></div>` : ''}`;
+  ${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
   $('#ss-open')?.addEventListener('click', () => sheetStyleCard());
   // V0.20.1 (review 0.20): the admin's list of every group chat, with Delete
   const groupsCard = async () => { const box = $('#gc-box'); if (!box) return; let gs; try { gs = await api('/chat/groups-all'); } catch (e) { return toast(e.message); }
@@ -1769,7 +1775,7 @@ async function renderDaily() {
   const opt = (list, cur) => list.map(x => `<option ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
   const del = (id) => `<button class="xbtn" data-dl="${esc(id)}" aria-label="Remove">✕</button>`;
   const cu = r.cash ? r.takings : null;
-  $('#view').innerHTML = backBar('Hospitality Daily Report') + `
+  $('#view').innerHTML = backBar('Daily Report') + `
     ${r.orgs ? `<select id="d-org" style="margin-bottom:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : ''}
     <div class="dnav"><button class="btn alt sm" id="d-prev" aria-label="Day before">‹</button><input type="date" id="d-day" value="${esc(r.day)}" max="${esc(r.today)}"><button class="btn alt sm" id="d-next" aria-label="Day after" ${today ? 'disabled' : ''}>›</button>${today ? '' : '<button class="btn alt sm" id="d-today">Today</button>'}</div>
     <div class="mute" style="margin:0 2px 8px">${esc(S.cafeName || r.org)}${S.managerName ? ` · ${esc(S.managerName)}${S.managerTitle ? ', ' + esc(S.managerTitle) : ''}` : ''}${r.opened ? ` · open ${esc(r.opened)}–${esc(r.closed || '…')}` : ''}${r.weather ? ` · ${esc(r.weather)}` : ''}</div>
@@ -1908,12 +1914,12 @@ const atTime = (iso) => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-dig
 // Setup: which kind of daily report this organisation uses (C-suite of that organisation or the admin)
 function reportTypeBox(r) {
   const cur = r.type === 'general' ? 'general' : 'hospitality';
-  return `<div style="margin-top:12px"><label>Kind of daily report</label>${r.canSetType ? `<select id="s-type">${(r.reportTypes || []).map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
-    <div class="mute">Hospitality: sales, cash check, kitchen, VAT (cafes and restaurants). General: payments, reimbursements, petty cash, staff hours and comments, plus a monthly report.</div>` : `<div class="mute">${cur === 'general' ? 'General Daily Report' : 'Hospitality Daily Report'}. C-suite or the admin can change this.</div>`}</div>`;
+  return `<div style="margin-top:12px"><label>Type of daily report</label>${r.canSetType ? `<select id="s-type">${(r.reportTypes || []).map(([k, l]) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>
+    <div class="mute">Hospitality: sales, cash check, kitchen, VAT (cafes and restaurants). General: payments, reimbursements, petty cash, staff hours and comments, plus a monthly report.</div>` : `<div class="mute">${cur === 'general' ? 'General' : 'Hospitality'}. C-suite or the admin can change this here or in Settings.</div>`}</div>`;
 }
 function wireReportType(r) {
   $('#s-type')?.addEventListener('change', async (e) => {
-    const v = e.target.value; if (!confirm(`Switch ${r.org || 'this organisation'} to the ${v === 'general' ? 'General' : 'Hospitality'} Daily Report? Nothing already saved is lost.`)) { e.target.value = r.type === 'general' ? 'general' : 'hospitality'; return; }
+    const v = e.target.value; if (!confirm(`Switch ${r.org || 'this organisation'} to the ${v === 'general' ? 'General' : 'Hospitality'} daily report? Nothing already saved is lost.`)) { e.target.value = r.type === 'general' ? 'general' : 'hospitality'; return; }
     try { await api('/daily/setup' + (r.orgs ? '?org=' + encodeURIComponent(r.org) : ''), { method: 'PUT', json: { reportType: v } }); toast('Switched'); renderDaily(); } catch (err) { toast(err.message); }
   });
 }
@@ -1944,7 +1950,7 @@ async function renderGeneral(r) {
   const shift = (n) => { const d = new Date(r.day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
   const opt = (list, cur) => list.map(x => `<option ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
   const label = Object.fromEntries(r.paidBy);
-  $('#view').innerHTML = backBar('General Daily Report') + `
+  $('#view').innerHTML = backBar('Daily Report') + `
     ${r.orgs ? `<select id="d-org" style="margin-bottom:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : ''}
     <div class="dnav"><button class="btn alt sm" id="d-prev" aria-label="Day before">‹</button><input type="date" id="d-day" value="${esc(r.day)}" max="${esc(r.today)}"><button class="btn alt sm" id="d-next" aria-label="Day after" ${today ? 'disabled' : ''}>›</button>${today ? '' : '<button class="btn alt sm" id="d-today">Today</button>'}</div>
     <div class="mute" style="margin:0 2px 8px">${esc(r.setup.companyName || r.org)}${r.setup.managerName ? ` · ${esc(r.setup.managerName)}${r.setup.managerTitle ? ', ' + esc(r.setup.managerTitle) : ''}` : ''}</div>
@@ -1980,7 +1986,7 @@ async function renderGeneral(r) {
     <div class="card"><b>Sign-off</b>${r.signoffs.map(x => `<div>✓ <b>${esc(x.role)}</b> ${esc(x.by)} <span class="mute">${esc(new Date(x.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}</span></div>`).join('') || '<div class="mute">Not signed yet.</div>'}
       ${r.signoffs.length < 2 && !r.signoffs.some(x => x.by === me.name) ? `<button class="btn sm" id="d-sign" style="margin-top:6px">✍ Sign as ${r.signoffs.length ? 'reviewed' : 'prepared'} by ${esc(me.name.split(' ')[0])}</button>` : ''}</div>
     <div class="row" style="margin:4px 0 10px"><button class="btn alt" id="d-xlsx" style="flex:1">⬇ Excel</button><button class="btn alt" id="d-pdf" style="flex:1">⬇ PDF</button></div>
-    ${r.canMonthly ? `<button class="btn" id="g-month" style="width:100%;margin-bottom:10px">📅 General Monthly Report</button>` : ''}
+    ${r.canMonthly ? `<button class="btn" id="g-month" style="width:100%;margin-bottom:10px">📅 Monthly Report</button>` : ''}
     <details class="card dsec"><summary>⚙ Setup</summary>
       <div class="dform two"><label>Company name<input id="s-cafe" value="${esc(S.cafeName)}"></label><label>Manager name<input id="s-mgr" value="${esc(S.managerName)}"></label><label>Manager title<input id="s-title" value="${esc(S.managerTitle)}"></label></div>
       <button class="btn sm" id="s-save" style="margin-top:8px">Save setup</button>${reportTypeBox(r)}</details>`;
@@ -2010,7 +2016,7 @@ async function renderGeneralMonth() {
   if (tab !== 'gmonth') return;
   gMonth = m.month; const g = m.glance, label = Object.fromEntries([['petty', 'Petty cash'], ['personal', 'Personal funds (to reimburse)'], ['company', 'Company card / bank'], ['owed', 'Owed to supplier (on credit)'], ['other', 'Other']]);
   const thisMonth = m.today.slice(0, 7);
-  $('#view').innerHTML = backBar('General Monthly Report') + `<div class="mute" style="margin:-4px 2px 8px">${esc(m.setup?.cafeName || m.org || '')}</div>
+  $('#view').innerHTML = backBar('Monthly Report') + `<div class="mute" style="margin:-4px 2px 8px">${esc(m.setup?.cafeName || m.org || '')}</div>
     <div class="dnav"><input type="month" id="gm-month" value="${esc(m.month)}" max="${esc(thisMonth)}"><button class="btn alt sm" id="gm-back">‹ Daily report</button></div>
     <div class="card glance"><b>Month at a glance</b><div class="ggrid">
       <span>Total expenditure (${g.payments} payments)</span><b>${money2(g.spent)}</b><span>Reimbursed (paid back)</span><b>${money2(g.reimbursedPaid)}</b>
