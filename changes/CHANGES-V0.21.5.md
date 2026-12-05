@@ -3,6 +3,7 @@
 ## Copy your own shifts, like a manager does for staff
 On **Schedule & timesheets → Schedule**, Week view:
 - **⧉ Copy** under each day that has a shift. Tap it, tap the days to copy to (the next 7 days are shown), then **Copy to N days**.
+- **The pencil on one of your shifts** (Change this shift) also has **Copy [day] to** at the bottom, the same as on a staff member's page.
 - **Copy this week to** under the week: Next week, Next 2, 4 or 8 weeks. Shifts already on those days are replaced, so copying twice doesn't double up.
 - Your copied shifts **wait for your manager to confirm them**, the same as shifts you add yourself. Your manager is told. C-suite and the admin don't wait.
 

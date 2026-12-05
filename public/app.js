@@ -638,7 +638,9 @@ function timeEditor() {
     ${t.plan ? '' : `<div class="row"><div><label>${hours ? 'Started' : 'Start'}</label><input id="te-start" type="time" value="${esc(t.start || '08:00')}"></div><div><label>${hours ? 'Finished' : 'End'}</label><input id="te-end" type="time" value="${esc(t.end || '16:00')}"></div></div>`}
     ${hours ? `<label>Why? (for your manager)</label><input id="te-note" value="${esc(t.note || '')}" placeholder="Forgot to clock out">` : ''}
     <div class="row" style="margin-top:10px"><button class="btn" id="te-save">${hours ? (selfFix() ? 'Save my hours' : 'Send to my manager') : t.plan ? `Save ${t.plan.filter(x => !x.off).length} to the schedule` : t.days ? `Save ${t.days.length - (t.off?.length || 0)} shifts` : 'Save shift'}</button><button class="btn alt" id="te-cancel">Cancel</button></div>
-</div>`;
+    ${!hours && t.id && t.date ? `<div class="copyday"><b>Copy ${esc(dname(t.date))} to</b><div class="chips">${[...Array(7)].map((_, i) => { const d = isoAdd(t.date, i + 1); return `<button class="chip" data-mycpd="${d}">${esc(new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }))}</button>`; }).join('')}</div>
+      <button class="btn alt sm" data-mycpgo disabled>Copy</button>${can.review() && ['ceo', 'admin'].includes(me.role) ? '' : '<div class="mute">Your manager confirms the copied shifts.</div>'}</div>` : ''}
+</div>`;   // V0.21.5: copy this day from the pencil too, as on a staff member's page
 }
 const selfFix = () => me.perms?.overrideClock && ['ceo', 'admin'].includes(me.role);   // the admin and C-suite can change their own times; a manager asks someone else
 let myCopyDay = null;   // V0.21.4: the day of your own Schedule being copied
@@ -647,7 +649,7 @@ function wireMyCopy() {
   document.querySelectorAll('[data-mycp]').forEach(b => b.onclick = (e) => { e.stopPropagation(); myCopyDay = myCopyDay === b.dataset.mycp ? null : b.dataset.mycp; renderTime(); });
   document.querySelectorAll('[data-mycpd]').forEach(c => c.onclick = () => { const d = c.dataset.mycpd; picks.has(d) ? picks.delete(d) : picks.add(d); c.classList.toggle('on', picks.has(d)); if (go) { go.disabled = !picks.size; go.textContent = picks.size ? `Copy to ${picks.size} day${picks.size === 1 ? '' : 's'}` : 'Copy'; } });
   document.querySelector('[data-mycpx]')?.addEventListener('click', () => { myCopyDay = null; renderTime(); });
-  go?.addEventListener('click', async () => { try { const r = await api('/shifts/copy', { method: 'POST', json: { source: 'day', date: myCopyDay, targets: [...picks] } }); done(r); myCopyDay = null; renderTime(); } catch (e) { toast(e.message); } });
+  go?.addEventListener('click', async () => { try { const r = await api('/shifts/copy', { method: 'POST', json: { source: 'day', date: myCopyDay || timeEdit?.date, targets: [...picks] } }); done(r); myCopyDay = null; timeEdit = null; renderTime(); } catch (e) { toast(e.message); } });
   document.querySelectorAll('[data-mycpw]').forEach(b => b.onclick = async () => {
     const n = +b.dataset.mycpw, from = b.dataset.from; if (!confirm(`Copy your shifts for this week to the ${n === 1 ? 'next week' : `next ${n} weeks`}? Shifts already on those days are replaced.`)) return;
     try { const r = await withBusy('Copying shifts', () => api('/shifts/copy', { method: 'POST', json: { source: 'week', date: from, targets: [...Array(n)].map((_, k) => isoAdd(from, 7 * (k + 1))) } })); done(r); renderTime(); } catch (e) { toast(e.message); }
@@ -657,7 +659,7 @@ function wireSchedule(m, ev) {
   wireMyCopy();
   $('#add-shift')?.addEventListener('click', () => { timeEdit = { what: 'shift', date: (timeSpan === 'month' && monthDay) || cfg.today }; renderTime(); });
   document.querySelectorAll('[data-mday]').forEach(b => b.onclick = () => { monthDay = monthDay === b.dataset.mday ? null : b.dataset.mday; renderTime(); });
-  document.querySelectorAll('[data-shift]').forEach(b => b.onclick = () => { const e = ev.find(x => x.id === b.dataset.shift); timeEdit = { what: 'shift', id: e.id, date: e.date, start: e.start, end: e.end }; renderTime(); });
+  document.querySelectorAll('[data-shift]').forEach(b => b.onclick = () => { const e = ev.find(x => x.id === b.dataset.shift); timeEdit = { what: 'shift', id: e.id, date: e.date, start: e.start, end: e.end }; myCopyDay = null; renderTime(); });
   document.querySelectorAll('[data-shiftdel]').forEach(b => b.onclick = async () => { const e = ev.find(x => x.id === b.dataset.shiftdel); if (!e || !confirm(`Take off the shift on ${dname(e.date)}, ${e.start}–${e.end}?`)) return;
     try { await api('/shifts/' + e.id, { method: 'DELETE' }); toast('Shift taken off'); if (timeEdit?.id === e.id) timeEdit = null; } catch (err) { toast(err.message); } renderTime(); });
   const d = spanDays(); $('#share-sched').onclick = () => pageFile(`/export/time?only=schedule&from=${d[0]}&to=${d[d.length - 1]}`, 'Getting your schedule ready');
