@@ -7,7 +7,16 @@
 - Photos are made smaller before sending (2000 pixels). **Videos can be up to 60 MB, about a minute on most phones.** A longer one gets a message asking for a shorter one.
 - The chats list says "📷 Photo" or "🎥 Video", and so does the phone alert.
 - **Who can see a photo or video:** only the people in that chat. In the team group, that means everyone in the organisation.
-- When a manager deletes the message, its photo or video is deleted too.
+- **What deletes a photo or video, and what doesn't:**
+
+  | Action | Photo or video |
+  |---|---|
+  | A manager deletes the message (for everyone) | Deleted |
+  | The admin deletes a whole group | Deleted, with all its messages |
+  | **Archive** a chat | **Kept.** It's only moved out of your list, for you |
+  | Clear chat or Delete chat (⋯ menu) | **Kept.** It's hidden for you only; the others still have it |
+
+  Only the first two free up space on Railway.
 
 ## Photos and videos in Notes
 - On Notes, tap **📷 Add a photo or video**. It goes on your to-do list as a new item. Anything typed in the box becomes the item's words; otherwise it's called "Photo" or "Video".

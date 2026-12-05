@@ -1345,6 +1345,7 @@ app.delete('/api/chat/groups/:id', wrap(async (req, res) => {
   const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g) throw bad(404, 'No such group');
   const members = groupMembers(g.id), msgs = db.all('SELECT id, voice_id FROM chat_messages WHERE group_id=?', g.id);
   for (const m of msgs) if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
+  for (const r of db.all('SELECT media_id FROM chat_messages WHERE group_id=? AND media_id IS NOT NULL', g.id)) dropMedia(r.media_id);   // V0.21.4: its photos and videos go too
   db.run('DELETE FROM chat_messages WHERE group_id=?', g.id); db.run('DELETE FROM chat_members WHERE group_id=?', g.id);
   db.run('DELETE FROM chat_reads WHERE thread=?', 'g:' + g.id); db.run('DELETE FROM chat_groups WHERE id=?', g.id);
   for (const u of members) if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} deleted the group "${g.name}".`, 'chat');
@@ -1725,7 +1726,7 @@ app.post('/api/time/parse', upload.single('audio'), wrap(async (req, res) => {
         if (!times && evs[0]?.start && evs[0]?.end) times = { start: evs[0].start, end: evs[0].end };
       } catch {}
     }
-    if (days && days.length > 1) return res.json({ transcript: text, voiceId, days, date: days[0], start: times?.start || null, end: times?.end || null, found: !!times, many: true });
+    if (days && days.length > 1) return res.json({ transcript: text, voiceId, days, date: days[0], start: times?.start || null, end: times?.end || null, found: !!times, many: true, note: many?.note || null });
     // V0.14: several things at several times ("2 o'clock feed the chickens, 3 o'clock collect the eggs") are separate schedule items
     const plan = await planFrom(req, text);
     if (plan.length > 1) return res.json({ transcript: text, voiceId, plan, date: plan[0].date, found: true });

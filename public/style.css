@@ -677,3 +677,6 @@ body.inthread .msgs{padding-bottom:200px}
 .wnhead{display:flex;gap:12px;align-items:center;margin-bottom:10px}.wnhead div{display:flex;flex-direction:column}.wnhead small{color:#7a6a5e}
 .wncoin{width:52px;height:52px;border-radius:14px}
 .wnver ul{margin:6px 0 12px 18px;padding:0}.wnver li{margin:4px 0}
+
+/* V0.21.4: copy your own day */
+.cpbtn{display:block;margin-top:4px;border:1.5px solid var(--line);background:#fff;border-radius:999px;font:inherit;font-size:12px;font-weight:700;padding:2px 8px;cursor:pointer;color:var(--ink,#3b2412)}

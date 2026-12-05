@@ -1374,6 +1374,17 @@ try {
     assert.equal((await call('GET', `/media/${tp.id}`, { token: W.tok })).status, 200); assert.equal((await call('GET', `/media/${tp.id}`, { token: koto })).status, 404);
     assert.equal((await call('DELETE', `/chat/${meW.id}/${a.id}`, { token: M.tok })).status, 200);
     assert.equal((await call('GET', `/media/${ph.id}`, { token: W.tok })).status, 404, 'a deleted message takes its photo with it');
+    // the admin deletes a whole group: its photos go too
+    const g = (await call('POST', '/chat/groups', { token: W.tok, json: { name: 'Fence crew', members: [meM.id] } })).body;
+    const gp = (await up(W.tok, new Blob([img], { type: 'image/jpeg' }), 'g.jpg')).body; await call('POST', `/chat/${encodeURIComponent(g.id)}`, { token: W.tok, json: { mediaId: gp.id } });
+    assert.equal((await call('GET', `/media/${gp.id}`, { token: M.tok })).status, 200, 'a group member');
+    assert.equal((await call('DELETE', `/chat/groups/${encodeURIComponent(g.id)}`, { token: ceo })).status, 200);
+    assert.equal((await call('GET', `/media/${gp.id}`, { token: W.tok })).status, 404, 'gone with the group');
+    // archiving keeps everything
+    const keep = (await up(W.tok, new Blob([img], { type: 'image/jpeg' }), 'k.jpg')).body; await call('POST', `/chat/${meM.id}`, { token: W.tok, json: { mediaId: keep.id } });
+    await call('POST', `/chat/${meM.id}/prefs`, { token: W.tok, json: { archived: true } });
+    assert.equal((await call('GET', `/media/${keep.id}`, { token: M.tok })).status, 200, 'archived: still there'); assert.equal((await call('GET', `/media/${keep.id}`, { token: W.tok })).status, 200);
+    await call('POST', `/chat/${meM.id}/prefs`, { token: W.tok, json: { archived: false } });
   });
   await t('V0.21.4: photos and videos in Notes: a new to-do with the photo; the manager can see it; deleted with the note', async () => {
     const img = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#a73' } }).png().toBuffer();
@@ -1389,6 +1400,16 @@ try {
   await t('V0.21.4: the version, the date it came out and what is new, for the update bar and Account', async () => {
     const v = (await call('GET', '/version')).body; assert.match(v.version, /^0\.21\.\d/); assert.match(v.released, /^\d{4}-\d{2}-\d{2}$/); assert.ok(v.notes.length >= 1); assert.ok(v.history.length >= 2);
     assert.equal((await call('GET', '/me', { token: W.tok })).body.released, v.released); assert.equal((await call('GET', '/public')).body.version, v.version);
+  });
+  await t('V0.21.4: staff copy their own day and week, like a manager does for them; the copies wait for a manager', async () => {
+    for (const d of ['2027-03-01', '2027-03-02']) assert.equal((await call('POST', '/shifts', { token: W.tok, json: { date: d, start: '08:00', end: '16:00' } })).status, 200);
+    const day = await call('POST', '/shifts/copy', { token: W.tok, json: { source: 'day', date: '2027-03-01', targets: ['2027-03-03', '2027-03-04'] } });
+    assert.equal(day.status, 200); assert.equal(day.body.added, 2);
+    const wk = await call('POST', '/shifts/copy', { token: W.tok, json: { source: 'week', date: '2027-03-01', targets: ['2027-03-08', '2027-03-15'] } });
+    assert.equal(wk.status, 200); assert.equal(wk.body.added, 8, '4 shifts a week, 2 weeks');
+    const mine = (await call('GET', '/entries?kind=event', { token: W.tok })).body.filter(e => e.ownerId === W.u.id && e.category === 'Shift' && e.date >= '2027-03-08' && e.date <= '2027-03-21');
+    assert.equal(mine.length, 8); assert.ok(mine.every(e => !e.confirmed), 'waiting for a manager');
+    assert.equal((await call('POST', '/shifts/copy', { token: W.tok, json: { userId: M.u?.id || (await call('GET', '/me', { token: M.tok })).body.user.id, source: 'day', date: '2027-03-01', targets: ['2027-03-05'] } })).status, 404, 'not someone else\'s');
   });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);

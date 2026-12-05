@@ -599,9 +599,14 @@ function scheduleView(m, ev, days) {
     const sel = monthDay && days.includes(monthDay) ? wk.filter(x => x.date === monthDay) : null;
     body = `<div class="mgrid">${['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(l => `<span class="mhead">${l}</span>`).join('')}${'<span></span>'.repeat(lead)}${days.map(cell).join('')}</div>
       ${sel ? `<div class="wday today" style="margin-top:8px"><span class="wd">${esc(dname(monthDay))}</span><div>${sel.map(evLine).join('') || '<span class="mute">–</span>'}</div></div>` : ''}`;
-  } else body = days.map(d => { const e = wk.filter(x => x.date === d); return `<div class="wday ${d === cfg.today ? 'today' : ''}"><span class="wd">${esc(dname(d))}</span><div>${e.map(evLine).join('') || '<span class="mute">–</span>'}</div></div>`; }).join('');
+  } else body = days.map(d => { const e = wk.filter(x => x.date === d), sh = e.some(x => x.category === 'Shift');
+    // V0.21.4: copy your own day, like on a staff member's page
+    return `<div class="wday ${d === cfg.today ? 'today' : ''}"><span class="wd">${esc(dname(d))}${sh ? `<button class="cpbtn" data-mycp="${d}" aria-label="Copy ${esc(dname(d))}">⧉ Copy</button>` : ''}</span><div>${e.map(evLine).join('') || '<span class="mute">–</span>'}</div></div>
+      ${myCopyDay === d ? `<div class="copyday"><b>Copy ${esc(dname(d))} to</b><div class="chips">${[...Array(7)].map((_, i) => { const t = isoAdd(d, i + 1); return `<button class="chip" data-mycpd="${t}">${esc(new Date(t + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }))}</button>`; }).join('')}</div>
+        <div class="row"><button class="btn sm" data-mycpgo disabled>Copy</button><button class="btn alt sm" data-mycpx>Cancel</button></div></div>` : ''}`; }).join('');
   return `<div class="card">${body}
       <div class="item" style="cursor:default;border-top:1px solid var(--line);margin-top:6px;padding-top:8px"><span>Shifts</span><b>${hhmm(hrs)}</b></div></div>
+    ${timeSpan === 'week' && wk.some(e => e.category === 'Shift') ? `<div class="copybar"><b>Copy this week to</b><div class="chips">${[[1, 'Next week'], [2, 'Next 2 weeks'], [4, 'Next 4 weeks'], [8, 'Next 8 weeks']].map(([n, l]) => `<button class="chip" data-mycpw="${n}" data-from="${days[0]}">${l}</button>`).join('')}</div>${can.review() && ['ceo', 'admin'].includes(me.role) ? '' : '<div class="mute">Your manager confirms the copied shifts.</div>'}</div>` : ''}
     ${timeEdit?.what === 'shift' ? '' : `<button class="btn" id="add-shift" style="width:100%">＋ Add shift${monthDay && timeSpan === 'month' ? ' on ' + esc(dname(monthDay)) : ''}</button>`}
     ${timeEdit?.what === 'shift' ? timeEditor() : ''}
     ${pageShare('share-sched', 'Schedule')}`;
@@ -628,7 +633,7 @@ function timeEditor() {
     <div class="mute" id="tw-hint" style="text-align:center;min-height:1.2em"></div>
     ${t.plan ? `<div class="dayset"><div class="mute">${t.plan.length} things on ${esc(dname(t.plan[0].date))}. Tap one to leave it out.</div>
       <div class="planlist">${t.plan.map((x, k) => `<button class="planitem ${x.off ? '' : 'on'}" data-pl="${k}"><b>${esc(short(x.start))}–${esc(short(x.end))}</b><span>${esc(x.title)}</span><span class="gtick">${x.off ? '' : '✓'}</span></button>`).join('')}</div></div>`
-    : t.days ? `<div class="dayset"><div class="mute">${t.days.length} days. Tap a day to leave it out.</div><div class="chips">${t.days.map(d => `<button class="chip ${t.off?.includes(d) ? '' : 'on'}" data-dset="${d}">${esc(dname(d))}</button>`).join('')}</div></div>`
+    : t.days ? `<div class="dayset">${t.note ? `<div class="dwarn">${esc(t.note)}</div>` : ''}<div class="mute">${t.days.length} days, ${esc(dname(t.days[0]))} to ${esc(dname(t.days[t.days.length - 1]))}. Tap a day to leave it out.</div><div class="chips">${t.days.map(d => `<button class="chip ${t.off?.includes(d) ? '' : 'on'}" data-dset="${d}">${esc(dname(d))}</button>`).join('')}</div></div>`
       : `<div class="row"><div><label>${hours ? 'Day' : 'Date'}</label><input id="te-date" type="date" value="${esc(t.date || cfg.today)}" ${hours ? `max="${esc(cfg.today)}"` : ''}></div></div>`}
     ${t.plan ? '' : `<div class="row"><div><label>${hours ? 'Started' : 'Start'}</label><input id="te-start" type="time" value="${esc(t.start || '08:00')}"></div><div><label>${hours ? 'Finished' : 'End'}</label><input id="te-end" type="time" value="${esc(t.end || '16:00')}"></div></div>`}
     ${hours ? `<label>Why? (for your manager)</label><input id="te-note" value="${esc(t.note || '')}" placeholder="Forgot to clock out">` : ''}
@@ -636,7 +641,20 @@ function timeEditor() {
 </div>`;
 }
 const selfFix = () => me.perms?.overrideClock && ['ceo', 'admin'].includes(me.role);   // the admin and C-suite can change their own times; a manager asks someone else
+let myCopyDay = null;   // V0.21.4: the day of your own Schedule being copied
+function wireMyCopy() {
+  const picks = new Set(), go = document.querySelector('[data-mycpgo]'), done = (r) => toast(`✓ ${r.added} shift${r.added === 1 ? '' : 's'} added${r.replaced ? `, ${r.replaced} replaced` : ''}`);
+  document.querySelectorAll('[data-mycp]').forEach(b => b.onclick = (e) => { e.stopPropagation(); myCopyDay = myCopyDay === b.dataset.mycp ? null : b.dataset.mycp; renderTime(); });
+  document.querySelectorAll('[data-mycpd]').forEach(c => c.onclick = () => { const d = c.dataset.mycpd; picks.has(d) ? picks.delete(d) : picks.add(d); c.classList.toggle('on', picks.has(d)); if (go) { go.disabled = !picks.size; go.textContent = picks.size ? `Copy to ${picks.size} day${picks.size === 1 ? '' : 's'}` : 'Copy'; } });
+  document.querySelector('[data-mycpx]')?.addEventListener('click', () => { myCopyDay = null; renderTime(); });
+  go?.addEventListener('click', async () => { try { const r = await api('/shifts/copy', { method: 'POST', json: { source: 'day', date: myCopyDay, targets: [...picks] } }); done(r); myCopyDay = null; renderTime(); } catch (e) { toast(e.message); } });
+  document.querySelectorAll('[data-mycpw]').forEach(b => b.onclick = async () => {
+    const n = +b.dataset.mycpw, from = b.dataset.from; if (!confirm(`Copy your shifts for this week to the ${n === 1 ? 'next week' : `next ${n} weeks`}? Shifts already on those days are replaced.`)) return;
+    try { const r = await withBusy('Copying shifts', () => api('/shifts/copy', { method: 'POST', json: { source: 'week', date: from, targets: [...Array(n)].map((_, k) => isoAdd(from, 7 * (k + 1))) } })); done(r); renderTime(); } catch (e) { toast(e.message); }
+  });
+}
 function wireSchedule(m, ev) {
+  wireMyCopy();
   $('#add-shift')?.addEventListener('click', () => { timeEdit = { what: 'shift', date: (timeSpan === 'month' && monthDay) || cfg.today }; renderTime(); });
   document.querySelectorAll('[data-mday]').forEach(b => b.onclick = () => { monthDay = monthDay === b.dataset.mday ? null : b.dataset.mday; renderTime(); });
   document.querySelectorAll('[data-shift]').forEach(b => b.onclick = () => { const e = ev.find(x => x.id === b.dataset.shift); timeEdit = { what: 'shift', id: e.id, date: e.date, start: e.start, end: e.end }; renderTime(); });
@@ -664,7 +682,7 @@ function wireTimeEdit() {
     if (r.plan && t.what === 'shift' && !t.id) { Object.assign(t, { plan: r.plan.map(x => ({ ...x, off: false })), planId: crypto.randomUUID(), days: null }); renderTime();
       return setTimeout(() => { const h = $('#tw-hint'); if (h) h.textContent = `✓ ${r.plan.length} things to do. Check them, then tap Save.`; }, 300); }
     // V0.13.2: "every weekday in December, 9 to 2" comes back as a list of days to check, then one Save for all of them
-    if (r.many && t.what === 'shift' && !t.id) { keep(); Object.assign(t, { days: r.days, off: [], date: r.days[0] }); if (r.start) t.start = r.start; if (r.end) t.end = r.end; renderTime();
+    if (r.many && t.what === 'shift' && !t.id) { keep(); Object.assign(t, { days: r.days, off: [], date: r.days[0], note: r.note || null }); if (r.start) t.start = r.start; if (r.end) t.end = r.end; renderTime();
       return setTimeout(() => { const h = $('#tw-hint'); if (h) h.textContent = r.found ? `✓ ${r.days.length} days, ${t.start} to ${t.end}. Check them, then tap Save.` : `✓ ${r.days.length} days. Put in the times, then tap Save.`; }, 300); }
     if (r.date && $('#te-date')) { $('#te-date').value = r.date; } if (r.start) $('#te-start').value = r.start; if (r.end) $('#te-end').value = r.end; keep();
     hint(r.found ? `✓ ${dname(t.date)}, ${t.start} to ${t.end}. Check it, then tap ${t.what === 'hours' ? (selfFix() ? 'Save' : 'Send') : 'Save'}.` : 'I could not find two times in that. Try "8 to 4", or fill in the boxes.');

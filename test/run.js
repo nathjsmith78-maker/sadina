@@ -242,3 +242,22 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.deepEqual(cleanWorkTypes(' Admin \n\nadmin\nTravel '), ['Admin', 'Travel']); assert.throws(() => cleanWorkTypes([]), /at least one/);
   console.log('V0.21.3 work type checks passed');
 }
+
+// ---- V0.21.4/0.21.5: a run of days said with a start and an end
+{
+  const { readDays, readTimes, readSchedule } = await import('../lib/when.js');
+  const T = '2026-11-28', D = (t) => readDays(t, T)?.days || null;
+  const ex = readDays('please add a shift from monday 1st december from 9am to 5pm until friday', T);
+  assert.deepEqual(ex.days, ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04'], 'the date wins; until Friday');
+  assert.match(ex.note, /1 December is a Tuesday/); assert.deepEqual(readTimes(ex.rest), { start: '09:00', end: '17:00' });
+  assert.deepEqual(D('Monday 1st December to Friday 5th December 9am to 5pm'), ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05']);
+  assert.equal(D('starting Monday 1 December, 9 to 5, through to Friday').length, 4);
+  assert.deepEqual(D('from tomorrow until Thursday 7am to 3pm'), ['2026-11-29', '2026-11-30', '2026-12-01', '2026-12-02', '2026-12-03']);
+  assert.equal(D('every weekday until the 12th 8 to 4').at(-1), '2026-12-11', 'weekdays only, up to the 12th');
+  assert.deepEqual(D('from 3 December to 10 December except Sunday 8 to 4'), ['2026-12-03', '2026-12-04', '2026-12-05', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10']);
+  // unchanged: plain weekday ranges are the next four weeks; one day is one day
+  assert.equal(D('Monday to Friday 10 to 4').length, 20); assert.equal(D('starting Wednesday till Saturday 10 to 6').length, 16); assert.equal(D('Saturday 8 to 4'), null);
+  assert.equal(D('from the 1st to the 5th of December, 9 to 5').length, 5);
+  assert.deepEqual(readSchedule('please add a shift from monday 1st december from 9am to 5pm until friday', T).map(g => [g.days.length, g.start, g.end]), [[4, '09:00', '17:00']], 'voice only too');
+  console.log('V0.21.5 date range checks passed');
+}
