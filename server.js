@@ -12,6 +12,7 @@ import { placeFromModel } from './lib/providers.js';
 import { readPlace, placeFromAnswer, withPlace } from './lib/place.js';
 import { cleanWorkTypes, workTypesOf, pickWorkType, DEFAULT_WORK_TYPES } from './lib/worktypes.js';
 import webpush from 'web-push';
+import { RELEASES, releaseOf } from './lib/releases.js';
 import { parseNote, readReceipt, describeProviders, transcribe, speak, replyIntent, langIntent, translate, readDaily, isSovereign, roleConfig, extractActions, similarTo } from './lib/providers.js';
 import { verifyReceipt, noReceiptChecks } from './lib/verify.js';
 import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
@@ -53,8 +54,8 @@ if (!process.env.DATA_DIR && !process.env.FRESH_START && !fs.existsSync(path.joi
     process.exit(1);
   }
 }
-const RECEIPTS = path.join(DATA, 'receipts'), VOICE = path.join(DATA, 'voice'), PHOTOS = path.join(DATA, 'photos'), LOGOS = path.join(DATA, 'logos'), PROBLEMS = path.join(DATA, 'problems');
-for (const d of [RECEIPTS, VOICE, PHOTOS, LOGOS, PROBLEMS]) fs.mkdirSync(d, { recursive: true });
+const RECEIPTS = path.join(DATA, 'receipts'), VOICE = path.join(DATA, 'voice'), PHOTOS = path.join(DATA, 'photos'), LOGOS = path.join(DATA, 'logos'), PROBLEMS = path.join(DATA, 'problems'), MEDIA = path.join(DATA, 'media');
+for (const d of [RECEIPTS, VOICE, PHOTOS, LOGOS, PROBLEMS, MEDIA]) fs.mkdirSync(d, { recursive: true });
 // V0.14: the version shown in Account, General ("sadinaOS 0.14.0"). It comes from package.json, so it changes with every update.
 const VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version;
 const db = openDb(DATA);
@@ -209,7 +210,9 @@ function logoFor(org) {
 
 // ================= public =================
 app.get('/api/health', (_q, res) => res.json({ ok: true }));
-app.get('/api/public', (_q, res) => res.json({ sovereign: isSovereign(), needsSetup: !db.get('SELECT id FROM users LIMIT 1'), version: VERSION }));
+app.get('/api/public', (_q, res) => res.json({ sovereign: isSovereign(), needsSetup: !db.get('SELECT id FROM users LIMIT 1'), version: VERSION, released: releaseOf(VERSION)?.date || null }));
+// V0.21.4: the version running now, its date and what's new, so an open app can offer "Update" and show what changed
+app.get('/api/version', (_q, res) => { res.set('Cache-Control', 'no-store'); res.json({ version: VERSION, released: releaseOf(VERSION)?.date || null, notes: releaseOf(VERSION)?.notes || [], history: RELEASES.slice(0, 8) }); });
 const loginLimiter = new Map(), nameLimiter = new Map();
 // V0.18 (review 4): count wrong tries by the phone's own address (Cloudflare passes it on), not by the secure link's, so one stranger
 // cannot lock everyone out; and by the name or email tried, so one account cannot be guessed at from many places.
@@ -259,7 +262,7 @@ app.get('/api/me', (req, res) => {
   res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: db.getSettings(req.ws), providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
     roleNames: rolesOf(req.ws), orgs: [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort(),
     notes: { open: openTodos, reviewDue: openTodos >= 15 || (openTodos >= 3 && rv < weekAgo && !!db.get("SELECT 1 FROM todos WHERE user_id=? AND status='open' AND created_at<?", req.user.id, weekAgo)) },
-    version: VERSION, level: levelOf(req.user), dailyType: dailyType(req.ws, req.user.org || ''), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
+    version: VERSION, released: releaseOf(VERSION)?.date || null, level: levelOf(req.user), dailyType: dailyType(req.ws, req.user.org || ''), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
     perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
 });
 app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
@@ -1173,7 +1176,7 @@ const REACTIONS = ['👍', '👎', '❤️', '😂', '🙂'];
 const reactOut = (m, me) => { let r = {}; try { r = JSON.parse(m.reactions || '{}'); } catch {} return REACTIONS.filter(e => r[e]?.length).map(e => ({ e, n: r[e].length, mine: r[e].includes(me) })); };
 const chatOut = (m, me, names) => m.deleted_at
   ? { id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: '', deleted: true, deletedBy: m.deleted_by || 'a manager', at: m.at, mine: m.from_id === me, reactions: [] }
-  : ({ id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: m.text, voiceId: m.voice_id, at: m.at, mine: m.from_id === me, reactions: reactOut(m, me),
+  : ({ id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: m.text, voiceId: m.voice_id, at: m.at, mine: m.from_id === me, reactions: reactOut(m, me), ...(m.media_id ? { media: mediaOut(m.media_id) } : {}),
   ...(m.kind ? { kind: m.kind } : {}), ...(m.original ? { original: m.original, translatedFrom: LANG_NAME[m.from_lang] || m.from_lang || '' } : {}) });
 // V0.13 (review notes 17 and 20): like WhatsApp, a one-to-one message I sent shows "read" once the other person has opened it.
 const withRead = (out, thread) => { if (thread === 'team' || isGroup(thread)) return out; const seen = lastRead(thread, out.find(m => m.mine)?.fromId || ''); return out.map(m => m.mine ? { ...m, read: !!seen && m.at <= seen } : m); };
@@ -1187,9 +1190,9 @@ function chatUnread(req) {
   }
   return out;
 }
-function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '' }) {
-  const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind };
-  db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind);
+function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '', mediaId = null }) {
+  const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind, media_id: mediaId };
+  db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind,media_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind, mediaId);
   markRead(req.user.id, thread, m.at);
   if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
   if (kind !== 'system') chatAlert(req, thread, m);   // V0.21.3: a phone alert for everyone it went to
@@ -1221,7 +1224,7 @@ function chatAlert(req, thread, m) {
     if (thread === 'team') { to = db.all('SELECT id FROM users WHERE workspace_id=? AND active=1 AND org=?', req.ws, req.user.org || '').map(u => u.id); title = `${req.user.name} · ${req.user.org || 'Team'} group`; theirThread = 'team'; }
     else if (isGroup(thread)) { const g = db.get('SELECT name FROM chat_groups WHERE id=?', gid(thread)); to = groupMembers(gid(thread)).map(u => u.id); title = `${req.user.name} · ${g?.name || 'Group'}`; theirThread = thread; }
     else { to = [thread]; title = req.user.name; theirThread = req.user.id; }
-    const text = m.voice_id ? `🎤 ${m.text || 'Voice message'}` : m.text, body = text.length > 140 ? text.slice(0, 139) + '…' : text;
+    const md = m.media_id ? mediaOut(m.media_id) : null, text = m.voice_id ? `🎤 ${m.text || 'Voice message'}` : md ? `${md.kind === 'video' ? '🎥 Video' : '📷 Photo'}${m.text ? ': ' + m.text : ''}` : m.text, body = text.length > 140 ? text.slice(0, 139) + '…' : text;
     for (const uid of new Set(to)) {
       if (uid === req.user.id) continue;
       const p = prefsOf(uid, theirThread); if (p.muted || p.archived) continue;
@@ -1252,7 +1255,7 @@ app.post('/api/push/test', wrap(async (req, res) => {
 app.get('/api/chat/threads', (req, res) => {
   const me = req.user.id, names = chatNames(req.ws), unread = chatUnread(req), P = allPrefs(me);
   const count = (t) => unread.filter(m => m.thread === t).length;
-  const last = (t) => { const [w, a] = chatWhere(me, t, req.user.org); const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 1`, req.ws, ...a, P[t]?.cleared_at || ''); return m ? chatOut(m, me, names) : null; };
+  const last = (t) => { const [w, a] = chatWhere(me, t, req.user.org); const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 1`, req.ws, ...a, P[t]?.cleared_at || ''); if (!m) return null; const o = chatOut(m, me, names); if (o.media && !o.deleted) o.text = `${o.media.kind === 'video' ? '🎥 Video' : '📷 Photo'}${o.text ? ': ' + o.text : ''}`; return o; };   // V0.21.4: a photo or video shows as such in the list
   const people = db.all('SELECT id,name,title,profile,org,photo FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
     .map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.org || '', voice: u.profile === 'voice', photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));
   const groups = myGroups(req).map(g => { const t = 'g:' + g.id, mem = groupMembers(g.id); return { id: t, group: true, name: g.name, members: mem.map(x => ({ id: x.id, name: x.name })), last: last(t), unread: count(t), at: g.created_at }; });
@@ -1521,7 +1524,8 @@ app.delete('/api/chat/:thread/:id', wrap(async (req, res) => {
   if (!can.review(req.user)) throw bad(403, 'Only managers can delete messages.');
   const m = chatMsg(req);
   if (m.deleted_at) return res.json({ ok: true });
-  db.run("UPDATE chat_messages SET text='', original=NULL, voice_id=NULL, reactions='{}', deleted_by=?, deleted_at=? WHERE id=?", req.user.name, new Date().toISOString(), m.id);
+  db.run("UPDATE chat_messages SET text='', original=NULL, voice_id=NULL, reactions='{}', deleted_by=?, deleted_at=?, media_id=NULL WHERE id=?", req.user.name, new Date().toISOString(), m.id);
+  if (m.media_id) dropMedia(m.media_id);   // V0.21.4: the photo or video goes too
   if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
   db.audit(req.ws, 'chat-delete', m.id, { thread: req.params.thread, from: userName(m.from_id), at: m.at }, req.user.name);
   res.json({ ok: true });
@@ -1547,11 +1551,63 @@ app.post('/api/chat/:thread', upload.single('audio'), wrap(async (req, res) => {
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
     if (!text) text = '(voice message)';
   }
-  if (!text) throw bad(400, 'Type or say a message.');
+  // V0.21.4: a photo or video (uploaded first with /api/media), with or without words
+  const mediaId = req.body.mediaId ? String(req.body.mediaId) : null;
+  if (mediaId && !db.get('SELECT 1 FROM media WHERE id=? AND workspace_id=? AND owner_id=?', mediaId, req.ws, req.user.id)) throw bad(400, 'That photo or video was not found. Try again.');
+  if (!text && !mediaId) throw bad(400, 'Type or say a message.');
   // V0.14: a translated message keeps what was said (original) and the language it was said in
   const original = req.body.original ? String(req.body.original).slice(0, 2000) : null, fromLang = original && LANGS[req.body.fromLang] ? String(req.body.fromLang) : null;
-  const m = postChat(req, thread, { text, voiceId, original, fromLang });
+  const m = postChat(req, thread, { text, voiceId, original, fromLang, mediaId });
   res.json(chatOut(m, req.user.id, chatNames(req.ws)));
+}));
+
+// ================= V0.21.4: photos and videos in Chat and Notes =================
+// Upload first (POST /api/media, one file), then send it in a chat message or add it to a note with its id. Photos are turned the
+// right way up and made smaller (2000 pixels, JPEG). Videos are kept as they are, up to 60 MB (about a minute on most phones).
+// Who can open one: the person who sent it, anyone who can see the chat message it is in, and anyone who can see the note it is on.
+const MEDIA_MAX = 60 * 1024 * 1024, mediaUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MEDIA_MAX } });
+const VIDEO_EXT = { 'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/webm': 'webm', 'video/3gpp': '3gp', 'video/x-m4v': 'm4v' };
+function mediaOut(id) { const r = db.get('SELECT id, kind, size FROM media WHERE id=?', id); return r ? { id: r.id, kind: r.kind, size: r.size } : { id, kind: 'gone' }; }
+function dropMedia(id) { const r = db.get('SELECT file FROM media WHERE id=?', id); if (!r) return; db.run('DELETE FROM media WHERE id=?', id); fs.rmSync(path.join(MEDIA, r.file), { force: true }); }
+const canSeeMsg = (u, m) => m.from_id === u.id || m.to_id === u.id || (m.group_id ? memberOf(u.id, m.group_id) : (!m.to_id && (m.org || '') === (u.org || '')));
+app.post('/api/media', (req, res, next) => mediaUpload.single('file')(req, res, (err) => err ? res.status(413).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'That video is too big (over 60 MB). Send a shorter one.' : err.message }) : next()), wrap(async (req, res) => {
+  if (!req.file) throw bad(400, 'Choose a photo or video first.');
+  const mime = String(req.file.mimetype || '').toLowerCase(), id = crypto.randomUUID(); let kind, file, buf = req.file.buffer, type = mime;
+  if (mime.startsWith('video/') || /\.(mov|mp4|m4v|webm|3gp)$/i.test(req.file.originalname || '')) {
+    kind = 'video'; const ext = VIDEO_EXT[mime] || (req.file.originalname || '').split('.').pop().toLowerCase().replace(/[^a-z0-9]/g, '') || 'mp4';
+    file = `${id}.${ext}`; type = mime.startsWith('video/') ? mime : 'video/mp4';
+  } else {
+    try { buf = await sharp(await readablePhoto(buf)).rotate().resize(2000, 2000, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toBuffer(); } catch { throw bad(400, 'That does not look like a photo or a video.'); }
+    kind = 'photo'; file = `${id}.jpg`; type = 'image/jpeg';
+  }
+  fs.writeFileSync(path.join(MEDIA, file), buf);
+  db.run('INSERT INTO media(id,workspace_id,owner_id,kind,file,mime,size,created_at) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, kind, file, type, buf.length, new Date().toISOString());
+  db.audit(req.ws, 'media-add', id, { kind, size: buf.length }, req.user.name);
+  res.json({ id, kind, size: buf.length });
+}));
+app.get('/api/media/:id', (req, res) => {
+  const r = db.get('SELECT * FROM media WHERE id=? AND workspace_id=?', String(req.params.id), req.ws); if (!r) return res.status(404).end();
+  let ok = r.owner_id === req.user.id;
+  if (!ok) ok = db.all('SELECT * FROM chat_messages WHERE media_id=?', r.id).some(m => canSeeMsg(req.user, m));
+  if (!ok) ok = db.all('SELECT user_id FROM todos WHERE media_id=?', r.id).some(t => inScope(req, t.user_id));
+  if (!ok) return res.status(404).end();
+  res.set('Cache-Control', 'private, max-age=86400'); res.type(r.mime); res.sendFile(path.join(MEDIA, r.file));   // sendFile answers Range requests, which iPhone video needs
+});
+// A note with a photo or video: a new to-do (the words in the box, or "Photo" / "Video"), or one added to a to-do already there
+app.post('/api/todos/media', wrap(async (req, res) => {
+  const md = db.get('SELECT * FROM media WHERE id=? AND workspace_id=? AND owner_id=?', String(req.body.mediaId || ''), req.ws, req.user.id); if (!md) throw bad(400, 'That photo or video was not found. Try again.');
+  const now = new Date().toISOString(), id = crypto.randomUUID(), text = String(req.body.text || '').trim().slice(0, 300) || (md.kind === 'video' ? 'Video' : 'Photo');
+  db.run('INSERT INTO todos(id,workspace_id,user_id,text,category,source,created_at,updated_at,media_id) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, text, 'General', 'note', now, now, md.id);
+  db.audit(req.ws, 'todo-media', id, { kind: md.kind }, req.user.name);
+  res.json(todoOut(db.get('SELECT * FROM todos WHERE id=?', id)));
+}));
+app.post('/api/todos/:id/media', wrap(async (req, res) => {
+  const t = myTodo(req); if (t.user_id !== req.user.id) throw bad(403, 'Only the person whose note it is adds a photo.');
+  const mid = req.body.mediaId ? String(req.body.mediaId) : null;
+  if (mid && !db.get('SELECT 1 FROM media WHERE id=? AND workspace_id=? AND owner_id=?', mid, req.ws, req.user.id)) throw bad(400, 'That photo or video was not found. Try again.');
+  if (t.media_id && t.media_id !== mid) dropMedia(t.media_id);
+  db.run('UPDATE todos SET media_id=?, updated_at=? WHERE id=?', mid, new Date().toISOString(), t.id);
+  res.json(todoOut(db.get('SELECT * FROM todos WHERE id=?', t.id)));
 }));
 
 // ================= V1.0: VAT replay from a Xero sales tax export =================
@@ -1804,7 +1860,7 @@ app.delete('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res)
 // ================= V0.12: notes become action items (a to-do list) =================
 // Each note is kept as written, and SaDina's AI turns it into short to-do items with a category it picks itself.
 // A star puts an item on the main action list (shown with the week's schedule). Similar items are grouped so the list stays short.
-const todoOut = (t) => ({ id: t.id, text: t.text, category: t.category, starred: !!t.starred, status: t.status, groupId: t.group_id, source: t.source, eventId: t.event_id, createdAt: t.created_at, noteId: t.note_id, userId: t.user_id });
+const todoOut = (t) => ({ ...(t.media_id ? { media: mediaOut(t.media_id) } : {}), id: t.id, text: t.text, category: t.category, starred: !!t.starred, status: t.status, groupId: t.group_id, source: t.source, eventId: t.event_id, createdAt: t.created_at, noteId: t.note_id, userId: t.user_id });
 const openTodos = (ws, uid) => db.all("SELECT * FROM todos WHERE workspace_id=? AND user_id=? AND status='open' ORDER BY created_at DESC LIMIT 60", ws, uid);
 async function addTodos(req, uid, text, noteId, source) {
   const open = openTodos(req.ws, uid), cats = [...new Set(db.all('SELECT category FROM todos WHERE workspace_id=? AND user_id=?', req.ws, uid).map(r => r.category))].slice(0, 20);
@@ -1880,7 +1936,7 @@ app.delete('/api/todos/:id', wrap(async (req, res) => {
   const t = myTodo(req), own = t.user_id === req.user.id;
   if (!own && !can.review(req.user)) throw bad(403, 'Only a manager can delete someone else\'s notes.');
   if (!own && t.status === 'open') throw bad(403, `Only ${userName(t.user_id)} can delete a note that is not done yet.`);
-  db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id);
+  db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); if (t.media_id) dropMedia(t.media_id);
   db.audit(req.ws, 'todo-delete', t.id, { for: userName(t.user_id), text: t.text.slice(0, 120), status: t.status }, req.user.name);
   res.json({ ok: true });
 }));

@@ -237,13 +237,18 @@ function renderNotes() {
       <button id="add" class="bigbtn sun" aria-label="Add to my to-do list"><span class="disc">${yesCoin()}</span></button>
     </div>
     <div class="mute" id="cap-hint" style="text-align:center;min-height:1.4em;font-weight:700;color:var(--on-brand)"></div>
-
+    <div style="text-align:center;margin-top:4px"><label class="btn alt sm nphoto">📷 Add a photo or video<input type="file" id="n-file" accept="image/*,video/*" hidden></label></div>
     </div><div id="msgdraft"></div><div id="todos"><p class="mute">Loading…</p></div>${langBar()}`;
   drawMsgDraft();
   $('#mic')?.addEventListener('click', notesMic);
   $('#note').oninput = (e) => { noteText = e.target.value; if (!noteText.trim()) noteVoiceId = null; };
   $('#kb').onclick = () => { const el = $('#note'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); };
   $('#add').onclick = () => addNote();
+  // V0.21.4: a photo or video on the to-do list; the words in the box (if any) go with it
+  $('#n-file').onchange = async (e) => { const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    const up = await uploadMedia(f); if (!up) return;
+    try { await api('/todos/media', { method: 'POST', json: { mediaId: up.id, text: $('#note').value.trim() } }); noteText = ''; $('#note').value = ''; toast(up.kind === 'video' ? '🎥 Video added' : '📷 Photo added'); } catch (err) { toast(err.message); }
+    drawTodos(); };
   document.querySelectorAll('[data-lang]').forEach(b => b.onclick = () => pickLang(b.dataset.lang, renderNotes));
   drawTodos();
 }
@@ -344,7 +349,7 @@ async function drawTodos() {
   let n = 0;
   const row = (i) => `<div class="todo ${i.starred ? 'starred' : ''}" data-todo="${i.id}">
       <button class="tstar" data-star="${i.id}" aria-label="${i.starred ? 'Take off' : 'Put on'} the main action list">${star(i.starred)}</button>
-      <div class="ttext"><span class="tnum">${++n}</span> ${esc(i.text)}${kids(i).length ? `<div class="mute tsim">Also: ${kids(i).map(k => esc(k.text)).join(' · ')}</div>` : ''}${i.eventId ? '<div class="mute tsim">📅 On your schedule</div>' : ''}</div>
+      <div class="ttext"><span class="tnum">${++n}</span> ${esc(i.text)}${i.media ? `<div>${mediaHtml(i.media, true)}</div>` : ''}${kids(i).length ? `<div class="mute tsim">Also: ${kids(i).map(k => esc(k.text)).join(' · ')}</div>` : ''}${i.eventId ? '<div class="mute tsim">📅 On your schedule</div>' : ''}</div>
       <div class="tacts"><button class="tbtn" data-week="${i.id}" aria-label="Add to a day this week">📅</button><button class="tbtn" data-done="${i.id}" aria-label="Done">✓</button><button class="tbtn" data-clear="${i.id}" aria-label="Clear">✕</button></div></div>
     ${schedFor === i.id ? `<div class="schedrow"><input type="date" id="sd-date" value="${esc(cfg.today)}"><input type="time" id="sd-time" value="09:00"><button class="btn sm" id="sd-go">Add to schedule</button></div>` : ''}`;
   const review = me.notes?.reviewDue || open.length >= 15;
@@ -358,6 +363,7 @@ async function drawTodos() {
   const patch = async (id, body, msg) => { try { await api('/todos/' + id, { method: 'PATCH', json: body }); if (msg) toast(msg); } catch (e) { toast(e.message); } drawTodos(); };
   el.querySelectorAll('[data-star]').forEach(b => b.onclick = () => { const i = open.find(x => x.id === b.dataset.star); patch(i.id, { starred: !i.starred }, i.starred ? '' : '★ On the main action list'); });
   el.querySelectorAll('[data-done]').forEach(b => b.onclick = () => patch(b.dataset.done, { status: 'done' }, '✓ Done'));
+  wireMedia(el);
   el.querySelectorAll('[data-clear]').forEach(b => b.onclick = () => patch(b.dataset.clear, { status: 'cleared' }, 'Cleared'));
   el.querySelectorAll('[data-undo]').forEach(b => b.onclick = () => patch(b.dataset.undo, { status: 'open' }));
   // V0.20.4: a done note deleted for good
@@ -788,16 +794,17 @@ async function renderChat() {
   $('#view').innerHTML = backBar(chatArchived ? 'Archived chats' : 'Team chat') + (chatArchived ? `<button class="btn alt" id="c-unarch" style="width:100%;margin-bottom:8px">← Back to chats</button>` : `<div class="row chatbtns"><button class="btn newgrp" id="c-new"><span class="gcoin">${chatCoin()}</span> New chat</button><button class="btn alt newgrp" id="c-newgrp"><span class="gcoin">${groupCoin()}</span> New group</button></div>
     ${(r.archived || []).length ? `<button class="thread archrow" id="c-arch"><span class="av grp">🗄</span><span class="ttext"><b>Archived</b><span class="mute">${r.archived.length} chat${r.archived.length === 1 ? '' : 's'}</span></span>${r.archived.reduce((n, t) => n + t.unread, 0) ? `<span class="mute ttime">${r.archived.reduce((n, t) => n + t.unread, 0)} new</span>` : ''}</button>` : ''}`) + `
     ${chatArchived && !list.length ? '<div class="card mute">No archived chats.</div>' : ''}
-    ${chatArchived || chatPeople.length ? '' : `<div class="card mute">Nobody else is in SaDina yet.${me.perms?.editPeople ? ' Add people in Settings (the cog), Users.' : ' Ask your manager to add them.'}</div>`}<div class="card chatlist">${list.map(t => `<button class="thread" data-t="${esc(t.id)}">
+    ${chatArchived || chatPeople.length ? '' : `<div class="card mute">Nobody else is in SaDina yet.${me.perms?.editPeople ? ' Add people in Settings (the cog), Users.' : ' Ask your manager to add them.'}</div>`}<div class="card chatlist">${list.map(t => `<div class="tswipe" data-tsw="${esc(t.id)}"><button class="tarch" data-tarch="${esc(t.id)}">${chatArchived ? '📤<span>Unarchive</span>' : '🗄<span>Archive</span>'}</button><button class="thread" data-t="${esc(t.id)}">
       ${threadAv(t)}
       <span class="ttext"><b>${esc(t.name)}${t.voice ? ' <span class="mute">🎤</span>' : ''}${t.pinned ? ' <span class="mute" title="Pinned">📌</span>' : ''}${t.muted ? ' <span class="mute" title="Muted">🔕</span>' : ''}</b><span class="mute">${t.last ? esc((t.last.kind === 'system' ? '' : t.last.mine ? 'You: ' : t.id === 'team' || t.group ? t.last.fromName.split(' ')[0] + ': ' : '') + (t.last.voiceId ? '🎤 ' : '') + t.last.text).slice(0, 70) : t.id === 'team' ? `Everyone in ${esc(r.org || 'your organisation')}` : t.group ? esc(t.members.map(m => m.name.split(' ')[0]).join(', ')) : esc([t.title, t.org && t.org !== r.org ? t.org : ''].filter(Boolean).join(' · ') || 'Send a message')}</span></span>
-      ${t.unread ? `<span class="hbadge ${t.muted ? 'quiet' : ''}">${t.unread}</span>` : t.markedUnread ? '<span class="hbadge dot" aria-label="Marked unread"></span>' : t.last ? `<span class="mute ttime">${esc(chatTime(t.last.at))}</span>` : ''}</button>`).join('')}</div>`;
-  wireBack();
+      ${t.unread ? `<span class="hbadge ${t.muted ? 'quiet' : ''}">${t.unread}</span>` : t.markedUnread ? '<span class="hbadge dot" aria-label="Marked unread"></span>' : t.last ? `<span class="mute ttime">${esc(chatTime(t.last.at))}</span>` : ''}</button></div>`).join('')}</div>
+    ${list.length ? `<div class="mute" style="text-align:center;margin:-4px 0 8px">Swipe a chat left to ${chatArchived ? 'unarchive' : 'archive'} it.</div>` : ''}`;
+  wireBack(); wireChatSwipe(list);
   $('#c-newgrp')?.addEventListener('click', () => { groupForm = { name: '', pick: [] }; renderChat(); });
   $('#c-new')?.addEventListener('click', () => { contactsOpen = { q: '' }; renderChat(); });
   $('#c-arch')?.addEventListener('click', () => { chatArchived = true; renderChat(); });
   $('#c-unarch')?.addEventListener('click', () => { chatArchived = false; renderChat(); });
-  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group }; renderChat(); });
+  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { if (b.closest('.tswipe')?._swiped > Date.now() - 300) return; const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group }; renderChat(); });
   chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && renderChat(), 15000);
 }
 // V0.20.2: the '...' (More) menu on a chat, like WhatsApp. Everything here is for you only: nobody else's chat changes,
@@ -872,10 +879,12 @@ async function renderThread() {
     ${info ? `<div class="gbar"><div class="gmem">${info.members.map(m => `<span class="gm" title="${esc(m.name)}">${avatar(m, 'av sm')}<span>${esc(m.id === me.id ? 'You' : m.name.split(' ')[0])}</span></span>`).join('')}</div>
       <div class="row"><button class="btn alt sm" id="g-add">＋ Add people</button><button class="btn alt sm" id="g-ren">✎ Rename</button><button class="btn alt sm" id="g-leave">Leave</button>${me.role === 'admin' ? '<button class="btn bad sm" id="g-del">Delete group</button>' : ''}</div></div>` : ''}
     <div class="msgs" id="msgs"></div>
-    <div class="chatbar"><textarea id="c-text" rows="1" placeholder="${isText() ? 'Type a message' : 'Type, or talk'}"></textarea>
+    <div class="chatbar two"><textarea id="c-text" rows="2" placeholder="${isText() ? 'Type a message' : 'Type, or talk'}"></textarea>
+      <div class="cbtns"><label class="cattach" aria-label="Send a photo or video">📷<span>Photo or video</span><input type="file" id="c-file" accept="image/*,video/*" hidden></label><span class="cgap"></span>
       ${isText() ? '' : `<button class="bigbtn mic small" id="c-mic" aria-label="Talk"><span class="disc">${micCoin()}</span></button>`}
       <button class="bigbtn sun small" id="c-kb" aria-label="Type"><span class="disc">${keyboardCoin()}</span></button>
-      <button class="bigbtn sun small" id="c-send" aria-label="Send"><span class="disc">${planeCoin()}</span></button></div>`;   // V0.20 (review 27): box, mic, keyboard, send
+      <button class="bigbtn sun small" id="c-send" aria-label="Send"><span class="disc">${planeCoin()}</span></button></div></div>`;   // V0.21.4: the box on its own row (bigger), then photo or video, mic, keyboard, send
+  document.body.classList.add('inthread');   // V0.21.4: no bottom bar while a chat is open, so nothing covers the box
 
   let seen = '', msgOpen = null, keepScroll = false;
   const load = async () => {
@@ -890,9 +899,10 @@ async function renderThread() {
       if (m.deleted) return `${sep}<div class="msg ${m.mine ? 'mine' : ''} gone"><span>🚫 Message deleted by ${esc(m.deletedBy)}</span></div>`;
       const reacts = (m.reactions || []).length ? `<div class="mreacts ${m.mine ? 'mine' : ''}">${m.reactions.map(x => `<button class="rx ${x.mine ? 'on' : ''}" data-rx="${esc(m.id)}" data-e="${x.e}">${x.e}${x.n > 1 ? ' ' + x.n : ''}</button>`).join('')}</div>` : '';
       const acts = msgOpen === m.id ? `<div class="mact ${m.mine ? 'mine' : ''}">${['👍', '👎', '❤️', '😂', '🙂'].map(e => `<button data-rx="${esc(m.id)}" data-e="${e}" aria-label="React ${e}">${e}</button>`).join('')}${can.review() ? `<button class="mdel" data-mdel="${esc(m.id)}">🗑 Delete</button>` : ''}</div>` : '';
-      return `${sep}<div class="msg ${m.mine ? 'mine' : ''}" data-msg="${esc(m.id)}">${m.mine || !many ? '' : `<b class="mfrom">${esc(m.fromName)}</b>`}${m.voiceId ? `<button class="mplay" data-v="${esc(m.voiceId)}" aria-label="Play">▶</button>` : ''}<span>${esc(m.text)}</span>${m.original ? `<details class="mtr"><summary>Translated from ${esc(m.translatedFrom || 'another language')}${/Vakaviti|Rotuman/.test(m.translatedFrom || '') ? ', may not be exact' : ''}</summary>${esc(m.original)}</details>` : ''}<span class="mtime">${esc(new Date(m.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}${m.mine && !many ? `<span class="ticks ${m.read ? 'read' : ''}" aria-label="${m.read ? 'Read' : 'Sent'}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></div>${reacts}${acts}`; }).join('')
+      return `${sep}<div class="msg ${m.mine ? 'mine' : ''}" data-msg="${esc(m.id)}">${m.mine || !many ? '' : `<b class="mfrom">${esc(m.fromName)}</b>`}${m.voiceId ? `<button class="mplay" data-v="${esc(m.voiceId)}" aria-label="Play">▶</button>` : ''}${m.media ? mediaHtml(m.media) : ''}${m.text ? `<span>${esc(m.text)}</span>` : ''}${m.original ? `<details class="mtr"><summary>Translated from ${esc(m.translatedFrom || 'another language')}${/Vakaviti|Rotuman/.test(m.translatedFrom || '') ? ', may not be exact' : ''}</summary>${esc(m.original)}</details>` : ''}<span class="mtime">${esc(new Date(m.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}${m.mine && !many ? `<span class="ticks ${m.read ? 'read' : ''}" aria-label="${m.read ? 'Read' : 'Sent'}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></div>${reacts}${acts}`; }).join('')
       : `<p class="mute" style="text-align:center">No messages yet. Say bula!</p>`;
     document.querySelectorAll('.mplay').forEach(b => b.onclick = (e) => { e.stopPropagation(); playVoice(b.dataset.v, b); });
+    wireMedia($('#msgs'));
     // V0.20 (review 25): tap a message for 👍 👎 ❤️ 😂 🙂 (and Delete, for managers); tap a reaction under a message to add or take off yours
     document.querySelectorAll('[data-msg]').forEach(b => b.onclick = (e) => { if (e.target.closest('details,a,button')) return; msgOpen = msgOpen === b.dataset.msg ? null : b.dataset.msg; seen = ''; keepScroll = true; load(); });
     document.querySelectorAll('[data-rx]').forEach(b => b.onclick = async () => { try { await api(`/chat/${encodeURIComponent(th.id)}/${encodeURIComponent(b.dataset.rx)}/react`, { method: 'POST', json: { emoji: b.dataset.e } }); msgOpen = null; seen = ''; keepScroll = true; load(); } catch (e) { toast(e.message); } });
@@ -901,9 +911,16 @@ async function renderThread() {
   };
   const send = async (body) => { try { await api('/chat/' + encodeURIComponent(th.id), { method: 'POST', ...body }); seen = ''; await load(); } catch (e) { toast(e.message); } };
   $('#c-kb').onclick = () => { $('#c-text').focus(); };   // V0.20 (review 27): the keyboard button opens the keyboard
-  $('#c-back').onclick = () => { chatThread = null; chatMenu = false; renderChat(); };
+  // V0.21.4: the box grows with what you type (up to about half the screen)
+  const grow = () => { const t = $('#c-text'); if (!t) return; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 4, innerHeight * 0.45) + 'px'; };
+  $('#c-text').addEventListener('input', grow);
+  // V0.21.4: a photo or video, with the words in the box as its caption
+  $('#c-file').onchange = async (e) => { const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+    const up = await uploadMedia(f); if (!up) return;
+    const cap = $('#c-text').value.trim(); $('#c-text').value = ''; grow(); await send({ json: { mediaId: up.id, text: cap } }); };
+  $('#c-back').onclick = () => { chatThread = null; chatMenu = false; document.body.classList.remove('inthread'); renderChat(); };
   $('#c-more').onclick = () => { chatMenu = !chatMenu; if (chatMenu) chatMore(th); else $('#chatmenu').innerHTML = ''; };   // V0.20.2
-  $('#c-send').onclick = () => { const t = $('#c-text').value.trim(); if (!t) return toast('Type a message first'); $('#c-text').value = ''; send({ json: { text: t } }); };
+  $('#c-send').onclick = () => { const t = $('#c-text').value.trim(); if (!t) return toast('Type a message first'); $('#c-text').value = ''; grow(); send({ json: { text: t } }); };
   $('#c-mic')?.addEventListener('click', async () => {
     const b = $('#c-mic');
     if (cfg.providers.stt.configured) {   // record; the server writes it down and keeps the recording so others can play it
@@ -1537,6 +1554,86 @@ async function drawWorkTypesCard() {
   const save = async (types) => { try { await api('/worktypes', { method: 'PUT', json: { types, ...(r.orgs ? { org: r.org } : {}) } }); toast('Types of work saved'); drawWorkTypesCard(); } catch (e) { toast(e.message); } };
   $('#wt-save').onclick = () => save($('#wt-list').value.split('\n'));
   $('#wt-reset').onclick = () => { if (confirm(`Go back to: ${r.defaults.join(', ')}?`)) save(r.defaults); };
+}
+
+// ---------- V0.21.4: photos and videos (Chat and Notes), and the media viewer ----------
+const mediaUrl = (id) => `/api/media/${encodeURIComponent(id)}${tokenQ()}`;
+function mediaHtml(md, small) {
+  if (md.kind === 'photo') return `<button class="mmedia ${small ? 'small' : ''}" data-media="${esc(md.id)}" data-mk="photo" aria-label="Open photo"><img alt="Photo" loading="lazy" src="${mediaUrl(md.id)}"></button>`;
+  if (md.kind === 'video') return small ? `<button class="mmedia small vid" data-media="${esc(md.id)}" data-mk="video" aria-label="Play video">🎥 Video ▶</button>`
+    : `<video class="mvideo" controls playsinline preload="metadata" src="${mediaUrl(md.id)}#t=0.1"></video>`;
+  return '<span class="mute">(photo or video no longer here)</span>';
+}
+function wireMedia(root) { root?.querySelectorAll('[data-media]').forEach(b => b.onclick = (e) => { e.stopPropagation(); showMedia(b.dataset.media, b.dataset.mk); }); }
+function showMedia(id, kind) {
+  document.querySelector('.lightbox')?.remove();
+  const el = document.createElement('div'); el.className = 'lightbox'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', kind === 'video' ? 'Video' : 'Photo');
+  el.innerHTML = `<div class="lbbar"><span>${kind === 'video' ? 'Video' : 'Photo'}</span><a class="lbbtn" href="${mediaUrl(id)}" target="_blank" rel="noopener">Open</a><button class="lbbtn" id="lb-x" aria-label="Close">✕</button></div>
+    <div class="lbimg">${kind === 'video' ? `<video controls playsinline autoplay src="${mediaUrl(id)}" style="max-width:100%;max-height:100%;margin:auto"></video>` : `<img alt="Photo" src="${mediaUrl(id)}">`}</div>`;
+  document.body.appendChild(el);
+  const close = () => { el.remove(); document.removeEventListener('keydown', key); }, key = (e) => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', key); el.querySelector('#lb-x').onclick = close; el.onclick = (e) => { if (e.target === el) close(); };
+  const img = el.querySelector('img'); if (img) img.onclick = () => img.classList.toggle('big');
+}
+// Photos are made smaller on the phone first; videos go as they are (up to 60 MB)
+async function uploadMedia(f) {
+  const video = /^video\//.test(f.type) || /\.(mov|mp4|m4v|webm|3gp)$/i.test(f.name || '');
+  if (video && f.size > 60 * 1024 * 1024) { toast(`That video is ${Math.round(f.size / 1048576)} MB. The limit is 60 MB, about a minute. Send a shorter one.`); return null; }
+  const fd = new FormData();
+  try { fd.append('file', video ? f : await shrinkPhoto(f, { maxSide: 2000 }), video ? (f.name || 'video.mp4') : 'photo.jpg'); } catch { fd.append('file', f); }
+  try { return await withBusy(video ? 'Sending the video' : 'Sending the photo', () => api('/media', { method: 'POST', body: fd })); } catch (e) { toast(e.message); return null; }
+}
+// Chats list: swipe a chat left for Archive (or Unarchive in Archived), like WhatsApp
+function wireChatSwipe(list) {
+  const W = 96;
+  document.querySelectorAll('.tswipe').forEach(row => {
+    const body = row.querySelector('.thread'); let x0 = null, y0 = 0, dx = 0, drag = false, pid = null;
+    const set = (v, anim) => { body.style.transition = anim ? 'transform .18s' : 'none'; body.style.transform = v ? `translateX(${v}px)` : ''; };
+    body.addEventListener('pointerdown', (e) => { x0 = e.clientX; y0 = e.clientY; drag = false; pid = e.pointerId; });
+    body.addEventListener('pointermove', (e) => {
+      if (x0 == null || e.pointerId !== pid) return; const mx = e.clientX - x0, my = e.clientY - y0;
+      if (!drag) { if (Math.abs(my) > 12 && Math.abs(my) > Math.abs(mx)) { x0 = null; return; } if (Math.abs(mx) < 10) return; drag = true;
+        document.querySelectorAll('.tswipe.opened').forEach(o => { if (o !== row) { o.classList.remove('opened'); o.querySelector('.thread').style.transform = ''; } }); try { body.setPointerCapture(pid); } catch {} }
+      dx = Math.min(0, Math.max(-W - 20, (row.classList.contains('opened') ? -W : 0) + mx)); set(dx);
+    });
+    const end = () => { if (x0 == null) return; x0 = null; if (!drag) return; const on = dx < -W / 2; row.classList.toggle('opened', on); set(on ? -W : 0, true); row._swiped = Date.now(); };
+    body.addEventListener('pointerup', end); body.addEventListener('pointercancel', end);
+    row.querySelector('[data-tarch]').onclick = async (ev) => { ev.stopPropagation(); const t = list.find(x => x.id === row.dataset.tsw); if (!t) return;
+      try { await api(`/chat/${encodeURIComponent(t.id)}/prefs`, { method: 'POST', json: { archived: !chatArchived } }); toast(chatArchived ? 'Back in your chats' : 'Archived. Find it under Archived at the top of Chats.'); } catch (e) { toast(e.message); }
+      renderChat(); };
+  });
+}
+
+// ---------- V0.21.4: "A new version is ready", like a phone update, and What's new ----------
+// The open app checks the version every few minutes and whenever it comes back on screen. A new one shows a bar with Update;
+// after the update, What's new shows once. Account shows the version and the date it came out.
+let updateBar = false;
+async function checkVersion() {
+  if (!cfg?.version || updateBar) return;
+  let v; try { v = await (await fetch('/api/version', { cache: 'no-store' })).json(); } catch { return; }
+  if (!v?.version || v.version === cfg.version) return;
+  updateBar = true; const el = document.createElement('div'); el.className = 'updbar'; el.setAttribute('role', 'status');
+  el.innerHTML = `<span><b>A new version of SaDina is ready</b><small>${esc(v.version)}${v.released ? ' · ' + esc(longDate(v.released)) : ''}${v.notes?.[0] ? ' · ' + esc(v.notes[0]) : ''}</small></span><button class="btn sm" id="upd-go">Update</button><button class="lbbtn" id="upd-x" aria-label="Later">✕</button>`;
+  document.body.appendChild(el);
+  el.querySelector('#upd-go').onclick = async () => { el.querySelector('#upd-go').textContent = 'Updating…'; try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); } catch {} location.reload(); };
+  el.querySelector('#upd-x').onclick = () => { el.remove(); setTimeout(() => { updateBar = false; }, 30 * 60000); };
+}
+const longDate = (d) => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+async function showWhatsNew(all) {
+  let v; try { v = await (await fetch('/api/version', { cache: 'no-store' })).json(); } catch { return; }
+  document.querySelector('.wnsheet')?.remove();
+  const list = all ? v.history : v.history.filter(r => r.version === v.version);
+  const el = document.createElement('div'); el.className = 'wnsheet'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', "What's new");
+  el.innerHTML = `<div class="wncard"><div class="wnhead"><img class="wncoin" src="/icon-192.png" alt=""><div><b>What's new in SaDina</b><small>Version ${esc(v.version)}${v.released ? ' · updated ' + esc(longDate(v.released)) : ''}</small></div></div>
+    ${list.map(r => `<div class="wnver">${all ? `<b>${esc(r.version)}</b> <span class="mute">${esc(longDate(r.date))}</span>` : ''}<ul>${r.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>`).join('')}
+    <button class="btn" id="wn-ok" style="width:100%">OK</button></div>`;
+  document.body.appendChild(el); el.querySelector('#wn-ok').onclick = () => el.remove(); el.onclick = (e) => { if (e.target === el) el.remove(); };
+}
+function afterUpdate() {
+  const k = 'sadina_seen_version', seen = localStorage.getItem(k);
+  if (seen && seen !== cfg.version) showWhatsNew(false);   // updated since this phone last opened SaDina
+  try { localStorage.setItem(k, cfg.version); } catch {}
+  setInterval(checkVersion, 5 * 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkVersion(); });
 }
 
 async function renderMore() {
@@ -2206,6 +2303,8 @@ async function renderAccount() {
       </div></div>
     <div class="card acc"><h3>General</h3>
       <div class="item" style="cursor:default"><span>Version</span><b>sadinaOS ${esc(cfg.version || '')}</b></div>
+      <div class="item" style="cursor:default"><span>Updated</span><b>${cfg.released ? esc(longDate(cfg.released)) : '–'}</b></div>
+      <button class="btn alt sm" id="a-whatsnew" style="margin:6px 0">What's new</button> <button class="btn alt sm" id="a-checkupd" style="margin:6px 0">Check for an update</button>
       <div class="item" style="cursor:default"><span>Signed in as</span><span>${esc(me.email || me.name)}</span></div>
       <div class="item" style="cursor:default"><span>Organisation</span><span>${esc(me.org || '–')}</span></div></div>`;
   wireEyes();
@@ -2213,6 +2312,8 @@ async function renderAccount() {
   $('#a-save1').onclick = () => saveMe({ firstName: $('#a-first').value, lastName: $('#a-last').value, dob: $('#a-dob').value }, 'Saved');
   $('#a-save2').onclick = () => saveMe({ email: $('#a-email').value, phone: $('#a-phone').value }, 'Saved');
   $('#a-pw')?.addEventListener('click', () => { accOpen = 'pw'; renderAccount(); setTimeout(() => $('#a-p1')?.focus(), 50); });
+  $('#a-whatsnew')?.addEventListener('click', () => showWhatsNew(true));   // V0.21.4
+  $('#a-checkupd')?.addEventListener('click', async () => { updateBar = false; await checkVersion(); if (!document.querySelector('.updbar')) toast(`You have the latest version (${cfg.version}).`); });
   $('#a-out').onclick = async () => { if (!confirm('Sign out SaDina on every other phone and computer? This one stays signed in.')) return; try { const r = await api('/me/signout-others', { method: 'POST', json: {} }); toast(r.sessions ? `Signed out on ${r.sessions} other${r.sessions === 1 ? '' : 's'}` : 'You were not signed in anywhere else'); } catch (e) { toast(e.message); } };
   $('#a-pwcancel')?.addEventListener('click', () => { accOpen = null; renderAccount(); });
   $('#a-pwsave')?.addEventListener('click', async () => {
@@ -2467,7 +2568,7 @@ function openUserSheet() {
   $('#sh-set').onclick = () => { closeSheet(); go('more'); }; $('#sh-acc').onclick = () => { closeSheet(); go('account'); }; $('#sh-out').onclick = signOut; $('#sh-close').onclick = closeSheet;
 }
 const views = { gmonth: renderGeneralMonth, home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
-function go(t) { if (t !== 'more' && tab !== 'more') lastScreen = tab; clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
+function go(t) { if (t !== 'more' && tab !== 'more') lastScreen = tab; document.body.classList.remove('inthread'); clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
   if (t === 'chat') setChatBadge(0); $('#gear')?.classList.toggle('on', ['more', 'rocks', 'users'].includes(t)); window.scrollTo(0, 0); Promise.resolve().then(views[t]).catch(e => toast(e.message)); }
 // V0.17 (review: after "Switch to voice and text" there was no way back). One tap goes back to Voice only: from Settings, and from a
 // big button on Home for anyone who came from Voice only.
@@ -2513,6 +2614,6 @@ async function boot() {
   // V0.21.3: tapping a chat alert opens that chat (SaDina already open: a message from the service worker; closed: ?chat= in the address)
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open-chat' && e.data.thread) openChatFrom(e.data.thread); });
   const fromAlert = new URLSearchParams(location.search).get('chat'); if (fromAlert) { history.replaceState({}, '', '/'); openChatFrom(fromAlert); }
-  pushRefresh();
+  pushRefresh(); afterUpdate();
 }
 boot();

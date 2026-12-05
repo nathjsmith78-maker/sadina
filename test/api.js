@@ -1352,6 +1352,44 @@ try {
     const d = new Date(today + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - 1);
     assert.equal((await call('GET', `/daily?day=${d.toISOString().slice(0, 10)}`, { token: M.tok })).body.atWork, null, 'only on today\'s report');
   });
+  // ================= V0.21.4: photos and videos; the version and what's new =================
+  await t('V0.21.4: photos and videos in Chat: sent with a caption, seen only by who can see the message, gone when the message is deleted', async () => {
+    const meM = (await call('GET', '/me', { token: M.tok })).body.user, meW = (await call('GET', '/me', { token: W.tok })).body.user;
+    const up = async (tok, blob, name) => { const fd = new FormData(); fd.append('file', blob, name); return call('POST', '/media', { token: tok, form: fd }); };
+    const img = await sharp({ create: { width: 3000, height: 1800, channels: 3, background: '#3a7' } }).jpeg().toBuffer();
+    const ph = (await up(W.tok, new Blob([img], { type: 'image/jpeg' }), 'p.jpg')).body; assert.equal(ph.kind, 'photo'); assert.ok(ph.size < img.length, 'made smaller');
+    const vid = Buffer.alloc(200000, 7), vd = (await up(W.tok, new Blob([vid], { type: 'video/quicktime' }), 'clip.mov')).body; assert.equal(vd.kind, 'video'); assert.equal(vd.size, vid.length, 'kept as it is');
+    assert.equal((await up(W.tok, new Blob([Buffer.from('not a picture')], { type: 'image/png' }), 'x.png')).status, 400);
+    assert.equal((await call('POST', `/chat/${meM.id}`, { token: W.tok, json: { mediaId: ph.id, text: 'The broken fence' } })).status, 200);
+    assert.equal((await call('POST', `/chat/${meM.id}`, { token: W.tok, json: { mediaId: vd.id } })).status, 200, 'no words needed');
+    assert.equal((await call('POST', `/chat/${meW.id}`, { token: M.tok, json: { mediaId: ph.id } })).status, 400, 'only your own upload');
+    const msgs = (await call('GET', `/chat/${meW.id}`, { token: M.tok })).body, a = msgs.find(m => m.media?.id === ph.id), b = msgs.find(m => m.media?.id === vd.id);
+    assert.equal(a.text, 'The broken fence'); assert.equal(a.media.kind, 'photo'); assert.equal(b.media.kind, 'video');
+    const th = (await call('GET', '/chat/threads', { token: M.tok })).body.threads.find(x => x.id === meW.id); assert.match(th.last.text, /🎥 Video/, 'the chats list says what it is');
+    assert.equal((await call('GET', `/media/${ph.id}`, { token: M.tok })).status, 200, 'the person it went to');
+    assert.equal((await call('GET', `/media/${ph.id}`, { token: koto })).status, 404, 'nobody else');
+    const r = await fetch(`${B}/media/${vd.id}`, { headers: { authorization: 'Bearer ' + M.tok, range: 'bytes=0-999' } }); assert.equal(r.status, 206, 'video streams in parts (iPhone needs this)'); assert.equal((await r.arrayBuffer()).byteLength, 1000);
+    // the team group: everyone in the organisation sees it
+    const tp = (await up(M.tok, new Blob([img], { type: 'image/jpeg' }), 't.jpg')).body; await call('POST', '/chat/team', { token: M.tok, json: { mediaId: tp.id, text: 'Team photo' } });
+    assert.equal((await call('GET', `/media/${tp.id}`, { token: W.tok })).status, 200); assert.equal((await call('GET', `/media/${tp.id}`, { token: koto })).status, 404);
+    assert.equal((await call('DELETE', `/chat/${meW.id}/${a.id}`, { token: M.tok })).status, 200);
+    assert.equal((await call('GET', `/media/${ph.id}`, { token: W.tok })).status, 404, 'a deleted message takes its photo with it');
+  });
+  await t('V0.21.4: photos and videos in Notes: a new to-do with the photo; the manager can see it; deleted with the note', async () => {
+    const img = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#a73' } }).png().toBuffer();
+    const fd = new FormData(); fd.append('file', new Blob([img], { type: 'image/png' }), 'n.png'); const ph = (await call('POST', '/media', { token: W.tok, form: fd })).body;
+    const td = (await call('POST', '/todos/media', { token: W.tok, json: { mediaId: ph.id, text: 'Leak under the sink' } })).body; assert.equal(td.text, 'Leak under the sink'); assert.equal(td.media.kind, 'photo');
+    assert.ok((await call('GET', '/todos', { token: W.tok })).body.items.some(i => i.id === td.id && i.media?.id === ph.id));
+    assert.equal((await call('GET', `/media/${ph.id}`, { token: M.tok })).status, 200, 'their manager'); assert.equal((await call('GET', `/media/${ph.id}`, { token: koto })).status, 404);
+    const fd2 = new FormData(); fd2.append('file', new Blob([img], { type: 'image/png' }), 'n2.png'); const p2 = (await call('POST', '/media', { token: W.tok, form: fd2 })).body;
+    assert.equal((await call('POST', '/todos/media', { token: W.tok, json: { mediaId: p2.id } })).body.text, 'Photo', 'no words: called Photo');
+    await call('PATCH', `/todos/${td.id}`, { token: W.tok, json: { status: 'done' } });
+    assert.equal((await call('DELETE', `/todos/${td.id}`, { token: W.tok })).status, 200); assert.equal((await call('GET', `/media/${ph.id}`, { token: W.tok })).status, 404, 'gone with the note');
+  });
+  await t('V0.21.4: the version, the date it came out and what is new, for the update bar and Account', async () => {
+    const v = (await call('GET', '/version')).body; assert.match(v.version, /^0\.21\.\d/); assert.match(v.released, /^\d{4}-\d{2}-\d{2}$/); assert.ok(v.notes.length >= 1); assert.ok(v.history.length >= 2);
+    assert.equal((await call('GET', '/me', { token: W.tok })).body.released, v.released); assert.equal((await call('GET', '/public')).body.version, v.version);
+  });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);
     assert.equal((await call('POST', '/backup', { token: M.tok, json: {} })).status, 403);

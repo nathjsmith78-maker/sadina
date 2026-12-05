@@ -647,3 +647,33 @@ img.thumb{cursor:zoom-in}
 
 /* V0.21.2: problem reports */
 .pbthumb{width:64px;height:96px;object-fit:cover;border-radius:8px;border:1px solid var(--line);margin-left:8px;flex:none}.pbrow.fixed{opacity:.75}
+
+/* V0.21.4: inside a chat the bottom bar hides and the message box sits at the bottom, on its own row, growing as you type */
+body.inthread nav{display:none}
+body.inthread .chatbar{bottom:0;padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+.chatbar.two{flex-direction:column;align-items:stretch;gap:6px}
+.chatbar.two textarea{width:100%;min-height:64px;max-height:45vh;font-size:17px;line-height:1.35}
+.chatbar.two .cbtns{display:flex;align-items:center;gap:8px}.chatbar.two .cgap{flex:1}
+.cattach{display:flex;align-items:center;gap:6px;font-size:26px;padding:6px 12px;border:2px solid var(--line);border-radius:999px;background:#fff;cursor:pointer}
+.cattach span{font-size:14px;font-weight:700}
+body.inthread .msgs{padding-bottom:200px}
+.mmedia{display:block;border:0;padding:0;margin:4px 0;background:none;cursor:zoom-in;border-radius:12px;overflow:hidden;max-width:240px}
+.mmedia img{display:block;width:100%;max-height:300px;object-fit:cover;border-radius:12px}
+.mmedia.small{max-width:120px;margin-top:6px}.mmedia.small img{max-height:120px}
+.mmedia.vid{padding:8px 12px;border:2px solid var(--line);background:#fff;font-weight:700;cursor:pointer;max-width:none}
+.mvideo{display:block;width:240px;max-width:100%;max-height:320px;border-radius:12px;margin:4px 0;background:#000}
+.nphoto{display:inline-block}
+/* chats list: swipe left for Archive */
+.tswipe{position:relative;overflow:hidden}
+.tswipe .thread{position:relative;z-index:1;background:var(--card);touch-action:pan-y;width:100%}
+.tarch{position:absolute;top:0;right:0;bottom:0;width:96px;border:0;background:#5B6B7A;color:#fff;font:inherit;font-weight:800;font-size:22px;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer}
+.tarch span{font-size:13px}
+/* the update bar and What's new */
+.updbar{position:fixed;left:8px;right:8px;top:calc(8px + env(safe-area-inset-top));z-index:60;display:flex;align-items:center;gap:8px;background:#2B1B12;color:#fff;border-radius:16px;padding:10px 12px;box-shadow:0 6px 24px rgba(0,0,0,.25);max-width:560px;margin:0 auto}
+.updbar span{flex:1;display:flex;flex-direction:column}.updbar small{opacity:.8;font-size:12px}
+.updbar .btn{margin:0}
+.wnsheet{position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center}
+.wncard{background:var(--card,#fff);width:100%;max-width:560px;border-radius:22px 22px 0 0;padding:18px 18px calc(18px + env(safe-area-inset-bottom));max-height:85vh;overflow:auto}
+.wnhead{display:flex;gap:12px;align-items:center;margin-bottom:10px}.wnhead div{display:flex;flex-direction:column}.wnhead small{color:#7a6a5e}
+.wncoin{width:52px;height:52px;border-radius:14px}
+.wnver ul{margin:6px 0 12px 18px;padding:0}.wnver li{margin:4px 0}
