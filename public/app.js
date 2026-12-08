@@ -1656,6 +1656,55 @@ function afterUpdate() {
   setInterval(checkVersion, 5 * 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) checkVersion(); });
 }
 
+// ---------- V0.21.6: Metrics (the admin only), and the check-in that counts time in the app ----------
+// While SaDina is open on screen, it checks in once a minute with the screen being used; nothing is sent while it is hidden.
+function startPing() {
+  const ping = () => { if (document.hidden || !me) return; fetch('/api/ping', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + localStorage.getItem('mpl_token') },
+    body: JSON.stringify({ screen: me.profile === 'voice' ? 'voice' : tab, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true }), keepalive: true }).catch(() => {}); };
+  ping(); setInterval(ping, 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) ping(); });
+}
+let metricsDays = 30;
+const AREA_NAME = { home: 'Home', chat: 'Chat', notes: 'Notes', time: 'Schedule & timesheets', receipts: 'Receipts', daily: 'Daily Report', gmonth: 'Monthly Report', vat: 'VAT', files: 'Shares', account: 'Account', more: 'Settings', person: "A person's page", people: 'Users', metrics: 'Metrics', voice: 'Voice only', other: 'Other' };
+async function renderMetrics() {
+  if (me.role !== 'admin') return go('home');
+  let m; try { m = await api('/metrics?days=' + metricsDays); } catch (e) { toast(e.message); return go('more'); }
+  if (tab !== 'metrics') return;
+  const t = m.tiles, hm = (min) => min >= 60 ? `${Math.floor(min / 60)}h ${String(Math.round(min % 60)).padStart(2, '0')}m` : `${Math.round(min)} min`;
+  const ago = (iso) => { if (!iso) return 'never'; const s = (Date.now() - Date.parse(iso)) / 1000; return s < 300 ? 'now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`; };
+  const when = (iso) => new Date(iso).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const maxDay = Math.max(1, ...m.days.map(d => d.minutes)), maxScreen = Math.max(1, ...m.screens.map(s => s.minutes)), maxCountry = Math.max(1, ...m.countries.map(c => c.minutes));
+  $('#view').innerHTML = backBar('Metrics') + `
+    <div class="chips" style="margin:-2px 0 10px">${[7, 14, 30, 90].map(n => `<button class="chip ${n === metricsDays ? 'on' : ''}" data-mdays="${n}">Last ${n} days</button>`).join('')}</div>
+    ${m.estimatedBefore ? `<div class="dwarn">Before ${esc(dname(m.estimatedBefore.slice(0, 10)))}, time and visits are <b>estimated</b> from what people did (receipts, clock, shifts, chat, notes, Daily Report). Countries and devices start from then.</div>` : ''}
+    <div class="mtiles">
+      <div><small>Used SaDina</small><b>${t.activePeople}<span> of ${t.people}</span></b></div>
+      <div><small>Time in SaDina</small><b>${hm(t.minutes)}</b><span>${t.sessions} visits · ${t.avgSession} min each</span></div>
+      <div><small>Sign-ins</small><b>${t.signIns}</b><span class="${t.failed ? 'neg' : ''}">${t.failed} failed</span></div>
+      <div><small>On now</small><b>${t.onlineNow}</b><span>${t.countries} ${t.countries === 1 ? 'country' : 'countries'}</span></div></div>
+    <div class="card"><b>Each day</b> <span class="mute">time in SaDina · people</span>
+      <div class="mbars">${m.days.map(d => `<div class="mbar" title="${esc(d.day)}: ${hm(d.minutes)}, ${d.people} people, ${d.signIns} sign-ins"><i style="height:${Math.max(2, Math.round(d.minutes / maxDay * 100))}%"></i><span>${d.people || ''}</span></div>`).join('')}</div>
+      <div class="mbaraxis"><span>${esc(dname(m.period.from))}</span><span>${esc(dname(m.period.to))}</span></div></div>
+    <div class="card"><b>People</b> <span class="mute">most time first</span>
+      ${m.people.filter(p => p.used).map(p => `<details class="mperson"><summary><div><b>${esc(p.name)}</b> <span class="mute">${esc(p.org)}${p.role ? ' · ' + esc(p.role) : ''}</span>
+          <div class="mute">${p.signIns} sign-in${p.signIns === 1 ? '' : 's'} · ${p.sessions} visit${p.sessions === 1 ? '' : 's'} · ${p.daysActive} day${p.daysActive === 1 ? '' : 's'} · last seen ${esc(ago(p.lastSeen))}</div></div>
+          <div class="dright"><b>${hm(p.minutes)}</b>${p.countries.length ? `<span>${p.countries.map(c => c.flag).join(' ')}</span>` : ''}</div></summary>
+        <div class="mute" style="padding:4px 2px 8px">${p.estimatedMinutes ? `${hm(p.estimatedMinutes)} of this is estimated. ` : ''}Average visit ${p.avgSession} min.${p.failed ? ` <span class="bad">${p.failed} failed sign-in${p.failed === 1 ? '' : 's'}.</span>` : ''}<br>
+          Countries: ${p.countries.length ? p.countries.map(c => `${c.flag} ${esc(c.name)}`).join(', ') : 'not recorded yet'}<br>Devices: ${p.devices.length ? esc(p.devices.join('; ')) : 'not recorded yet'}
+          ${p.lastSignIn ? `<br>Last sign-in: ${esc(when(p.lastSignIn))}` : ''}</div></details>`).join('') || '<div class="mute">Nobody yet in this period.</div>'}
+      ${m.neverUsed.length ? `<div style="margin-top:8px"><b>Not used in this period</b><div class="mute">${m.neverUsed.map(p => `${esc(p.name)}${p.org ? ` (${esc(p.org)})` : ''}`).join(', ')}</div></div>` : ''}</div>
+    <div class="card"><b>Countries</b>${m.countries.map(c => `<div class="mrow"><span>${c.flag} ${esc(c.name)} <small class="mute">${c.people} ${c.people === 1 ? 'person' : 'people'} · ${c.signIns} sign-ins</small></span><b>${hm(c.minutes)}</b><i style="width:${Math.round(c.minutes / maxCountry * 100)}%"></i></div>`).join('') || '<div class="mute">None recorded yet.</div>'}
+      <div class="mute" style="margin-top:6px">From the internet address, looked up on SaDina's own server (GeoLite2 data by MaxMind). A VPN shows the VPN's country. Visits before tracking began have no country, so they aren't in this list.</div></div>
+    <div class="card"><b>Parts of SaDina used</b>${m.screens.map(s => `<div class="mrow"><span>${esc(AREA_NAME[s.screen] || s.screen)} <small class="mute">${s.people} ${s.people === 1 ? 'person' : 'people'}</small></span><b>${hm(s.minutes)}</b><i style="width:${Math.round(s.minutes / maxScreen * 100)}%"></i></div>`).join('') || '<div class="mute">Nothing yet.</div>'}</div>
+    <details class="card dsec" ${m.failedByName.length ? '' : ''}><summary>Recent sign-ins <span class="mute">${m.recent.length}</span>${t.failed ? ` <span class="bad">${t.failed} failed</span>` : ''}</summary>
+      ${m.recent.map(l => `<div class="drow"><div><b>${esc(l.name || '?')}</b> ${l.ok ? '' : `<span class="bad">failed${l.reason ? ': ' + esc(l.reason) : ''}</span>`}<div class="mute">${esc(when(l.at))} · ${l.flag} ${esc(l.countryName)} · ${esc(l.device || '')}</div></div></div>`).join('') || '<div class="mute">None recorded yet. Sign-ins are recorded from this version on.</div>'}
+      ${m.failedByName.length ? `<div style="margin-top:6px"><b>Failed sign-ins by name</b><div class="mute">${m.failedByName.map(f => `${esc(f.name)}: ${f.count}`).join(' · ')}</div></div>` : ''}</details>
+    <div class="row" style="margin:4px 0 10px"><button class="btn alt" id="m-xlsx" style="flex:1">⬇ Excel</button><button class="btn alt" id="m-pdf" style="flex:1">⬇ PDF</button></div>
+    <div class="mute" style="margin-bottom:12px">Only the admin sees this page. Time in SaDina counts while the app is open on screen. Sign-ins and visits are kept for 400 days.</div>`;
+  document.querySelectorAll('[data-mdays]').forEach(b => b.onclick = () => { metricsDays = +b.dataset.mdays; renderMetrics(); });
+  $('#m-xlsx').onclick = () => download('/metrics/export?days=' + metricsDays, 'Building the metrics');
+  $('#m-pdf').onclick = () => download('/metrics/export?days=' + metricsDays + '&format=pdf', 'Building the metrics');
+}
+
 async function renderMore() {
   const mem = (me.autonomy || 0) >= 1 ? await api('/agent/memory').catch(() => []) : [];
   const assistantCard = (me.autonomy || 0) >= 1 ? `<div class="card"><b>Assistant</b>
@@ -1670,9 +1719,10 @@ async function renderMore() {
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
       ${me.perms?.editPeople ? `<button class="btn alt" id="users">👥 Users</button>` : ''}
       <button class="btn alt" id="out">Sign out</button></div></div>
-  <div id="wt-card"></div>${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
+  ${me.role === 'admin' ? `<div class="card"><b>📊 Metrics</b><div class="mute">Who uses SaDina, how often and for how long, from which country and device, and failed sign-ins. Only you see this.</div><button class="btn alt" id="m-open" style="width:100%;margin-top:8px">Open metrics</button></div>` : ''}<div id="wt-card"></div>${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
   $('#ss-open')?.addEventListener('click', () => sheetStyleCard());
   wireProblems(); drawWorkTypesCard();
+  $('#m-open')?.addEventListener('click', () => go('metrics'));
   // V0.20.1 (review 0.20): the admin's list of every group chat, with Delete
   const groupsCard = async () => { const box = $('#gc-box'); if (!box) return; let gs; try { gs = await api('/chat/groups-all'); } catch (e) { return toast(e.message); }
     box.innerHTML = gs.length ? gs.map(g => `<div class="item" style="cursor:default"><span><b>${esc(g.name)}</b><br><span class="mute">${g.members.length} people · ${g.messages} message${g.messages === 1 ? '' : 's'}</span><br><span class="mute">${esc(g.members.join(', '))}</span></span><button class="btn bad sm" data-gdel="${esc(g.id)}" data-gname="${esc(g.name)}">Delete</button></div>`).join('') : '<p class="mute">No group chats.</p>';
@@ -2587,7 +2637,7 @@ function openUserSheet() {
   bg.onclick = (e) => e.target === bg && closeSheet();
   $('#sh-set').onclick = () => { closeSheet(); go('more'); }; $('#sh-acc').onclick = () => { closeSheet(); go('account'); }; $('#sh-out').onclick = signOut; $('#sh-close').onclick = closeSheet;
 }
-const views = { gmonth: renderGeneralMonth, home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
+const views = { metrics: renderMetrics, gmonth: renderGeneralMonth, home: renderHome, chat: renderChat, time: renderTime, receipts: renderReceipts, notes: renderNotes, files: renderFiles, rocks: renderRocks, more: renderMore, account: renderAccount, users: renderUsers, vat: renderVatSoFar, daily: renderDaily, person: renderPerson };
 function go(t) { if (t !== 'more' && tab !== 'more') lastScreen = tab; document.body.classList.remove('inthread'); clearInterval(teamTimer); clearInterval(chatTimer); if (t !== 'chat') { chatThread = null; groupForm = null; contactsOpen = null; } if (t !== 'daily') dailyDraft = null; tab = t; open = null; approving = null; editing = null; fixing = null; schedFor = null; document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === t || (b.dataset.tab === 'home' && ['notes', 'time', 'receipts'].includes(t))));
   if (t === 'chat') setChatBadge(0); $('#gear')?.classList.toggle('on', ['more', 'rocks', 'users'].includes(t)); window.scrollTo(0, 0); Promise.resolve().then(views[t]).catch(e => toast(e.message)); }
 // V0.17 (review: after "Switch to voice and text" there was no way back). One tap goes back to Voice only: from Settings, and from a
@@ -2634,6 +2684,6 @@ async function boot() {
   // V0.21.3: tapping a chat alert opens that chat (SaDina already open: a message from the service worker; closed: ?chat= in the address)
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open-chat' && e.data.thread) openChatFrom(e.data.thread); });
   const fromAlert = new URLSearchParams(location.search).get('chat'); if (fromAlert) { history.replaceState({}, '', '/'); openChatFrom(fromAlert); }
-  pushRefresh(); afterUpdate();
+  pushRefresh(); afterUpdate(); startPing();
 }
 boot();

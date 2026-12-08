@@ -261,3 +261,26 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.deepEqual(readSchedule('please add a shift from monday 1st december from 9am to 5pm until friday', T).map(g => [g.days.length, g.start, g.end]), [[4, '09:00', '17:00']], 'voice only too');
   console.log('V0.21.5 date range checks passed');
 }
+
+// ---- V0.21.6: metrics
+{
+  const { summarise, deviceOf, maskIp, flagOf } = await import('../lib/metrics.js');
+  assert.equal(deviceOf('Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1', true), 'iPhone · Safari · Home Screen app');
+  assert.equal(deviceOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'), 'Windows · Chrome');
+  assert.equal(maskIp('202.62.10.77'), '202.62.10.0'); assert.equal(maskIp('::ffff:8.8.8.8'), '8.8.8.0'); assert.equal(maskIp('2001:db8:85a3:0:0:8a2e:370:7334'), '2001:db8:85a3::');
+  assert.equal(flagOf('FJ'), '🇫🇯');
+  const users = [{ id: 'a', name: 'Ana', org: 'M', role: 'worker', active: 1 }, { id: 'b', name: 'Bill', org: 'M', role: 'worker', active: 1 }, { id: 'c', name: 'Cee', org: 'M', role: 'ceo', active: 1 }];
+  const sessions = [{ user_id: 'a', started_at: '2026-12-01T01:00:00Z', last_seen_at: '2026-12-01T01:30:00Z', minutes: 30, country: 'FJ', device: 'iPhone · Safari', screens: '{"receipts":20,"chat":10}' },
+    { user_id: 'a', started_at: '2026-12-02T01:00:00Z', last_seen_at: '2026-12-02T01:10:00Z', minutes: 10, country: 'NZ', device: 'iPhone · Safari', screens: '{"chat":10}' },
+    { user_id: 'b', started_at: '2026-12-02T03:00:00Z', last_seen_at: '2026-12-02T03:05:00Z', minutes: 5, country: 'FJ', device: 'Android phone · Chrome', screens: { time: 5 }, estimated: true }];
+  const logins = [{ user_id: 'a', at: '2026-12-01T00:59:00Z', ok: 1, country: 'FJ' }, { user_id: 'b', name_tried: 'Bill', at: '2026-12-02T02:00:00Z', ok: 0 }, { user_id: null, name_tried: 'Bil', at: '2026-12-02T02:01:00Z', ok: 0 }];
+  const m = summarise({ users, sessions, logins, days: ['2026-12-01', '2026-12-02'], dayOf: (iso) => iso.slice(0, 10), now: '2026-12-02T03:06:00Z' });
+  assert.deepEqual([m.tiles.activePeople, m.tiles.minutes, m.tiles.sessions, m.tiles.signIns, m.tiles.failed, m.tiles.countries, m.tiles.onlineNow], [2, 45, 3, 1, 2, 2, 1]);
+  assert.deepEqual(m.people.map(p => [p.name, p.minutes, p.daysActive]), [['Ana', 40, 2], ['Bill', 5, 1], ['Cee', 0, 0]]);
+  assert.deepEqual(m.neverUsed.map(p => p.name), ['Cee']); assert.equal(m.people[0].avgSession, 20);
+  assert.deepEqual(m.countries.map(c => [c.code, c.minutes]), [['FJ', 35], ['NZ', 10]]);
+  assert.deepEqual(m.screens.map(s => [s.screen, s.minutes]).sort(), [['chat', 20], ['receipts', 20], ['time', 5]]);
+  assert.deepEqual(m.days.map(d => [d.people, d.minutes, d.signIns]), [[1, 30, 1], [2, 15, 0]]);
+  assert.deepEqual(m.failedByName.map(f => [f.name, f.count]), [['Bill', 1], ['Bil', 1]]);
+  console.log('V0.21.6 metrics checks passed');
+}

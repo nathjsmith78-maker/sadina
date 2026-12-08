@@ -13,6 +13,8 @@ import { readPlace, placeFromAnswer, withPlace } from './lib/place.js';
 import { cleanWorkTypes, workTypesOf, pickWorkType, DEFAULT_WORK_TYPES } from './lib/worktypes.js';
 import webpush from 'web-push';
 import { RELEASES, releaseOf } from './lib/releases.js';
+import geoip from 'geoip-country';
+import { summarise as summariseUsage, deviceOf, maskIp, countryName, flagOf, SESSION_GAP_MIN } from './lib/metrics.js';
 import { parseNote, readReceipt, describeProviders, transcribe, speak, replyIntent, langIntent, translate, readDaily, isSovereign, roleConfig, extractActions, similarTo } from './lib/providers.js';
 import { verifyReceipt, noReceiptChecks } from './lib/verify.js';
 import { openDb, DEFAULT_SETTINGS } from './lib/db.js';
@@ -221,9 +223,10 @@ const recent = (m, k, ms) => (m.get(k) || []).filter(t => Date.now() - t < ms);
 app.post('/api/login', wrap(async (req, res) => {
   const login = req.body.login ?? req.body.email ?? req.body.name, k = clientIp(req), nk = String(login || '').trim().toLowerCase(), now = Date.now();
   const rec = recent(loginLimiter, k, 15 * 60000), nrec = recent(nameLimiter, nk, 15 * 60000);
-  if (rec.length >= 10 || nrec.length >= 10) throw bad(429, 'Too many attempts. Wait 15 minutes.');
+  if (rec.length >= 10 || nrec.length >= 10) { recordLogin(req, null, false, login, 'too many tries'); throw bad(429, 'Too many attempts. Wait 15 minutes.'); }
   const r = auth.loginPin(WS0, login, req.body.password ?? req.body.pin);
-  if (!r) { rec.push(now); loginLimiter.set(k, rec); nrec.push(now); nameLimiter.set(nk, nrec); throw bad(401, 'Email or password is wrong'); }
+  if (!r) { rec.push(now); loginLimiter.set(k, rec); nrec.push(now); nameLimiter.set(nk, nrec); recordLogin(req, auth.findLogin(WS0, login), false, login, 'wrong password'); throw bad(401, 'Email or password is wrong'); }
+  recordLogin(req, r.user, true, login);   // V0.21.6
   res.json(r);
 }));
 // V4: Forgot PIN. Emails a one-time sign-in link (valid 1 hour) when email is set up; otherwise tells the admins in the app.
@@ -248,6 +251,7 @@ app.post('/api/login/forgot', wrap(async (req, res) => {
 app.post('/api/login/invite', wrap(async (req, res) => {
   const r = auth.redeemInvite(req.body.token);
   if (!r) throw bad(401, 'This setup link has expired or was already used. Ask for a new one.');
+  recordLogin(req, r.user, true, r.user?.name, 'sign-in link');   // V0.21.6
   res.json(r);
 }));
 
@@ -1560,6 +1564,107 @@ app.post('/api/chat/:thread', upload.single('audio'), wrap(async (req, res) => {
   const original = req.body.original ? String(req.body.original).slice(0, 2000) : null, fromLang = original && LANGS[req.body.fromLang] ? String(req.body.fromLang) : null;
   const m = postChat(req, thread, { text, voiceId, original, fromLang, mediaId });
   res.json(chatOut(m, req.user.id, chatNames(req.ws)));
+}));
+
+// ================= V0.21.6: Metrics (the admin only) =================
+// Every sign-in (and failed try) is kept with its country and device. While SaDina is open on screen the phone checks in once a
+// minute, which gives time in the app, sessions and the parts used. Before this version nothing like that was kept, so the time
+// before the first check-in is worked out from what people did (receipts, clock, shifts, chat, notes, Daily Report, the audit log),
+// marked "estimated". Country: from the internet address, looked up on this server (geoip-country; GeoLite2 data by MaxMind,
+// https://www.maxmind.com). The address itself is kept cut short. Kept for 400 days.
+const visitorIp = (req) => String(req.get('x-real-ip') || String(req.get('x-forwarded-for') || '').split(',')[0] || clientIp(req) || '').trim();
+const countryOfIp = (ip) => { try { return geoip.lookup(String(ip).replace(/^::ffff:/, ''))?.country || ''; } catch { return ''; } };
+function recordLogin(req, user, ok, nameTried, reason = '') {
+  try {
+    const ip = visitorIp(req);
+    db.run('INSERT INTO logins(id,workspace_id,user_id,name_tried,at,ok,country,ip,device,reason) VALUES(?,?,?,?,?,?,?,?,?,?)', crypto.randomUUID(), WS0, user?.id || null, String(nameTried || user?.name || '').slice(0, 80),
+      new Date().toISOString(), ok ? 1 : 0, countryOfIp(ip), maskIp(ip), deviceOf(req.get('user-agent')), reason);
+  } catch (e) { console.error('metrics login:', e.message); }
+}
+try { const cut = new Date(Date.now() - 400 * 86400000).toISOString(); db.run('DELETE FROM logins WHERE at<?', cut); db.run('DELETE FROM usage_sessions WHERE last_seen_at<?', cut); } catch {}
+const PING_SCREENS = new Set(['home', 'chat', 'notes', 'time', 'receipts', 'daily', 'gmonth', 'vat', 'files', 'account', 'more', 'person', 'people', 'metrics', 'voice']);
+app.post('/api/ping', (req, res) => {
+  const now = new Date(), nowIso = now.toISOString(), screen = PING_SCREENS.has(req.body?.screen) ? req.body.screen : 'other';
+  const device = deviceOf(req.get('user-agent'), !!req.body?.standalone);
+  const s = db.get('SELECT * FROM usage_sessions WHERE user_id=? AND device=? ORDER BY last_seen_at DESC LIMIT 1', req.user.id, device);
+  const gap = s ? (now - Date.parse(s.last_seen_at)) / 60000 : Infinity;
+  if (s && gap <= SESSION_GAP_MIN) {
+    if (gap < 0.33) return res.json({ ok: true });   // two tabs open: count once
+    const add = Math.min(gap, 2), sc = JSON.parse(s.screens || '{}'); sc[screen] = Math.round(((sc[screen] || 0) + add) * 10) / 10;
+    db.run('UPDATE usage_sessions SET last_seen_at=?, minutes=?, screens=? WHERE id=?', nowIso, Math.round((s.minutes + add) * 10) / 10, JSON.stringify(sc), s.id);
+  } else {
+    const ip = visitorIp(req);
+    db.run('INSERT INTO usage_sessions(id,workspace_id,user_id,started_at,last_seen_at,minutes,country,ip,device,screens) VALUES(?,?,?,?,?,?,?,?,?,?)', crypto.randomUUID(), req.ws, req.user.id, nowIso, nowIso, 0, countryOfIp(ip), maskIp(ip), device, JSON.stringify({ [screen]: 0 }));
+  }
+  res.json({ ok: true });
+});
+// The time before the first check-in, worked out from what people did. Actions less than 30 minutes apart are one visit:
+// from the first to the last, plus 3 minutes. Sign-ins still open are dated from when they run out (30 days, or 180 for a link).
+const ACT_GAP = 30 * 60000;
+function estimatedUsage(ws, users, from, until) {
+  const ids = new Map(users.map(u => [u.id, u])), byName = new Map(users.map(u => [u.name, u.id])), acts = new Map();
+  const add = (uid, at, area) => { if (!uid || !ids.has(uid) || !at || at < from || at >= until) return; (acts.get(uid) || acts.set(uid, []).get(uid)).push({ t: Date.parse(at), area }); };
+  for (const u of users) for (const e of db.listEntries(ws, { ownerId: u.id })) add(u.id, e.createdAt, e.kind === 'event' ? 'time' : 'receipts');
+  for (const r of db.all('SELECT user_id, at FROM clock_events WHERE workspace_id=? AND at>=? AND at<?', ws, from, until)) add(r.user_id, r.at, 'time');
+  for (const r of db.all('SELECT user_id, at FROM clock_notes WHERE workspace_id=? AND at>=? AND at<?', ws, from, until)) add(r.user_id, r.at, 'time');
+  for (const r of db.all("SELECT from_id, at FROM chat_messages WHERE workspace_id=? AND at>=? AND at<? AND kind<>'system'", ws, from, until)) add(r.from_id, r.at, 'chat');
+  for (const r of db.all('SELECT user_id, created_at FROM todos WHERE workspace_id=? AND created_at>=? AND created_at<?', ws, from, until)) add(r.user_id, r.created_at, 'notes');
+  for (const r of db.all('SELECT user_id, at FROM notes WHERE workspace_id=? AND at>=? AND at<?', ws, from, until)) add(r.user_id, r.at, 'notes');
+  for (const r of db.all('SELECT by_user, at FROM daily_logs WHERE workspace_id=? AND at>=? AND at<?', ws, from, until)) add(byName.get(r.by_user), r.at, 'daily');
+  for (const r of db.all('SELECT who, at, action FROM audit WHERE workspace_id=? AND at>=? AND at<?', ws, from, until)) add(byName.get(r.who), r.at, /^(entry|receipt|export-receipts|approve|paid)/.test(r.action) ? 'receipts' : /^(daily|export-general|export-daily)/.test(r.action) ? 'daily' : /^(clock|shift|timesheet|work-note|month)/.test(r.action) ? 'time' : /^(chat|group)/.test(r.action) ? 'chat' : /^(todo|note)/.test(r.action) ? 'notes' : 'more');
+  const sessions = [];
+  for (const [uid, list] of acts) {
+    list.sort((a, b) => a.t - b.t); let cur = null;
+    const close = () => { if (!cur) return; const minutes = Math.round(((cur.end - cur.start) / 60000 + 3) * 10) / 10, sc = {}; for (const [k, n] of Object.entries(cur.areas)) sc[k] = Math.round(minutes * n / cur.n * 10) / 10;
+      sessions.push({ user_id: uid, started_at: new Date(cur.start).toISOString(), last_seen_at: new Date(cur.end).toISOString(), minutes, country: '', device: '', screens: sc, estimated: true }); cur = null; };
+    for (const a of list) { if (cur && a.t - cur.end <= ACT_GAP) { cur.end = a.t; cur.n++; cur.areas[a.area] = (cur.areas[a.area] || 0) + 1; } else { close(); cur = { start: a.t, end: a.t, n: 1, areas: { [a.area]: 1 } }; } }
+    close();
+  }
+  const logins = [];
+  for (const s of db.all('SELECT user_id, expires_at FROM sessions')) {
+    if (!ids.has(s.user_id)) continue;
+    let at = new Date(Date.parse(s.expires_at) - 30 * 86400000); if (at > new Date()) at = new Date(Date.parse(s.expires_at) - 180 * 86400000);
+    const iso = at.toISOString(); if (iso >= from && iso < until) logins.push({ user_id: s.user_id, name_tried: ids.get(s.user_id).name, at: iso, ok: 1, country: '', device: '', estimated: true });
+  }
+  return { sessions, logins };
+}
+function metricsFor(ws, daysBack) {
+  const today = todayStr(), firstDay = isoAddDays(today, -(daysBack - 1)), from = new Date(firstDay + 'T00:00:00').toISOString(), nowIso = new Date().toISOString();
+  const users = db.all('SELECT id, name, org, role, active FROM users WHERE workspace_id=?', ws);
+  const real = db.all('SELECT * FROM usage_sessions WHERE workspace_id=? AND last_seen_at>=?', ws, from);
+  const realLogins = db.all('SELECT * FROM logins WHERE workspace_id=? AND at>=? ORDER BY at DESC', ws, from);
+  // tracking began with the first check-in or sign-in this version recorded; before that, the estimate
+  const began = [db.get('SELECT MIN(started_at) t FROM usage_sessions WHERE workspace_id=?', ws)?.t, db.get('SELECT MIN(at) t FROM logins WHERE workspace_id=?', ws)?.t].filter(Boolean).sort()[0] || nowIso;
+  const est = began > from ? estimatedUsage(ws, users, from, began) : { sessions: [], logins: [] };
+  const days = []; for (let d = firstDay; d <= today; d = isoAddDays(d, 1)) days.push(d);
+  const m = summariseUsage({ users, sessions: [...real, ...est.sessions], logins: [...realLogins, ...est.logins], days, dayOf: localDay, now: nowIso });
+  const estMin = new Map(); for (const s of est.sessions) estMin.set(s.user_id, (estMin.get(s.user_id) || 0) + s.minutes);
+  for (const p of m.people) p.estimatedMinutes = Math.round(estMin.get(p.id) || 0);
+  const names = new Map(users.map(u => [u.id, u.name]));
+  return { ...m, period: { days: daysBack, from: firstDay, to: today }, trackingSince: began < nowIso ? began : null, estimatedBefore: est.sessions.length || est.logins.length ? began : null,
+    recent: realLogins.slice(0, 60).map(l => ({ at: l.at, name: l.user_id ? names.get(l.user_id) || l.name_tried : l.name_tried, ok: !!l.ok, country: l.country, countryName: countryName(l.country), flag: flagOf(l.country), device: l.device, ip: l.ip, reason: l.reason })) };
+}
+app.get('/api/metrics', wrap(async (req, res) => {
+  if (!isAdmin(req.user)) throw bad(403, 'Metrics are for the admin.');
+  const days = [7, 14, 30, 90].includes(+req.query.days) ? +req.query.days : 30;
+  res.json(metricsFor(req.ws, days));
+}));
+app.get('/api/metrics/export', wrap(async (req, res) => {
+  if (!isAdmin(req.user)) throw bad(403, 'Metrics are for the admin.');
+  const days = [7, 14, 30, 90].includes(+req.query.days) ? +req.query.days : 30, m = metricsFor(req.ws, days), t = m.tiles;
+  const hm = (min) => `${Math.floor(min / 60)}h ${String(Math.round(min % 60)).padStart(2, '0')}m`, when = (iso) => iso ? `${localDay(iso)} ${new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })}` : '';
+  const sheets = [
+    { name: 'Overview', layout: 'report', sections: [
+      { key: 'm-tiles', type: 'tiles', title: `Last ${days} days`, tiles: [{ label: 'People who used SaDina', value: `${t.activePeople} of ${t.people}` }, { label: 'Time in SaDina', value: hm(t.minutes), note: `${t.sessions} visits, ${t.avgSession} min each` }, { label: 'Sign-ins', value: String(t.signIns), note: `${t.failed} failed` }, { label: 'Countries', value: String(t.countries) }] },
+      { key: 'm-countries', type: 'lines', title: 'Countries', lines: m.countries.length ? m.countries.map(c => ({ label: `${c.name}: ${c.people} people, ${c.signIns} sign-ins`, value: hm(c.minutes) })) : [{ label: 'None yet', value: '' }] },
+      { key: 'm-note', type: 'lines', title: 'How it is counted', lines: [{ label: 'Time in SaDina: the app open on screen (it checks in once a minute)', value: '' }, ...(m.estimatedBefore ? [{ label: `Before ${localDay(m.estimatedBefore)}: estimated from what people did (no country or device)`, value: '' }] : [])] }] },
+    { name: 'People', columns: [C('Name', 22), C('Organisation', 20), C('Role', 12), C('Sign-ins', 9, 'int'), C('Failed', 8, 'int'), C('Visits', 8, 'int'), C('Minutes', 10, 'int'), C('Estimated minutes', 12, 'int'), C('Days used', 9, 'int'), C('Last seen', 17), C('Countries', 18), C('Devices', 30)],
+      rows: m.people.map(p => [p.name, p.org, p.role, p.signIns, p.failed, p.sessions, p.minutes, p.estimatedMinutes, p.daysActive, when(p.lastSeen), p.countries.map(c => c.name).join(', '), p.devices.join('; ')]), total: ['Sign-ins', 'Failed', 'Visits', 'Minutes', 'Estimated minutes'] },
+    { name: 'By day', columns: [C('Date', 14, 'date'), C('People', 9, 'int'), C('Minutes', 10, 'int'), C('Sign-ins', 9, 'int')], rows: m.days.map(d => [d.day, d.people, d.minutes, d.signIns]), total: ['Minutes', 'Sign-ins'] },
+    { name: 'Parts used', columns: [C('Part of SaDina', 22), C('Minutes', 10, 'int'), C('People', 9, 'int')], rows: m.screens.map(s => [s.screen, s.minutes, s.people]), total: ['Minutes'] },
+    { name: 'Sign-ins', columns: [C('When', 17), C('Name', 22), C('Result', 10), C('Country', 16), C('Device', 30), C('Address (shortened)', 18)], rows: m.recent.map(l => [when(l.at), l.name, l.ok ? 'Signed in' : 'Failed', l.countryName, l.device, l.ip]) }];
+  db.audit(req.ws, 'export-metrics', null, { days }, req.user.name);
+  await sendSheets(res, `SaDina metrics ${m.period.from} to ${m.period.to}.xlsx`, { title: 'SaDina metrics', subtitle: `${m.period.from} to ${m.period.to} · made by ${req.user.name}`, sheets }, fmtOf(req));
 }));
 
 // ================= V0.21.4: photos and videos in Chat and Notes =================

@@ -1411,6 +1411,27 @@ try {
     assert.equal(mine.length, 8); assert.ok(mine.every(e => !e.confirmed), 'waiting for a manager');
     assert.equal((await call('POST', '/shifts/copy', { token: W.tok, json: { userId: M.u?.id || (await call('GET', '/me', { token: M.tok })).body.user.id, source: 'day', date: '2027-03-01', targets: ['2027-03-05'] } })).status, 404, 'not someone else\'s');
   });
+  await t('V0.21.6: Metrics: sign-ins (and failed ones) with country and device, time in the app, only for the admin', async () => {
+    const post = (path, body, headers = {}) => fetch(B + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    const ok = await post('/login', { login: 'Wora Ker', password: W.pw || 'workerpass1' }, { 'x-real-ip': '8.8.8.8', 'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1' });
+    const bad1 = await post('/login', { login: 'Wora Ker', password: 'nope-nope-1' }, { 'x-real-ip': '103.6.148.1' });
+    assert.equal(bad1.status, 401);
+    const tok = ok.status === 200 ? (await ok.json()).token : W.tok;
+    const ping = (screen) => fetch(B + '/ping', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tok, 'user-agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36', 'x-real-ip': '8.8.4.4' }, body: JSON.stringify({ screen, standalone: true }) });
+    assert.equal((await ping('receipts')).status, 200); assert.equal((await ping('chat')).status, 200);
+    assert.equal((await call('GET', '/metrics', { token: M.tok })).status, 403, 'a manager cannot'); assert.equal((await call('GET', '/metrics', { token: W.tok })).status, 403);
+    const m = (await call('GET', '/metrics?days=7', { token: ceo })).body;
+    assert.equal(m.period.days, 7); assert.ok(m.tiles.signIns >= 1); assert.ok(m.tiles.failed >= 1);
+    const w = m.people.find(p => p.name === 'Wora Ker'); assert.ok(w.sessions >= 1 && w.failed >= 1);
+    assert.ok(w.devices.some(d => /Android phone · Chrome · Home Screen app/.test(d)), 'the device');
+    assert.ok(w.countries.some(c => c.code === 'US'), 'the country, from the address');
+    const r = m.recent.find(l => !l.ok && l.name === 'Wora Ker'); assert.ok(r); assert.equal(r.country, 'SG'); assert.equal(r.ip, '103.6.148.0', 'the address kept cut short');
+    if (ok.status === 200) assert.ok(m.recent.some(l => l.ok && l.name === 'Wora Ker' && /iPhone · Safari/.test(l.device) && l.country === 'US'));
+    assert.ok(m.countries.some(c => c.code === 'US')); assert.ok(m.days.length === 7);
+    assert.ok(Array.isArray(m.neverUsed));
+    const x = await call('GET', '/metrics/export?days=30', { token: ceo }); assert.equal(x.status, 200);
+    assert.equal((await call('GET', '/metrics/export', { token: M.tok })).status, 403);
+  });
   await t('V0.18: protective headers on every answer; Back up now is for the admin', async () => {
     const h = (await fetch(B + '/health')).headers; assert.equal(h.get('x-frame-options'), 'DENY'); assert.equal(h.get('x-content-type-options'), 'nosniff'); assert.equal(h.get('x-powered-by'), null);
     assert.equal((await call('POST', '/backup', { token: M.tok, json: {} })).status, 403);
