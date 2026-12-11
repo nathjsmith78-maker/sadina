@@ -3,7 +3,7 @@ import { startVoiceHome } from '/voice.js';
 import { sayIt, VOICES, voiceKey, setVoiceKey } from '/voices.js';
 // V0.21.7: text size, small, medium or large. Every size in style.css is multiplied by --fs. Kept with the person (any phone they use)
 // and on this phone, so the first screen is already the right size.
-const TEXT_SIZES = [['s', 'Small', 0.88], ['m', 'Medium', 1], ['l', 'Large', 1.2]];
+const TEXT_SIZES = [['s', 'Small', 0.88], ['m', 'Medium', 1], ['l', 'Large', 1.4]];
 function applyTextSize(k) { const t = TEXT_SIZES.find(x => x[0] === k) || TEXT_SIZES[1]; document.documentElement.style.setProperty('--fs', t[2]); document.documentElement.dataset.fs = t[0]; try { localStorage.setItem('sadina_fs', t[0]); } catch {} return t[0]; }
 try { applyTextSize(localStorage.getItem('sadina_fs') || 'm'); } catch {}
 async function setTextSize(k) { applyTextSize(k); if (me) { me.textSize = k; try { await api('/me/prefs', { method: 'POST', json: { textSize: k } }); } catch (e) { toast(e.message); } } }

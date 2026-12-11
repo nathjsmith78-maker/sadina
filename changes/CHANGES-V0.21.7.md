@@ -17,6 +17,7 @@
 
 - **Settings (the cog) → Text size**, or in any chat: **⋯ → Text size**.
 - Every word in SaDina gets bigger or smaller together, not just the chats.
+- Large is 40% bigger than Medium; Small is a little smaller (88%).
 - It goes with the person: sign in on another phone and it's already your size.
 - Typing boxes never go below the size that makes an iPhone zoom in when you tap them.
 
