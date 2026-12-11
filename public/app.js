@@ -1,6 +1,14 @@
 // SaDina Assistant front end (V2). Vanilla JS, no build step.
 import { startVoiceHome } from '/voice.js';
 import { sayIt, VOICES, voiceKey, setVoiceKey } from '/voices.js';
+// V0.21.7: text size, small, medium or large. Every size in style.css is multiplied by --fs. Kept with the person (any phone they use)
+// and on this phone, so the first screen is already the right size.
+const TEXT_SIZES = [['s', 'Small', 0.88], ['m', 'Medium', 1], ['l', 'Large', 1.2]];
+function applyTextSize(k) { const t = TEXT_SIZES.find(x => x[0] === k) || TEXT_SIZES[1]; document.documentElement.style.setProperty('--fs', t[2]); document.documentElement.dataset.fs = t[0]; try { localStorage.setItem('sadina_fs', t[0]); } catch {} return t[0]; }
+try { applyTextSize(localStorage.getItem('sadina_fs') || 'm'); } catch {}
+async function setTextSize(k) { applyTextSize(k); if (me) { me.textSize = k; try { await api('/me/prefs', { method: 'POST', json: { textSize: k } }); } catch (e) { toast(e.message); } } }
+const textSizeChips = () => `<div class="fsgrid">${TEXT_SIZES.map(([k, l]) => `<button class="chip fs-${k} ${(me?.textSize || 'm') === k ? 'on' : ''}" data-fs="${k}" aria-label="${l} text"><span class="fsa">A</span>${l}</button>`).join('')}</div>`;
+function wireTextSize(root = document, after) { root.querySelectorAll('[data-fs]').forEach(b => b.onclick = async () => { await setTextSize(b.dataset.fs); root.querySelectorAll('[data-fs]').forEach(x => x.classList.toggle('on', x === b)); after?.(); }); }
 import { shrinkPhoto, shrinkAll } from '/photo.js';
 import { seacoin, micCoin, cameraCoin, clockCoin, noteCoin, chatCoin, speakerCoin, receiptCoin, photosCoin, keyboardCoin, planeCoin, cogCoin, homeCoin, star, shareCoin, filesCoin, yesCoin, accountCoin, groupCoin, vatCoin, reportCoin, calendarCoin } from '/logo.js';
 const $ = (s, el = document) => el.querySelector(s);
@@ -356,7 +364,7 @@ async function drawTodos() {
   const sims = simAsk.filter(i => open.some(o => o.id === i.id) && open.some(o => o.id === i.similar.id));
   el.innerHTML = `${sims.map(i => `<div class="ask simask"><div>“${esc(i.text)}” looks like “${esc(i.similar.text)}”.</div>
       <div class="row" style="margin-top:8px"><button class="btn sm" data-simadd="${i.id}">Add to that</button><button class="btn alt sm" data-simnew="${i.id}">New item</button></div></div>`).join('')}${review ? `<div class="ask"><b>Time to review your notes.</b> You have ${open.length} open. Go down the list: ★ star what matters, ✓ tick what's done, ✕ clear what's not needed.<div class="row" style="margin-top:8px"><button class="btn sm" id="rv-done">I've reviewed them</button></div></div>` : ''}
-    <div class="card"><div class="item" style="cursor:default"><b style="font-size:18px">To-do list</b><span class="tabs mini"><button class="${todoFilter === 'all' ? 'on' : ''}" data-tf="all">All ${mains.length}</button><button class="${todoFilter === 'star' ? 'on' : ''}" data-tf="star">★ Main list ${open.filter(i => i.starred).length}</button></span></div>
+    <div class="card"><div class="item" style="cursor:default"><b style="font-size:calc(18px*var(--fs,1))">To-do list</b><span class="tabs mini"><button class="${todoFilter === 'all' ? 'on' : ''}" data-tf="all">All ${mains.length}</button><button class="${todoFilter === 'star' ? 'on' : ''}" data-tf="star">★ Main list ${open.filter(i => i.starred).length}</button></span></div>
       ${cats.map(c => `<h3 class="tcat">${esc(c)}</h3>${shown.filter(i => i.category === c).map(row).join('')}`).join('') || `<p class="mute">${todoFilter === 'star' ? 'Nothing starred yet. Tap the ☆ on an item to put it on the main action list.' : 'Nothing to do yet. Say or type a note above.'}</p>`}
       ${done.length ? `<details class="rd"><summary>Done (${done.length})</summary>${done.map(i => `<div class="todo done"><div class="ttext">${esc(i.text)}</div><button class="tbtn" data-undo="${i.id}" aria-label="Not done">↩</button><button class="tbtn tbin" data-tdel="${i.id}" aria-label="Delete for good">${BIN_SVG}</button></div>`).join('')}<div class="mute" style="padding:4px 2px">Done notes are deleted by themselves after 30 days.</div></details>` : ''}</div>
     <div class="row" style="justify-content:center;gap:10px">${pageShare('td-xl', 'To-do list')}<label class="btn alt sm pshare" aria-label="Upload a list (Excel, CSV or text, one item per line)">⬆ Upload<input type="file" id="td-up" accept=".xlsx,.xls,.csv,.txt,text/plain,text/csv" hidden></label></div>`;
@@ -394,7 +402,7 @@ async function offerShare(file) {
   catch (e) { if (e.name === 'AbortError') return; if (e.name !== 'NotAllowedError') return saveFile(file); }
   // Safari wants a fresh tap once the file is ready (making it took a moment): one more button, then the share menu.
   closeSheet(); const bg = document.createElement('div'); bg.className = 'sheet-bg';
-  bg.innerHTML = `<div class="sheet" role="dialog" aria-label="Share"><b style="font-size:20px">Your file is ready</b><div class="mute">${esc(file.name)}</div>
+  bg.innerHTML = `<div class="sheet" role="dialog" aria-label="Share"><b style="font-size:calc(20px*var(--fs,1))">Your file is ready</b><div class="mute">${esc(file.name)}</div>
     <button class="btn" id="sf-go">${SHARE_SVG} Share</button><button class="btn alt" id="sf-x" style="border:0">Cancel</button></div>`;
   document.body.appendChild(bg); bg.onclick = (e) => e.target === bg && closeSheet();
   $('#sf-x').onclick = closeSheet;
@@ -457,7 +465,7 @@ async function renderFiles() {
     <div class="card flist">
       ${row(clockCoin(), 'Schedule', '/export/time?only=schedule')}${row(clockCoin(), 'Timesheets', '/export/time?only=timesheet')}
       ${row(receiptCoin(), 'Receipts', '/export/receipts')}${row(noteCoin(), 'To-do list', '/export/todos')}</div>
-    <button class="btn" id="f-all" style="width:100%;min-height:56px;font-size:18px">${SHARE_SVG} Share all: full workbook</button>
+    <button class="btn" id="f-all" style="width:100%;min-height:56px;font-size:calc(18px*var(--fs,1))">${SHARE_SVG} Share all: full workbook</button>
     ${me.perms?.editPeople ? `<div class="card"><b>Company logo</b><div class="mute">Goes at the top of every spreadsheet and PDF for ${esc(me.org || 'your organisation')}.</div>
       ${cfg.logo ? `<img class="logoprev" src="/api/logo?${fileQ()}&v=${esc(cfg.logo.v)}" alt="Company logo">` : ''}
       <div class="row" style="margin-top:8px"><label class="btn alt sm" style="margin:0">🖼 ${cfg.logo ? 'Change logo' : 'Add logo from photos'}<input type="file" id="f-logo" accept="image/*" hidden></label>${cfg.logo ? '<button class="btn alt sm" id="f-nologo">Remove</button>' : ''}</div></div>` : ''}
@@ -626,7 +634,7 @@ function timesheetView(m) {
 // One editor for both: say it, type it ("Saturday 8 to 4"), or fill in the boxes. The words only fill the boxes; Save does the rest.
 function timeEditor() {
   const t = timeEdit, hours = t.what === 'hours';
-  return `<div class="card editbox" id="time-edit"><b style="font-size:18px">${hours ? 'Add or change hours' : t.id ? 'Change this shift' : 'Add a shift'}</b>
+  return `<div class="card editbox" id="time-edit"><b style="font-size:calc(18px*var(--fs,1))">${hours ? 'Add or change hours' : t.id ? 'Change this shift' : 'Add a shift'}</b>
     <div class="notebox" style="min-height:70px;margin-top:8px"><textarea id="tw" rows="2" placeholder="${isText() ? 'Type the day and the times' : 'Tap the mic and say it, or type'}">${esc(t.words || '')}</textarea></div>
     <div class="cap-row ${isText() ? 'one' : 'two'} small">${isText() ? '' : `<button id="tw-mic" class="bigbtn mic small" aria-label="Talk"><span class="disc">${micCoin()}</span></button>`}
       <button id="tw-kb" class="bigbtn sun small" aria-label="Type"><span class="disc">${keyboardCoin()}</span></button></div>
@@ -824,7 +832,7 @@ async function renderChat() {
   $('#c-new')?.addEventListener('click', () => { contactsOpen = { q: '' }; renderChat(); });
   $('#c-arch')?.addEventListener('click', () => { chatArchived = true; renderChat(); });
   $('#c-unarch')?.addEventListener('click', () => { chatArchived = false; renderChat(); });
-  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { if (b.closest('.tswipe')?._swiped > Date.now() - 300) return; const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group }; renderChat(); });
+  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { if (b.closest('.tswipe')?._swiped > Date.now() - 300) return; const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group, voiceName: t.voiceName }; renderChat(); });
   chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && renderChat(), 15000);
 }
 // V0.20.2: the '...' (More) menu on a chat, like WhatsApp. Everything here is for you only: nobody else's chat changes,
@@ -834,12 +842,13 @@ async function chatMore(th) {
   const t = [...r.threads, ...(r.archived || [])].find(x => x.id === th.id) || {};
   const box = $('#chatmenu'); if (!box) return;
   const items = [['pin', t.pinned ? '📌 Unpin' : '📌 Pin to top'], ['mute', t.muted ? '🔔 Unmute' : '🔕 Mute'], ['unread', '● Mark as unread'], ['archive', t.archived ? '🗄 Unarchive' : '🗄 Archive'],
-    ['clear', '🧹 Clear chat'], ...(th.id === 'team' ? [] : [['delete', th.group ? '🗑 Leave and delete chat' : '🗑 Delete chat']])];
+    ['clear', '🧹 Clear chat'], ['size', '🔠 Text size'], ...(th.id === 'team' ? [] : [['delete', th.group ? '🗑 Leave and delete chat' : '🗑 Delete chat']])];
   box.innerHTML = `<div class="card chatmore">${items.map(([k, l]) => `<button class="item" data-cm="${k}">${l}</button>`).join('')}<button class="item mute" data-cm="close">Close</button></div>`;
   const tid = encodeURIComponent(th.id), set = (json, msg, leave) => api(`/chat/${tid}/prefs`, { method: 'POST', json }).then(() => { toast(msg); chatMenu = false; if (leave) { chatThread = null; } renderChat(); }).catch(e => toast(e.message));
   box.querySelectorAll('[data-cm]').forEach(b => b.onclick = async () => {
     const k = b.dataset.cm;
     if (k === 'close') { chatMenu = false; box.innerHTML = ''; return; }
+    if (k === 'size') { box.innerHTML = `<div class="card chatmore"><b>Text size</b>${textSizeChips()}<button class="item mute" id="fs-done">Done</button></div>`; wireTextSize(box); box.querySelector('#fs-done').onclick = () => { chatMenu = false; box.innerHTML = ''; }; return; }   // V0.21.7
     if (k === 'pin') return set({ pinned: !t.pinned }, t.pinned ? 'Unpinned' : 'Pinned to the top');
     if (k === 'mute') return set({ muted: !t.muted }, t.muted ? 'Unmuted' : 'Muted. No badge for this chat.');
     if (k === 'unread') return set({ unread: true }, 'Marked as unread', true);
@@ -861,7 +870,7 @@ async function renderContacts() {
       + (list.map(p => `<button class="thread" data-ct="${esc(p.id)}">${avatar(p)}<span class="ttext"><b>${esc(p.name)}${p.voice ? ' <span class="mute">🎤</span>' : ''}</b><span class="mute">${esc([p.title, p.org].filter(Boolean).join(' · ') || 'Send a message')}</span></span></button>`).join('')
         || `<p class="mute" style="padding:8px">${chatPeople.length ? 'Nobody with that name.' : 'Nobody else is in SaDina yet.'}</p>`);
     $('#ct-grp').onclick = () => { contactsOpen = null; groupForm = { name: '', pick: [] }; renderChat(); };
-    document.querySelectorAll('[data-ct]').forEach(b => b.onclick = () => { const p = chatPeople.find(x => x.id === b.dataset.ct); contactsOpen = null; chatThread = { id: p.id, name: p.name }; renderChat(); });
+    document.querySelectorAll('[data-ct]').forEach(b => b.onclick = () => { const p = chatPeople.find(x => x.id === b.dataset.ct); contactsOpen = null; chatThread = { id: p.id, name: p.name, voiceName: p.voiceName }; renderChat(); });
   };
   $('#view').innerHTML = backBar('New chat') + `<input id="ct-q" type="search" placeholder="Search names" value="${esc(contactsOpen.q)}" style="margin-bottom:8px"><div class="card chatlist" id="contacts"></div>
     <button class="btn alt" id="ct-back" style="width:100%">Back to chats</button>`;
@@ -904,6 +913,12 @@ async function renderThread() {
       ${isText() ? '' : `<button class="bigbtn mic small" id="c-mic" aria-label="Talk"><span class="disc">${micCoin()}</span></button>`}
       <button class="bigbtn sun small" id="c-kb" aria-label="Type"><span class="disc">${keyboardCoin()}</span></button>
       <button class="bigbtn sun small" id="c-send" aria-label="Send"><span class="disc">${planeCoin()}</span></button></div></div>`;   // V0.21.4: the box on its own row (bigger), then photo or video, mic, keyboard, send
+  // V0.21.7: writing to someone who uses voice only: say that SaDina reads it to them, and in which voice
+  if (!th.group && th.id !== 'team' && th.voiceName === undefined) {   // opened from an alert or a record: the chats list was not loaded yet
+    if (!chatPeople.length) { try { const cr = await api('/chat/threads'); chatPeople = cr.contacts || []; } catch {} if (chatThread !== th) return; }
+    th.voiceName = chatPeople.find(p => p.id === th.id)?.voiceName || null;
+  }
+  if (th.voiceName) $('#chatmenu').insertAdjacentHTML('afterend', `<div class="vohint">🔊 ${esc(th.name.split(' ')[0])} uses voice only. SaDina reads your messages to them in ${esc(th.voiceName)}'s voice. Photos and videos are shown, and SaDina says who sent them.</div>`);
   document.body.classList.add('inthread');   // V0.21.4: no bottom bar while a chat is open, so nothing covers the box
 
   let seen = '', msgOpen = null, keepScroll = false;
@@ -918,7 +933,7 @@ async function renderThread() {
       // V0.20 (review 25): a deleted message, and reactions under each message; tap a message for the reactions (and Delete, for managers)
       if (m.deleted) return `${sep}<div class="msg ${m.mine ? 'mine' : ''} gone"><span>🚫 Message deleted by ${esc(m.deletedBy)}</span></div>`;
       const reacts = (m.reactions || []).length ? `<div class="mreacts ${m.mine ? 'mine' : ''}">${m.reactions.map(x => `<button class="rx ${x.mine ? 'on' : ''}" data-rx="${esc(m.id)}" data-e="${x.e}">${x.e}${x.n > 1 ? ' ' + x.n : ''}</button>`).join('')}</div>` : '';
-      const acts = msgOpen === m.id ? `<div class="mact ${m.mine ? 'mine' : ''}">${['👍', '👎', '❤️', '😂', '🙂'].map(e => `<button data-rx="${esc(m.id)}" data-e="${e}" aria-label="React ${e}">${e}</button>`).join('')}${can.review() ? `<button class="mdel" data-mdel="${esc(m.id)}">🗑 Delete</button>` : ''}</div>` : '';
+      const acts = msgOpen === m.id ? `<div class="mact ${m.mine ? 'mine' : ''}">${['👍', '👎', '❤️', '😂', '🙂'].map(e => `<button data-rx="${esc(m.id)}" data-e="${e}" aria-label="React ${e}">${e}</button>`).join('')}${m.media && m.media.kind !== 'gone' && !m.deleted ? `<button class="msavebtn" data-msave="${esc(m.media.id)}" data-mk="${m.media.kind}">⬇ Save ${m.media.kind === 'video' ? 'video' : 'photo'}</button>` : ''}${can.review() ? `<button class="mdel" data-mdel="${esc(m.id)}">🗑 Delete</button>` : ''}</div>` : '';
       return `${sep}<div class="msg ${m.mine ? 'mine' : ''}" data-msg="${esc(m.id)}">${m.mine || !many ? '' : `<b class="mfrom">${esc(m.fromName)}</b>`}${m.voiceId ? `<button class="mplay" data-v="${esc(m.voiceId)}" aria-label="Play">▶</button>` : ''}${m.media ? mediaHtml(m.media) : ''}${m.text ? `<span>${esc(m.text)}</span>` : ''}${m.original ? `<details class="mtr"><summary>Translated from ${esc(m.translatedFrom || 'another language')}${/Vakaviti|Rotuman/.test(m.translatedFrom || '') ? ', may not be exact' : ''}</summary>${esc(m.original)}</details>` : ''}<span class="mtime">${esc(new Date(m.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}${m.mine && !many ? `<span class="ticks ${m.read ? 'read' : ''}" aria-label="${m.read ? 'Read' : 'Sent'}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></div>${reacts}${acts}`; }).join('')
       : `<p class="mute" style="text-align:center">No messages yet. Say bula!</p>`;
     document.querySelectorAll('.mplay').forEach(b => b.onclick = (e) => { e.stopPropagation(); playVoice(b.dataset.v, b); });
@@ -1098,7 +1113,7 @@ function renderDrafts() {
   const page = tab === 'receipts' ? 'receipts' : 'notes';
   el.innerHTML = qs + drafts.filter(d => (d._from || 'notes') === page).map(d => {
     if (d._askKind) return `<div class="card kindq" data-id="${d._id}">${d.receiptId ? `<img class="thumb" style="max-height:140px" alt="Receipt" src="/api/receipts/${d.receiptId}/image${tokenQ()}">` : ''}
-      <div class="wline" style="font-size:22px;margin:8px 0">${d.party ? esc(d.party) + ', ' : ''}${money(d.amount)}. Whose money was it?</div>
+      <div class="wline" style="font-size:calc(22px*var(--fs,1));margin:8px 0">${d.party ? esc(d.party) + ', ' : ''}${money(d.amount)}. Whose money was it?</div>
       <div class="kindbtns"><button class="btn" data-kind="reimbursement">💳 My own money<span>Reimbursement: pay me back</span></button><button class="btn" data-kind="petty_cash_out">🪙 Petty cash<span>From the cash tin</span></button></div>
       <button class="forgot" data-drop>Discard</button></div>`;
     const m = d.kind === 'reimbursement' || d.kind === 'petty_cash_out';
@@ -1409,6 +1424,7 @@ function peopleCard(users, roles) {
     <label>Title</label><input name="title" value="${esc(u.title || '')}" placeholder="Operations Associate">
     <div class="row"><div><label>Role</label>${fixedRole(u) ? `<input value="${esc(u.roleLabel)}" readonly title="Only the admin can change this role">` : sel('roleName', rolesFor(u), u.roleLabel)}</div><div><label>Profile</label>${sel('profile', profiles, u.profile === 'text' ? 'full' : u.profile)}</div></div>
     <label>Usual language</label>${sel('lang', langs, u.lang)}
+    <label>SaDina's voice${u.profile === 'voice' ? ' (reads their messages and read-backs to them)' : ''}</label>${sel('voice', [['', 'Chosen on their phone'], ...Object.entries(VOICES).map(([k, x]) => [k, x.label])], u.voice || '')}
     ${pwOk(u) ? `<label>New password (leave empty to keep)</label><input name="pin" type="text" autocomplete="off" autocapitalize="off" placeholder="At least 8 characters">` : `<div class="mute" style="margin-top:8px">To give a manager a new password, tap Send invite: the link goes to their own email or phone.</div>`}
     ${admin ? `<label class="switch go" style="font-weight:600"><input type="checkbox" name="active" ${u.active ? 'checked' : ''} style="accent-color:var(--ok)"> Can sign in</label>` : ''}
     <div class="row" style="margin-top:8px"><button class="btn sm" data-psave="${u.id}">Save</button><button class="btn alt sm" data-pedit="${u.id}">Cancel</button></div></div>`;
@@ -1469,6 +1485,7 @@ function backupCard(b) {
   return `<div class="card"><b>Backup</b>
     <div class="${b.stale ? 'warnbox' : 'mute'}" style="margin-top:6px">${b.stale ? '⚠ ' : '✓ '}Last backup: ${esc(when)}${b.error ? `. The last try did not work: ${esc(b.error)}` : ''}</div>
     <div class="mute">Copies go to ${esc(b.dest)}. SaDina makes one by itself every day while it runs.</div>
+    <div class="${b.encrypted ? 'mute' : 'warnbox'}" style="margin-top:6px">${b.encrypted ? `🔒 Encrypted (key ${esc(b.keyId || 'set')}). Nobody can open these copies without the key, so keep it in a password manager.` : '🔓 Not encrypted. Anyone who gets the backup folder can read it. Ask for help to run npm run backup-key and set BACKUP_KEY.'}</div>
     ${b.sameDisk ? '<div class="mute">This folder is on the same Mac, so it does not help if the Mac is lost. Ask for help to point BACKUP_DIR at an external drive or iCloud Drive.</div>' : ''}
     <button class="btn alt" id="bk-now" style="width:100%;margin-top:8px">Back up now</button></div>`;
 }
@@ -1581,18 +1598,33 @@ const mediaUrl = (id) => `/api/media/${encodeURIComponent(id)}${tokenQ()}`;
 function mediaHtml(md, small) {
   if (md.kind === 'photo') return `<button class="mmedia ${small ? 'small' : ''}" data-media="${esc(md.id)}" data-mk="photo" aria-label="Open photo"><img alt="Photo" loading="lazy" src="${mediaUrl(md.id)}"></button>`;
   if (md.kind === 'video') return small ? `<button class="mmedia small vid" data-media="${esc(md.id)}" data-mk="video" aria-label="Play video">🎥 Video ▶</button>`
-    : `<video class="mvideo" controls playsinline preload="metadata" src="${mediaUrl(md.id)}#t=0.1"></video>`;
+    : `<video class="mvideo" controls playsinline preload="metadata" src="${mediaUrl(md.id)}#t=0.1"></video><button class="msave" data-msave="${esc(md.id)}" data-mk="video">⬇ Save video</button>`;   // V0.21.7
   return '<span class="mute">(photo or video no longer here)</span>';
 }
-function wireMedia(root) { root?.querySelectorAll('[data-media]').forEach(b => b.onclick = (e) => { e.stopPropagation(); showMedia(b.dataset.media, b.dataset.mk); }); }
+function wireMedia(root) { root?.querySelectorAll('[data-media]').forEach(b => b.onclick = (e) => { e.stopPropagation(); showMedia(b.dataset.media, b.dataset.mk); });
+  root?.querySelectorAll('[data-msave]').forEach(b => b.onclick = (e) => { e.stopPropagation(); saveMedia(b.dataset.msave, b.dataset.mk); }); }
+// V0.21.7: save a photo or video from a chat or a note. On a phone the share menu opens ("Save Image" / "Save Video" puts it in Photos);
+// on a computer it goes to Downloads. The file is named "SaDina photo 2026-12-11 14.30.jpg".
+async function saveMedia(id, kind) {
+  let file;
+  try {
+    file = await withBusy(kind === 'video' ? 'Getting the video' : 'Getting the photo', async () => {
+      const r = await fetch(mediaUrl(id) + '&dl=1'); if (!r.ok) throw new Error(r.status === 404 ? 'That photo or video is no longer here.' : 'Could not get it. Check the connection and try again.');
+      const name = decodeURIComponent((r.headers.get('content-disposition') || '').match(/filename\*?=(?:UTF-8'')?"?([^";]+)/i)?.[1] || '') || `SaDina ${kind === 'video' ? 'video.mp4' : 'photo.jpg'}`, blob = await r.blob();
+      return new File([blob], name, { type: blob.type || (kind === 'video' ? 'video/mp4' : 'image/jpeg') });
+    });
+  } catch (e) { return toast(e.message); }
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) return offerShare(file);
+  saveFile(file);
+}
 function showMedia(id, kind) {
   document.querySelector('.lightbox')?.remove();
   const el = document.createElement('div'); el.className = 'lightbox'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', kind === 'video' ? 'Video' : 'Photo');
-  el.innerHTML = `<div class="lbbar"><span>${kind === 'video' ? 'Video' : 'Photo'}</span><a class="lbbtn" href="${mediaUrl(id)}" target="_blank" rel="noopener">Open</a><button class="lbbtn" id="lb-x" aria-label="Close">✕</button></div>
+  el.innerHTML = `<div class="lbbar"><span>${kind === 'video' ? 'Video' : 'Photo'}</span><button class="lbbtn" id="lb-save">⬇ Save</button><button class="lbbtn" id="lb-x" aria-label="Close">✕</button></div>
     <div class="lbimg">${kind === 'video' ? `<video controls playsinline autoplay src="${mediaUrl(id)}" style="max-width:100%;max-height:100%;margin:auto"></video>` : `<img alt="Photo" src="${mediaUrl(id)}">`}</div>`;
   document.body.appendChild(el);
   const close = () => { el.remove(); document.removeEventListener('keydown', key); }, key = (e) => { if (e.key === 'Escape') close(); };
-  document.addEventListener('keydown', key); el.querySelector('#lb-x').onclick = close; el.onclick = (e) => { if (e.target === el) close(); };
+  document.addEventListener('keydown', key); el.querySelector('#lb-x').onclick = close; el.querySelector('#lb-save').onclick = () => saveMedia(id, kind); el.onclick = (e) => { if (e.target === el) close(); };
   const img = el.querySelector('img'); if (img) img.onclick = () => img.classList.toggle('big');
 }
 // Photos are made smaller on the phone first; videos go as they are (up to 60 MB)
@@ -1711,9 +1743,10 @@ async function renderMore() {
     <input id="ag-in" placeholder="e.g. I bought fuel for $45" style="margin-top:8px"><button class="btn" id="ag-go" style="margin-top:8px">Ask</button><div id="ag-out" style="margin-top:8px"></div>
     ${mem.length ? `<div style="margin-top:10px"><b>What I remember about you</b>${mem.map(m => `<div class="item" style="padding:4px 0"><span>${esc(m.key)}: ${esc(m.value)}</span><button class="btn alt sm" data-forget="${m.id}">Forget</button></div>`).join('')}</div>` : ''}</div>` : '';
   const tog = (id, on, label) => `<label class="switch go setrow"><input type="checkbox" id="${id}" ${on ? 'checked' : ''}><span>${label}</span></label>`;
-  $('#view').innerHTML = backBar('Settings') + `<div class="card"><div class="setname">${avatar(me)}<div><b style="font-size:19px">${esc(me.name)}</b><div class="mute">${esc(me.roleLabel || me.role)}${me.org ? ' · ' + esc(me.org) : ''}</div></div></div>
+  $('#view').innerHTML = backBar('Settings') + `<div class="card"><div class="setname">${avatar(me)}<div><b style="font-size:calc(19px*var(--fs,1))">${esc(me.name)}</b><div class="mute">${esc(me.roleLabel || me.role)}${me.org ? ' · ' + esc(me.org) : ''}</div></div></div>
     ${tog('speak', speakOn(), 'Speak questions out loud')}
     ${tog('alerts', false, 'Alert me when a chat message comes in')}<div class="mute" id="alerts-note" style="margin:-4px 0 6px"></div>
+    <div class="setrow"><b>Text size</b>${textSizeChips()}</div>
     <div class="setrow"><b>Voice</b><div class="vgrid">${Object.entries(VOICES).map(([k, v]) => `<button class="chip ${voiceKey() === k ? 'on' : ''}" data-voice="${k}">${v.label}</button>`).join('')}</div></div>
     ${tog('consent', me.speechConsent, 'Use recordings to help SaDina learn')}
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
@@ -1731,7 +1764,9 @@ async function renderMore() {
   $('#gc-open')?.addEventListener('click', groupsCard);
   $('#bk-now')?.addEventListener('click', async () => { try { const r = await withBusy('Making a backup', () => api('/backup', { method: 'POST', json: {} })); cfg.backup = r.backup; toast('Backup done'); renderMore(); } catch (e) { toast(e.message); } });
   // V0.13.2: tap a voice to choose it and hear it
-  document.querySelectorAll('[data-voice]').forEach(b => b.onclick = () => { setVoiceKey(b.dataset.voice); document.querySelectorAll('[data-voice]').forEach(x => x.classList.toggle('on', x === b)); speak(b.dataset.voice.startsWith('hi') ? 'Namaste! Bula! I am SaDina.' : 'Bula! I am SaDina.', true); });
+  wireTextSize($('#view'));
+  document.querySelectorAll('[data-voice]').forEach(b => b.onclick = () => { setVoiceKey(b.dataset.voice); me.voice = b.dataset.voice; api('/me/prefs', { method: 'POST', json: { voice: b.dataset.voice } }).catch(() => {});   // V0.21.7: kept with the person
+    document.querySelectorAll('[data-voice]').forEach(x => x.classList.toggle('on', x === b)); speak(b.dataset.voice.startsWith('hi') ? 'Namaste! Bula! I am SaDina.' : 'Bula! I am SaDina.', true); });
   $('#out').onclick = signOut; $('#howto').onclick = () => showWelcome(2);
   $('#tovoice').onclick = () => toVoiceOnly(); $('#toboth')?.addEventListener('click', async () => { try { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } catch (e) { toast(e.message); } });
   $('#users')?.addEventListener('click', () => go('users'));
@@ -1802,7 +1837,7 @@ async function renderUsers() {
   document.querySelectorAll('[data-pedit]').forEach(b => b.onclick = () => { editPerson = editPerson === b.dataset.pedit ? null : b.dataset.pedit; redraw(); });
   document.querySelectorAll('[data-psave]').forEach(b => b.onclick = async () => {
     const box = document.querySelector(`[data-pform="${b.dataset.psave}"]`), v = (k) => box.querySelector(`[name="${k}"]`)?.value;
-    const body = { firstName: v('firstName'), lastName: v('lastName'), email: v('email'), phone: v('phone'), org: v('org'), title: v('title'), roleName: v('roleName'), profile: v('profile'), lang: v('lang') };
+    const body = { firstName: v('firstName'), lastName: v('lastName'), email: v('email'), phone: v('phone'), org: v('org'), title: v('title'), roleName: v('roleName'), profile: v('profile'), lang: v('lang'), voice: v('voice') };
     const act = box.querySelector('[name="active"]'); if (act) body.active = act.checked;
     if (v('pin')) body.password = v('pin');
     try { await api('/users/' + b.dataset.psave, { method: 'PATCH', json: body }); editPerson = null; toast('Saved'); if (b.dataset.psave === me.id) return boot(); redraw(); } catch (e) { toast(e.message); }
@@ -2344,7 +2379,7 @@ async function renderAccount() {
   const p = cfg.providers, prov = (r) => r.provider === 'claude' ? 'Claude, run by Anthropic (in the United States)' : r.provider === 'mock' ? 'a test stand-in (nothing leaves this computer)' : `${r.model || 'a model'}${r.baseUrl ? ' at ' + r.baseUrl.replace(/^https?:\/\//, '').split('/')[0] : ''}`;
   const parseWhere = prov(p.parse), sttWhere = p.stt.configured ? (p.stt.provider === 'mock' ? prov(p.stt) : `the speech service at ${String(p.stt.baseUrl || '').replace(/^https?:\/\//, '').split('/')[0] || 'the configured address'}`) : 'nobody (speech is off)';
   const dobText = me.dob ? new Date(me.dob + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
-  $('#view').innerHTML = backBar('Account') + `<div class="accthead">${avatar(me, 'av big')}<div><b style="font-size:21px">${esc(me.name)}</b><div class="mute">${esc(me.roleLabel || me.role)}${me.org ? ' · ' + esc(me.org) : ''}</div></div></div>
+  $('#view').innerHTML = backBar('Account') + `<div class="accthead">${avatar(me, 'av big')}<div><b style="font-size:calc(21px*var(--fs,1))">${esc(me.name)}</b><div class="mute">${esc(me.roleLabel || me.role)}${me.org ? ' · ' + esc(me.org) : ''}</div></div></div>
     <div class="card acc"><h3>Personal info</h3>
       <div class="photorow">${avatar(me, 'av big')}<div class="stack"><label class="btn alt sm" style="margin:0">📷 ${me.photoV ? 'Change photo' : 'Add a photo'}<input type="file" id="a-photo" accept="image/*" hidden></label>${me.photoV ? '<button class="btn alt sm" id="a-nophoto">Remove photo</button>' : ''}</div></div>
       <div class="mute">Your photo shows in Chat instead of your initials (${esc(initials(me.name))}).</div>
@@ -2423,7 +2458,7 @@ async function drawTeam() {
       <div style="text-align:right"><span class="pill ${c}">${l}</span><div><b>${esc(p.worked)}</b></div></div></div>
       ${p.flags.filter(f => f.level !== 'info').map(f => `<div class="flag">⚑ ${esc(f.msg)}</div>`).join('')}${p.events.filter(e => e.note).map(e => `<div class="mute">✎ ${esc(KL[e.kind])} ${esc(e.local)}: ${esc(e.note)}</div>`).join('')}
       <div class="row" style="margin-top:4px;gap:6px">${me.perms?.overrideClock && (p.id !== me.id || ['ceo', 'admin'].includes(me.role)) && fixing !== p.id ? `<button class="btn alt sm" data-fix="${p.id}">✎ Fix times</button>` : ''}<button class="btn alt sm" data-shifts="${p.id}">✎ Shifts</button></div>${fixing === p.id ? fixForm(p) : ''}</div>`; }).join('');
-  el.innerHTML = `${askCard}<div class="card"><div class="item" style="cursor:default"><b style="font-size:18px">${t.now ? 'Today' : esc(dname(t.day))}</b><input type="date" id="tm-day" value="${esc(t.day)}" style="width:auto;padding:4px 8px"></div>
+  el.innerHTML = `${askCard}<div class="card"><div class="item" style="cursor:default"><b style="font-size:calc(18px*var(--fs,1))">${t.now ? 'Today' : esc(dname(t.day))}</b><input type="date" id="tm-day" value="${esc(t.day)}" style="width:auto;padding:4px 8px"></div>
       ${people || `<p class="mute">Nobody on ${t.now ? 'today' : 'that day'}.</p>`}</div>
     <details class="rd card" ${teamAdd ? 'open' : ''} id="sh-box"><summary><b>＋ Add a shift</b></summary>
       <div class="row"><div><label>Person</label><select id="sh-who">${users.filter(u => u.active).map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select></div><div><label>Date</label><input id="sh-date" type="date" value="${esc(t.day)}"></div></div>
@@ -2460,7 +2495,7 @@ const renderTeam = drawTeam;
 let vatOpen = false;
 function simpleVat(r, v) {
   const range = rangeLabel(filesState());
-  return `<div class="card vat"><div class="item" style="cursor:default"><b style="font-size:18px">VAT estimate</b><span class="mute">${esc(range)}</span></div>
+  return `<div class="card vat"><div class="item" style="cursor:default"><b style="font-size:calc(18px*var(--fs,1))">VAT estimate</b><span class="mute">${esc(range)}</span></div>
     ${r ? `<div class="sum"><div><b>${money(r.vat)}</b><span class="mute">VAT</span></div><div><b>${money(r.total)}</b><span class="mute">total, ${r.receipts} receipt${r.receipts === 1 ? '' : 's'}</span></div></div>` : '<p class="mute">Could not work it out.</p>'}
     <button class="btn" id="vat-xl" style="width:100%;margin-top:8px">${SHARE_SVG} Export sales tax report</button>
     <details class="rd"><summary>Xero</summary>${vatCard(v).replace(/^<div class="card[^"]*">/, '<div>')}</details></div>`;
@@ -2468,9 +2503,9 @@ function simpleVat(r, v) {
 // The VAT estimate: replayed from a Xero sales tax export. Always labelled an estimate, never a filing.
 function vatCard(v) {
   const imp = `<label class="btn ${v && !v.empty ? 'alt sm' : ''}" style="margin:0">⬆ ${v && !v.empty ? 'Import a new export' : 'Import the Xero sales tax export'}<input type="file" id="vat-file" accept=".csv,.xlsx,.xls,text/csv" hidden></label>`;
-  if (!v || v.empty) return `<div class="card"><b style="font-size:18px">VAT estimate</b><p>Import a full year of the sales tax report from Xero (Reports, Sales Tax Report, with transactions; export as Excel or CSV). SaDina replays it and shows the VAT owing for today, the month and the quarter, so you can compare it with the returns you filed.</p>${imp}</div>`;
+  if (!v || v.empty) return `<div class="card"><b style="font-size:calc(18px*var(--fs,1))">VAT estimate</b><p>Import a full year of the sales tax report from Xero (Reports, Sales Tax Report, with transactions; export as Excel or CSV). SaDina replays it and shows the VAT owing for today, the month and the quarter, so you can compare it with the returns you filed.</p>${imp}</div>`;
   const box = (title, x, note) => `<div><span class="mute">${title}</span><b>${money(x.owing)}</b><span class="mute">${note || `${money(x.out)} on sales − ${money(x.in)} on purchases`}</span></div>`;
-  return `<div class="card vat"><div class="item" style="cursor:default"><b style="font-size:18px">VAT owing <span class="pill review">estimate</span></b><input type="date" id="vat-asof" value="${esc(v.asOf)}" min="${esc(v.from)}" max="${esc(v.to)}" style="width:auto;padding:4px 8px"></div>
+  return `<div class="card vat"><div class="item" style="cursor:default"><b style="font-size:calc(18px*var(--fs,1))">VAT owing <span class="pill review">estimate</span></b><input type="date" id="vat-asof" value="${esc(v.asOf)}" min="${esc(v.from)}" max="${esc(v.to)}" style="width:auto;padding:4px 8px"></div>
     <div class="mute">As of ${esc(v.asOf)}${v.asOf === v.to && v.to < cfg.today ? ' (the last day in the export; this is a replay)' : ''}. From Xero data ${esc(v.from)} to ${esc(v.to)}.</div>
     <div class="sum vatsum">${box('Today', v.today)}${box('This month', v.month)}${box(v.period === 'monthly' ? 'This quarter' : 'This quarter (return period)', v.quarter)}</div>
     ${v.setAside > 0 ? `<div class="setaside">💰 Sales on ${esc(v.asOf)} included <b>${money(v.setAside)}</b> of VAT. That money belongs to FRCS: move it to the tax account today.</div>` : ''}
@@ -2515,7 +2550,7 @@ function showWelcome(start = 0) {   // V0.13.1: Settings, Profile and language o
       : st.choose === 'lang' ? `<div class="wchoices">${Object.entries(LANG_SHORT).map(([k, l]) => `<button class="wchoice ${lang === k ? 'on' : ''}" data-l="${k}"><b>${l}</b>${k === 'all' ? '<span>English, Vakaviti, Hindi and Rotuman</span>' : ''}</button>`).join('')}</div>` : '';
     bg.innerHTML = `<div class="wcard">${st.pic ? `<div class="wpic">${st.pic}</div>` : ''}<div class="wline">${st.line}</div>${st.sub ? `<div class="mute wsub">${st.sub}</div>` : ''}${choices}
       <div class="wdots">${steps.map((_, k) => `<span class="${k === i ? 'on' : ''}"></span>`).join('')}</div>
-      <button class="btn" id="w-next" style="width:100%;font-size:19px;min-height:56px">${i === steps.length - 1 ? 'Start' : 'Next'}</button>
+      <button class="btn" id="w-next" style="width:100%;font-size:calc(19px*var(--fs,1));min-height:56px">${i === steps.length - 1 ? 'Start' : 'Next'}</button>
       ${i < 2 ? '<button class="forgot" id="w-skip">Skip</button>' : ''}</div>`;
     bg.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { profile = b.dataset.p; draw(); });
     bg.querySelectorAll('[data-l]').forEach(b => b.onclick = () => { lang = b.dataset.l; draw(); });
@@ -2552,7 +2587,7 @@ function showLogin(msg, login = '') {
   loginPage(true); $('#nav').style.display = 'none'; $('#badge').innerHTML = ''; $('#gear').hidden = true;
   const people = recent(), voice = savedVoice();
   $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div>
-    <div class="card"><b style="font-size:20px">Log in</b>
+    <div class="card"><b style="font-size:calc(20px*var(--fs,1))">Log in</b>
     ${people.length ? `<div class="people">${people.map(p => `<button class="chip ${p.login === login ? 'on' : ''}" data-person="${esc(p.id)}">${p.voice ? '🎤 ' : ''}${esc(p.name)}</button>`).join('')}</div>` : ''}
     <label>Email or name</label><input id="l-name" type="text" inputmode="email" autocomplete="username" autocapitalize="off" value="${esc(login)}" placeholder="you@example.com">
     <label>Password</label><div class="pwbox"><input id="l-pin" type="password" autocomplete="current-password" autocapitalize="off">${PW_EYE}</div>
@@ -2576,7 +2611,7 @@ function showLogin(msg, login = '') {
 // V4: Forgot PIN
 function showForgot(login = '') {
   loginPage(true);
-  $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card"><b style="font-size:20px">Forgot your password?</b>
+  $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card"><b style="font-size:calc(20px*var(--fs,1))">Forgot your password?</b>
     <p>Type your email. We'll send a link that lets you set a new password.</p>
     <label>Email</label><input id="f-login" type="email" autocapitalize="off" value="${esc(login)}">
     <button class="btn" id="f-go" style="margin-top:12px;width:100%">Send me a link</button><button class="forgot" id="f-back">Back to log in</button><p class="mute" id="f-out"></p></div>`;
@@ -2589,7 +2624,7 @@ function showForgot(login = '') {
 // V0.14: passwords instead of PINs. After a Forgot password link, or the first time someone signs in with an old PIN.
 function showSetPin(after, upgrade = false) {
   loginPage(true); $('#nav').style.display = 'none'; $('#gear').hidden = true; $('#badge').innerHTML = '';
-  $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card"><b style="font-size:20px">${upgrade ? 'Choose a password' : 'Set a new password'}, ${esc(me.name.split(' ')[0])}</b>
+  $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card"><b style="font-size:calc(20px*var(--fs,1))">${upgrade ? 'Choose a password' : 'Set a new password'}, ${esc(me.name.split(' ')[0])}</b>
     ${upgrade ? '<p>SaDina now uses passwords instead of PINs, to keep your records safe. Pick one you will remember.</p>' : ''}
     <div class="mute">At least 8 letters, numbers or signs. A few words together is easy to remember and hard to guess, for example "blue boat Savusavu".</div>
     <label>New password</label><div class="pwbox"><input id="p1" type="password" autocomplete="new-password" autocapitalize="off">${PW_EYE}</div>
@@ -2630,7 +2665,7 @@ function openUserSheet() {
   if (!me || !token()) return;
   closeSheet();
   const bg = document.createElement('div'); bg.className = 'sheet-bg';
-  bg.innerHTML = `<div class="sheet" role="dialog" aria-label="Signed in"><div class="who">${avatar(me)}<div><b style="font-size:20px">${esc(me.name)}</b><div class="mute">${esc(me.email || me.roleLabel || me.role)}</div></div></div>
+  bg.innerHTML = `<div class="sheet" role="dialog" aria-label="Signed in"><div class="who">${avatar(me)}<div><b style="font-size:calc(20px*var(--fs,1))">${esc(me.name)}</b><div class="mute">${esc(me.email || me.roleLabel || me.role)}</div></div></div>
     ${drafts.length ? `<div class="note">${drafts.length} unsaved item${drafts.length > 1 ? 's' : ''} will be lost.</div>` : ''}
     <button class="btn" id="sh-acc">Account</button><button class="btn alt" id="sh-set">Settings</button><button class="btn alt" id="sh-out">Sign out</button><button class="btn alt" id="sh-close" style="border:0">Cancel</button></div>`;
   document.body.appendChild(bg);
@@ -2663,6 +2698,7 @@ async function boot() {
   } catch { return showLogin(); }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   remember(me); if (me.profile === 'voice') keepVoice(me.id, token());
+  applyTextSize(me.textSize); if (me.voice) setVoiceKey(me.voice);   // V0.21.7: text size and SaDina's voice follow the person to every phone
   if (resetting && me.profile !== 'voice') return showSetPin(boot);
   if (me.needsPassword) return showSetPin(boot, true);   // V0.14: an old PIN signed in; now choose a password
   loginPage(false);
@@ -2670,7 +2706,7 @@ async function boot() {
   if (me.profile === 'voice') {   // someone who cannot read: no tabs, no text, just talk and photograph
     // V0.17 (review): the full Settings cog on Voice only too, at the top right next to the name. The sand dollar comes back.
     $('#nav').style.display = 'none'; $('#gear').hidden = false; $('#gear').innerHTML = cogCoin(); $('#gear').onclick = () => { voiceCtl?.stop?.(); go('more'); };
-    voiceCtl = startVoiceHome({ root: $('#view'), api, token: token(), me, cfg, toast, signOut: switchUser, shareFile, backToBoth: async () => { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } });
+    voiceCtl = startVoiceHome({ root: $('#view'), api, token: token(), me, cfg, toast, signOut: switchUser, shareFile, showMedia, mediaUrl, backToBoth: async () => { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } });
     return;
   }
   voiceCtl = null; $('#nav').style.display = '';

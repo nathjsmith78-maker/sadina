@@ -20,7 +20,7 @@ const PROMPTS = {
     sendIt: 'Send it?', sentTo: 'Sent to', notSent: 'Okay, not sent.', listInstead: 'Put it on your list instead?', addedList: 'Added to your list.',
     who: 'There is more than one person with that name. Please say the full name.', read: 'Read.', delivered: 'Sent, not read yet.', shared: 'Opening the share menu.',
     workAsk: 'Tell me about your shift.', workSaved: 'Saved with your timesheet.', whereWork: 'Where were you working?', placeSaved: 'Thank you. Saved.',
-    noMsgs: 'No new messages. Tap the microphone to talk to the whole team.', reply: 'Tap the microphone to reply.', sent: 'Sent.', says: 'says',
+    noMsgs: 'No new messages. Tap the microphone to talk to the whole team.', reply: 'Tap the microphone to reply.', sent: 'Sent.', says: 'says', sentPhoto: 'sent a photo', sentVideo: 'sent a video', youSentPhoto: 'You sent a photo', youSentVideo: 'You sent a video', withWords: 'It says:', newMsg: 'New message.',
     groupName: 'What is the group called? Tap the microphone and say the name.', groupWho: 'Who is in the group? Tap the microphone and say their names.',
     groupNoOne: 'I could not find those names. Please say them again.', groupOk: 'Is that right?', groupMade: 'The group is made.', notMade: 'Okay, no group.',
     with: 'with', and: 'and', notSure: 'I was not sure about', sendIn: 'Send in', or: 'or', inEnglish: 'In English:', sendIt2: 'Send it?', trWait: 'Translating.', trFail: 'I could not translate it. I will send it as you said it.',
@@ -61,7 +61,7 @@ const RCPT = receiptCoin(), MIC = micCoin(), CAM = cameraCoin(), CLK = clockCoin
 const P = (lang, k) => (PROMPTS[lang] && PROMPTS[lang][k]) || PROMPTS.en[k];
 const SPEECH_LANG = { en: 'en-GB', fj: 'en-GB', hif: 'hi-IN', rtm: 'en-GB', all: 'en-GB' };   // no on-device Fijian voice exists; use a server TTS model for Vakaviti
 
-export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shareFile, backToBoth }) {
+export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shareFile, backToBoth, showMedia, mediaUrl }) {
   // V3: any of the three languages. The big language button switches and says the new language out loud.
   const LKEY = 'sadina_lang_' + me.id, LCODE = { en: 'EN', fj: 'FJ', hif: 'HI', rtm: 'RT', all: 'ALL' }, LSAY = { en: 'English', fj: 'Vosa Vakaviti', hif: 'Hindi', rtm: 'Fäeag Rotuạm', all: 'All four languages' };   // V1.1: four languages and All
   let lastSaved = null;
@@ -504,21 +504,39 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
     let th, msgs, unread = [];
     try { [th, unread] = await Promise.all([api('/chat/threads'), api('/chat/unread')]); msgs = await api('/chat/' + encodeURIComponent(id)); } catch (e) { toast(e.message); return home(); }
     const t = th.threads.find(x => x.id === id) || th.threads[0], fresh = unread.filter(m => m.thread === t.id);
+    // V0.21.7: what SaDina says for one message. Typed words are read in the person's chosen voice; a spoken message plays the sender's
+    // own recording; a photo or video is "Jodi sent a photo", then its words, then it opens big on the screen.
+    const sayMsg = async (m, g, withName) => {
+      if (m.kind === 'system') return say(m.text);
+      const md = !m.deleted && m.media && m.media.kind !== 'gone' ? m.media : null, who = m.fromName.split(' ')[0];
+      if (md) {
+        await say(m.mine ? P(lang, md.kind === 'video' ? 'youSentVideo' : 'youSentPhoto') : `${who} ${P(lang, md.kind === 'video' ? 'sentVideo' : 'sentPhoto')}`);
+        if (g !== readGen) return;
+        if (m.text) await say(`${P(lang, 'withWords')} ${m.text}`);
+        return;
+      }
+      if (withName) await say(withName === 'says' ? `${who} ${P(lang, 'says')}` : who);
+      if (g !== readGen) return;
+      if (!(m.voiceId && await playRecording(m.voiceId))) await say(m.text);
+    };
+    let talking = 0;   // while SaDina is reading out, a new message waits its turn
     const draw = (list) => {
       const box = q('#v-msgs'); if (!box) return;
       let lastDay = '';
       box.innerHTML = list.map(m => { const d = new Date(m.at), day = d.toDateString(), sep = day !== lastDay ? `<div class="vday">${esc(d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }))}</div>` : ''; lastDay = day;
         if (m.kind === 'system') return `${sep}<button class="vday vsys" data-m="${esc(m.id)}">${esc(m.text)}</button>`;
         if (m.deleted) m.text = `Message deleted by ${m.deletedBy}`;   // V0.20: shown and said that way, and never played
-        return `${sep}<button class="vmsg ${m.mine ? 'mine' : ''}" data-m="${esc(m.id)}">${!m.mine && (t.id === 'team' || t.group) ? `<span class="vfrom">${esc(m.fromName.split(' ')[0])}</span>` : ''}<span class="vmt"><span class="vplay">${m.voiceId ? '🎤' : '▶'}</span>${esc(m.text)}</span><span class="vmeta">${pad(d.getHours())}:${pad(d.getMinutes())}${m.mine && t.id !== 'team' ? `<span class="ticks ${m.read ? 'read' : ''}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></button>`; }).join('')
+        const md = !m.deleted && m.media && m.media.kind !== 'gone' ? m.media : null;   // V0.21.7: photos and videos are shown, and said
+        return `${sep}<button class="vmsg ${m.mine ? 'mine' : ''}" data-m="${esc(m.id)}">${!m.mine && (t.id === 'team' || t.group) ? `<span class="vfrom">${esc(m.fromName.split(' ')[0])}</span>` : ''}${md ? (md.kind === 'photo' && mediaUrl ? `<span class="vmimg"><img alt="" loading="lazy" src="${mediaUrl(md.id)}"></span>` : '<span class="vmvid">🎥</span>') : ''}<span class="vmt"><span class="vplay">${m.voiceId ? '🎤' : md ? (md.kind === 'video' ? '🎥' : '📷') : '▶'}</span>${esc(m.text)}</span><span class="vmeta">${pad(d.getHours())}:${pad(d.getMinutes())}${m.mine && t.id !== 'team' ? `<span class="ticks ${m.read ? 'read' : ''}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></button>`; }).join('')
         || `<div class="vday">${esc(t.name)}</div>`;
       box.querySelectorAll('[data-m]').forEach(b => b.onclick = async () => {
-        stopSpeaking(); const m = list.find(x => x.id === b.dataset.m); b.classList.add('playing');
-        if (m.kind === 'system') { await say(m.text); return b.classList.remove('playing'); }
-        if (!m.mine && (t.id === 'team' || t.group)) await say(m.fromName.split(' ')[0]);
-        if (!(m.voiceId && await playRecording(m.voiceId))) await say(m.text);
-        if (m.mine && t.id !== 'team' && !t.group) await say(P(lang, m.read ? 'read' : 'delivered'));
-        b.classList.remove('playing');
+        stopSpeaking(); const g = readGen, m = list.find(x => x.id === b.dataset.m); b.classList.add('playing'); talking++;
+        try {
+          const md = !m.deleted && m.media && m.media.kind !== 'gone' ? m.media : null;
+          if (md && showMedia) showMedia(md.id, md.kind);   // V0.21.7: the photo or video opens big while SaDina says who sent it
+          await sayMsg(m, g, !m.mine && (t.id === 'team' || t.group) ? 'name' : false);
+          if (g === readGen && m.mine && m.kind !== 'system' && t.id !== 'team' && !t.group) await say(P(lang, m.read ? 'read' : 'delivered'));
+        } finally { talking--; b.classList.remove('playing'); }
       });
       box.scrollTop = box.scrollHeight;
     };
@@ -533,16 +551,12 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
     q('#v-newgrp').onclick = () => { clearInterval(chatTimer); stopSpeaking(); if (rec) stopRec(); createGroup(); };
     root.querySelectorAll('[data-th]').forEach(b => b.onclick = async () => { stopSpeaking(); const x = th.threads.find(y => y.id === b.dataset.th); if (x.id !== t.id) { openThread(x.id, true); } say(x.name); });
     const playAll = async (list) => {
-      stopSpeaking(); const g = readGen;
-      if (!list.length) return say(P(lang, 'reply'));
-      for (const m of list) {
-        if (g !== readGen) return;
-        if (m.kind === 'system') { await say(m.text); continue; }
-        await say(`${m.fromName.split(' ')[0]} ${P(lang, 'says')}`);
-        if (m.voiceId && await playRecording(m.voiceId)) continue;
-        await say(m.text);
-      }
-      if (g === readGen) await say(P(lang, 'reply'));
+      stopSpeaking(); const g = readGen; talking++;
+      try {
+        if (!list.length) return await say(P(lang, 'reply'));
+        for (const m of list) { if (g !== readGen) return; await sayMsg(m, g, 'says'); }
+        if (g === readGen) await say(P(lang, 'reply'));
+      } finally { talking--; }
     };
     q('#v-hear').onclick = () => playAll(fresh.length ? fresh : msgs.filter(m => !m.mine).slice(-3));
     const b = q('#v-cmic');
@@ -560,7 +574,17 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
       b.classList.remove('wait');
     };
     // new messages and read ticks arrive while the conversation is open
-    chatTimer = setInterval(async () => { if (!q('#v-msgs') || rec) return clearInterval(chatTimer); try { const n = await api('/chat/' + encodeURIComponent(t.id)); if (JSON.stringify(n) !== JSON.stringify(msgs)) { msgs = n; draw(msgs); } } catch {} }, 8000);
+    // V0.21.7: a message that comes in while this chat is open is read out by itself ("New message. Jodi says ..."), once SaDina is not
+    // already talking or recording. Messages already on the screen are never read twice.
+    const heard = new Set(msgs.map(m => m.id)); let waiting = [];
+    const readNew = async () => {
+      if (!waiting.length || talking || rec || busy || !q('#v-msgs')) return;
+      const list = waiting; waiting = []; const g = readGen; talking++;
+      try { await say(P(lang, 'newMsg')); for (const m of list) { if (g !== readGen) return; await sayMsg(m, g, 'says'); } } finally { talking--; }
+    };
+    chatTimer = setInterval(async () => { if (!q('#v-msgs')) return clearInterval(chatTimer); if (rec) return; try { const n = await api('/chat/' + encodeURIComponent(t.id)); if (JSON.stringify(n) !== JSON.stringify(msgs)) { msgs = n; draw(msgs); }
+      for (const m of n) if (!heard.has(m.id)) { heard.add(m.id); if (!m.mine && !m.deleted && m.kind !== 'system') waiting.push(m); }
+      readNew(); } catch {} }, 8000);
     if (playNew) playAll(fresh); else if (!msgs.length) say(t.name);
   }
   const LNAME = { fj: 'Vakaviti', hif: 'Hindi', rtm: 'Rotuman', all: 'your language', en: 'English' }, LBTN = { fj: 'FJ', hif: 'HI', rtm: 'RT', all: '🗣', en: 'EN' };

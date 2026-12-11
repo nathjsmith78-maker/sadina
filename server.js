@@ -107,7 +107,10 @@ const app = express();
 app.set('trust proxy', 'loopback');   // V0.18 (review 4): the secure link (cloudflared) runs on this Mac
 app.disable('x-powered-by');
 // V0.18 (review 10): the usual protective headers, as SaDina is on the open internet with "npm run share"
-app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cross-origin-opener-policy': 'same-origin' }); next(); });
+app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'cross-origin-opener-policy': 'same-origin' });
+  // V0.21.7: over https (Railway, the secure link), phones are told to use https only for this address from now on, so nothing is ever sent unencrypted
+  if (req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https') res.set('strict-transport-security', 'max-age=15552000');
+  next(); });
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });   // V0.19 (review 22): newer iPhones make photos over 15 MB
@@ -278,8 +281,11 @@ app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
 app.post('/api/me/prefs', wrap(async (req, res) => {
   const profile = req.body.profile ?? req.user.profile, lang = req.body.lang ?? req.user.lang;
   if (!PROFILES.includes(profile) || !LANGS[lang]) throw bad(400, 'Bad value');
-  db.run('UPDATE users SET profile=?, lang=? WHERE id=?', profile, lang, req.user.id);
-  db.audit(req.ws, 'prefs', req.user.id, { profile, lang }, req.user.name); res.json({ ok: true, profile, lang });
+  // V0.21.7: SaDina's voice and the text size go with the person (every phone they sign in on), not just this phone
+  const voice = req.body.voice ?? req.user.voice ?? '', textSize = req.body.textSize ?? req.user.text_size ?? '';
+  if ((voice && !VOICE_KEYS.includes(voice)) || (textSize && !TEXT_SIZES.includes(textSize))) throw bad(400, 'Bad value');
+  db.run('UPDATE users SET profile=?, lang=?, voice=?, text_size=? WHERE id=?', profile, lang, voice, textSize, req.user.id);
+  db.audit(req.ws, 'prefs', req.user.id, { profile, lang, ...(req.body.voice !== undefined ? { voice } : {}), ...(req.body.textSize !== undefined ? { textSize } : {}) }, req.user.name); res.json({ ok: true, profile, lang, voice, textSize });
 }));
 // V4: anyone can set their own PIN (after a Forgot PIN link, or any time from More).
 // V0.14: a password, at least 8 characters (/me/pin is the old name and still works).
@@ -329,8 +335,10 @@ app.get('/api/users/:id/photo', (req, res) => {
   if (!u || !u.photo) return res.status(404).end();
   res.set('cache-control', 'private, max-age=86400'); res.sendFile(path.join(PHOTOS, `${path.basename(u.id)}.jpg`));
 });
+// V0.21.7: SaDina's six voices (public/voices.js) and the three text sizes
+const VOICE_KEYS = ['us_f', 'uk_f', 'us_m', 'uk_m', 'hi_f', 'hi_m'], VOICE_NAMES = { us_f: 'April', uk_f: 'Joanna', us_m: 'James', uk_m: 'David', hi_f: 'Priya', hi_m: 'Ravi' }, TEXT_SIZES = ['s', 'm', 'l'];
 app.get('/api/users', auth.require('review'), (req, res) => { const ids = scopeIds(req);
-  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
+  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV,voice FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
     .filter(u => ids.has(u.id)).map(({ role_label, ...u }) => ({ ...u, roleLabel: roleLabelOf({ ...u, role_label }) }))); });
 // V0.12: a role name picks the permission level it works like (Associate works like Worker, and so on).
 function roleFrom(ws, body, cur) {
@@ -424,6 +432,7 @@ app.patch('/api/users/:id', auth.require('editPeople'), wrap(async (req, res) =>
   if (u.role === 'admin' && (next.role !== 'admin' || !next.active) && !db.get("SELECT id FROM users WHERE workspace_id=? AND role='admin' AND active=1 AND id<>?", req.ws, u.id)) throw bad(409, 'Keep at least one admin.');
   if (req.body.password || req.body.pin) { try { auth.setPin(u.id, req.body.password || req.body.pin, u.id === req.user.id ? req.token : null); } catch (e) { throw bad(400, e.message); } }
   db.run('UPDATE users SET phone=? WHERE id=?', phone || '', u.id);
+  if (req.body.voice !== undefined) { const v = String(req.body.voice || ''); if (v && !VOICE_KEYS.includes(v)) throw bad(400, 'Unknown voice'); db.run('UPDATE users SET voice=? WHERE id=?', v, u.id); }   // V0.21.7: the voice SaDina speaks to them with
   if (req.body.dob !== undefined) { const d = String(req.body.dob || ''); if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) throw bad(400, 'That date of birth does not look right.'); db.run('UPDATE users SET dob=? WHERE id=?', d, u.id); }
   db.run('UPDATE users SET email=?,name=?,org=?,role=?,profile=?,lang=?,active=?,title=?,autonomy=?,first_name=?,last_name=?,role_label=? WHERE id=?', email, next.name, next.org, next.role, next.profile, next.lang, next.active ? 1 : 0, next.title, Number(next.autonomy), nm.first, nm.last, rl.label || '', u.id);
   const { pin, password, ...logged } = req.body;
@@ -1260,8 +1269,8 @@ app.get('/api/chat/threads', (req, res) => {
   const me = req.user.id, names = chatNames(req.ws), unread = chatUnread(req), P = allPrefs(me);
   const count = (t) => unread.filter(m => m.thread === t).length;
   const last = (t) => { const [w, a] = chatWhere(me, t, req.user.org); const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 1`, req.ws, ...a, P[t]?.cleared_at || ''); if (!m) return null; const o = chatOut(m, me, names); if (o.media && !o.deleted) o.text = `${o.media.kind === 'video' ? '🎥 Video' : '📷 Photo'}${o.text ? ': ' + o.text : ''}`; return o; };   // V0.21.4: a photo or video shows as such in the list
-  const people = db.all('SELECT id,name,title,profile,org,photo FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
-    .map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.org || '', voice: u.profile === 'voice', photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));
+  const people = db.all('SELECT id,name,title,profile,org,photo,voice AS vk FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
+    .map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.org || '', voice: u.profile === 'voice', ...(u.profile === 'voice' ? { voiceName: VOICE_NAMES[u.vk] || 'April' } : {}), photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));   // V0.21.7: voiceName, the voice their messages are read to them in
   const groups = myGroups(req).map(g => { const t = 'g:' + g.id, mem = groupMembers(g.id); return { id: t, group: true, name: g.name, members: mem.map(x => ({ id: x.id, name: x.name })), last: last(t), unread: count(t), at: g.created_at }; });
   // V0.20.2: my settings on each chat. Pinned first; archived ones in their own list; a deleted chat comes back with its next message;
   // muted and archived chats are left out of the total (no badge, not read out on the voice screens).
@@ -1697,7 +1706,10 @@ app.get('/api/media/:id', (req, res) => {
   if (!ok) ok = db.all('SELECT * FROM chat_messages WHERE media_id=?', r.id).some(m => canSeeMsg(req.user, m));
   if (!ok) ok = db.all('SELECT user_id FROM todos WHERE media_id=?', r.id).some(t => inScope(req, t.user_id));
   if (!ok) return res.status(404).end();
-  res.set('Cache-Control', 'private, max-age=86400'); res.type(r.mime); res.sendFile(path.join(MEDIA, r.file));   // sendFile answers Range requests, which iPhone video needs
+  res.set('Cache-Control', 'private, max-age=86400'); res.type(r.mime);
+  // V0.21.7: ?dl=1 saves it as a file ("SaDina photo 2026-12-11 14.30.jpg") instead of showing it
+  if (req.query.dl) { const d = new Date(r.created_at), p2 = (n) => String(n).padStart(2, '0'); res.attachment(`SaDina ${r.kind} ${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}.${p2(d.getMinutes())}.${path.extname(r.file).slice(1) || 'jpg'}`); }
+  res.sendFile(path.join(MEDIA, r.file));   // sendFile answers Range requests, which iPhone video needs
 });
 // A note with a photo or video: a new to-do (the words in the box, or "Photo" / "Video"), or one added to a to-do already there
 app.post('/api/todos/media', wrap(async (req, res) => {
@@ -2592,7 +2604,7 @@ app.get('/api/speech/training', auth.require('adminOnly'), wrap(async (req, res)
 
 // V0.18 (review 8 and 9): once a day, a backup and the full audit check. The first one runs a minute after SaDina starts, if the last
 // backup is more than 20 hours old. NO_BACKUP=1 switches it off (the tests use it).
-const backupState = () => { const b = readBackupState(DATA); return { at: b.at || null, dest: b.dest, sameDisk: b.sameDisk, stale: b.stale, error: b.error || null, ageDays: b.ageDays == null ? null : Math.round(b.ageDays * 10) / 10 }; };
+const backupState = () => { const b = readBackupState(DATA); return { at: b.at || null, dest: b.dest, sameDisk: b.sameDisk, stale: b.stale, error: b.error || null, ageDays: b.ageDays == null ? null : Math.round(b.ageDays * 10) / 10, encrypted: b.encrypted, keyId: b.encrypted ? b.keyId || null : null }; };   // V0.21.7: encrypted or not
 function nightly() {
   for (const w of db.all('SELECT id FROM workspaces')) try { tidyDone(w.id); } catch {}   // V0.20.4: done notes older than 30 days
   for (const w of db.all('SELECT id FROM workspaces')) if (!db.auditIntact(w.id)) console.error(`  WARNING: the audit log of ${w.id} has been changed outside SaDina.`);

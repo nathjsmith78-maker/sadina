@@ -1,6 +1,6 @@
 {
   "name": "sadina-assistant",
-  "version": "0.21.6",
+  "version": "0.21.7",
   "description": "Voice/text/receipt capture for MPL timesheet, petty cash and reimbursements, powered by Claude or open VLMs",
   "type": "module",
   "scripts": {
@@ -11,7 +11,9 @@
     "whisper": "bash scripts/whisper.sh",
     "voice": "bash scripts/voice.sh",
     "keep-data": "node scripts/keep-data.js",
-    "backup": "node --no-warnings scripts/backup.js"
+    "backup": "node --no-warnings scripts/backup.js",
+    "backup-key": "node scripts/backup-key.js",
+    "restore": "node --no-warnings scripts/restore.js"
   },
   "dependencies": {
     "express": "^4.19.2",

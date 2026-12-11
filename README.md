@@ -1,6 +1,6 @@
 # SaDina Assistant (working name; v2 of the MPL Assistant)
 
-**Version 0.21.6 (sadinaOS 0.21.6, pilot, 8 December 2026).** What changed is in `changes/CHANGES-V0.21.6.md`, `changes/CHANGES-V0.21.5.md` and the earlier 0.21 notes. With every new version, add a line to `lib/releases.js` (the date and what's new): the app shows it after an update; every earlier version's notes are in the `changes` folder.
+**Version 0.21.7 (sadinaOS 0.21.7, pilot, 11 December 2026).** What changed is in `changes/CHANGES-V0.21.7.md`, `changes/CHANGES-V0.21.6.md` and the earlier 0.21 notes. With every new version, add a line to `lib/releases.js` (the date and what's new): the app shows it after an update; every earlier version's notes are in the `changes` folder.
 
 Installable web app (PWA) for recording the MPL timesheet, petty cash and reimbursements by voice, text or receipt photo, with a voice-only profile for people who cannot read, and export into the MPL workbook.
 
@@ -13,11 +13,15 @@ npm start                 # http://localhost:3000 (phones on the same Wi-Fi: the
 npm run share             # also a secure https address for phones anywhere (needs: brew install cloudflared); it stays the same across restarts of SaDina
 npm run share:new         # the same, with a brand-new address
 npm run backup            # V0.18: copy the data to BACKUP_DIR now (SaDina also does it daily)
+npm run backup-key        # V0.21.7: make a key so backups are encrypted (BACKUP_KEY in .env, and in a password manager)
+npm run restore           # V0.21.7: unlock an encrypted backup into a new folder
 npm test                  # rule tests, agent guardrail tests + a full API test in mock mode
 ```
 Needs Node 22.13+ and Python 3 with `openpyxl` (export) and `pillow` (the company logo in Excel files). Data lives in `SaDina-data` in your home folder once `npm run keep-data` has been run (before that, in `data/` here): a SQLite file, receipt photos, kept voice notes, and `.env`.
 
 **Backup (V0.18):** SaDina copies its data once a day while it runs, and `npm run backup` does it now. Copies go to `BACKUP_DIR` (set it in `SaDina-data/.env` to an external drive or iCloud Drive folder), otherwise `SaDina-backups` in your home folder. The newest 30 daily database copies are kept. `.env` is not copied: keep your own safe copy of it. To restore, stop SaDina and copy a `db/mpl-YYYY-MM-DD.sqlite` back to `SaDina-data/mpl.sqlite` and the `files/` folders back into `SaDina-data`.
+
+**Encryption (V0.21.7):** everything between phones and SaDina travels over https (Railway, or `npm run share`), and phones are told to use https only. Passwords are never stored, only scrambled (scrypt). With `BACKUP_KEY` set (`npm run backup-key`), every backup copy is encrypted with AES-256-GCM and ends in `.enc`; `npm run restore` unlocks one into a new folder, and `npm run backup -- --lock-old` encrypts copies made before the key was set. **Lose the key and the encrypted backups are gone for good**: keep it in a password manager, away from the backups. The live data (database, photos, voice notes) is protected by the disk it is on: turn on FileVault on the Mac; Railway says it encrypts all stored data with AES-256 (its Trust Center lists the control). Messages are not end-to-end encrypted, because SaDina itself has to hear, read and check them (speech to text, read-back, translation, receipt checks, approvals).
 
 ## People, roles and profiles
 - First start creates the administrator from `ADMIN_NAME` / `ADMIN_PASSWORD`. Log in, then **Settings (cog) > Users** to add others. Passwords are at least 8 characters; an old PIN logs in once and then asks for a password.

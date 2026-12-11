@@ -284,3 +284,27 @@ import { buildReport, setupOf, vatSoFar, quickRead } from '../lib/daily.js';
   assert.deepEqual(m.failedByName.map(f => [f.name, f.count]), [['Bill', 1], ['Bil', 1]]);
   console.log('V0.21.6 metrics checks passed');
 }
+
+// ---- V0.21.7: encrypted backups
+{
+  const fs = await import('node:fs'), os = await import('node:os'), path = await import('node:path'), crypto = await import('node:crypto');
+  const { lock, unlock, isLocked, backupKey, runBackup, lockOld, readBackupState } = await import('../lib/backup.js');
+  const { DatabaseSync } = await import('node:sqlite');
+  const k = crypto.randomBytes(32), box = lock(Buffer.from('Vinaka'), k);
+  assert.ok(isLocked(box)); assert.equal(unlock(box, k).toString(), 'Vinaka'); assert.ok(!box.includes(Buffer.from('Vinaka')), 'not readable');
+  assert.throws(() => unlock(box, crypto.randomBytes(32)), /wrong key/); const bad = Buffer.from(box); bad[20] ^= 1; assert.throws(() => unlock(bad, k), /changed or damaged/);
+  assert.equal(backupKey(k.toString('base64')).toString('hex'), k.toString('hex')); assert.throws(() => backupKey('short'), /too short/);
+  assert.equal(backupKey('a long passphrase of our own here').length, 32); assert.equal(backupKey(''), null);
+  const t = fs.mkdtempSync(path.join(os.tmpdir(), 'sdbk-')), data = path.join(t, 'data'); fs.mkdirSync(path.join(data, 'media'), { recursive: true });
+  fs.writeFileSync(path.join(data, 'media', 'a.jpg'), Buffer.from('photo bytes')); const db = new DatabaseSync(path.join(data, 'mpl.sqlite')); db.exec('CREATE TABLE x(v); INSERT INTO x VALUES (1)');
+  const keep = { d: process.env.BACKUP_DIR, k: process.env.BACKUP_KEY }; process.env.BACKUP_DIR = path.join(t, 'bk');
+  delete process.env.BACKUP_KEY; let r = runBackup(data, db); assert.equal(r.error, null); assert.equal(r.encrypted, false); assert.equal(readBackupState(data).encrypted, false);
+  process.env.BACKUP_KEY = k.toString('base64'); r = runBackup(data, db); assert.equal(r.error, null); assert.ok(r.file.endsWith('.sqlite.enc')); assert.ok(!fs.existsSync(r.file.replace(/\.enc$/, '')), "today's unlocked copy replaced");
+  assert.ok(fs.existsSync(path.join(t, 'bk', 'files', 'media', 'a.jpg.enc'))); assert.equal(readBackupState(data).encrypted, true);
+  assert.equal(new DatabaseSync(':memory:') && unlock(fs.readFileSync(r.file), k).subarray(0, 15).toString(), 'SQLite format 3', 'the copy opens with the key');
+  assert.deepEqual(lockOld(k, path.join(t, 'bk')), { locked: 1, skipped: 0 }, 'the older unlocked photo copy is locked');
+  assert.ok(!fs.existsSync(path.join(t, 'bk', 'files', 'media', 'a.jpg')));
+  process.env.BACKUP_KEY = 'short'; r = runBackup(data, db); assert.match(r.error, /too short/, 'a bad key makes no backup rather than one nobody can open');
+  db.close(); fs.rmSync(t, { recursive: true, force: true }); if (keep.d === undefined) delete process.env.BACKUP_DIR; else process.env.BACKUP_DIR = keep.d; if (keep.k === undefined) delete process.env.BACKUP_KEY; else process.env.BACKUP_KEY = keep.k;
+  console.log('V0.21.7 encrypted backup checks passed');
+}
