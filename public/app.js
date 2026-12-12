@@ -10,7 +10,7 @@ async function setTextSize(k) { applyTextSize(k); if (me) { me.textSize = k; try
 const textSizeChips = () => `<div class="fsgrid">${TEXT_SIZES.map(([k, l]) => `<button class="chip fs-${k} ${(me?.textSize || 'm') === k ? 'on' : ''}" data-fs="${k}" aria-label="${l} text"><span class="fsa">A</span>${l}</button>`).join('')}</div>`;
 function wireTextSize(root = document, after) { root.querySelectorAll('[data-fs]').forEach(b => b.onclick = async () => { await setTextSize(b.dataset.fs); root.querySelectorAll('[data-fs]').forEach(x => x.classList.toggle('on', x === b)); after?.(); }); }
 import { shrinkPhoto, shrinkAll } from '/photo.js';
-import { seacoin, micCoin, cameraCoin, clockCoin, noteCoin, chatCoin, speakerCoin, receiptCoin, photosCoin, keyboardCoin, planeCoin, cogCoin, homeCoin, star, shareCoin, filesCoin, yesCoin, accountCoin, groupCoin, vatCoin, reportCoin, calendarCoin } from '/logo.js';
+import { seacoin, micCoin, cameraCoin, clockCoin, noteCoin, chatCoin, speakerCoin, receiptCoin, photosCoin, keyboardCoin, planeCoin, cogCoin, homeCoin, star, shareCoin, filesCoin, yesCoin, noCoin, accountCoin, groupCoin, vatCoin, reportCoin, calendarCoin } from '/logo.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let cfg = null, me = null, tab = 'home', drafts = [], questions = [], noteText = '', rcptText = '', voiceCtl = null;
@@ -25,7 +25,8 @@ const BOSS = ['bookkeeper', 'manager', 'ceo', 'admin'];
 // V0.14: three levels (user, manager, admin). Bookkeeper, Manager and C-suite are all managers; paying out stays with the bookkeeper
 // and month-end sign-off with C-suite (and the admin). The server checks all of this again; these only decide what is shown.
 const can = { seeAll: () => BOSS.includes(me.role), review: () => BOSS.includes(me.role),
-  approve: () => BOSS.includes(me.role), markPaid: () => !!me.perms?.markPaid, admin: () => !!me.perms?.admin, signOff: () => !!me.perms?.signOff, rocks: () => BOSS.includes(me.role) };
+  approve: () => BOSS.includes(me.role), markPaid: () => !!me.perms?.markPaid, admin: () => !!me.perms?.admin, signOff: () => !!me.perms?.signOff, rocks: () => BOSS.includes(me.role),
+  orgAdmin: () => !!me.perms?.orgAdmin };   // V0.21.8: the admin, and managers and C-suite for their own organisation
 // V3: everyone can speak any of the three languages. The one picked on Capture is remembered on this phone.
 // V0.19 (review 20): the languages in one row along the bottom of the screen. Tap one: it lights up and SaDina says its name in it.
 const LANG_SAY = { en: 'English', fj: 'Vosa Vakaviti', hif: 'Hindi', rtm: 'Fäeag Rotuạm', all: 'All four languages' };
@@ -47,6 +48,7 @@ async function api(path, opts = {}) {
   const r = await fetch('/api' + path, { ...opts, headers });
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && token() && !path.startsWith('/login')) { localStorage.removeItem('mpl_token'); showLogin(); throw new Error('Please sign in again'); }
+  if (r.status === 428 && j.fpic && me) setTimeout(boot);   // V0.21.8: the consent has to be answered first (new words, or not yet answered)
   if (!r.ok) { const e = new Error(j.error || r.statusText); e.data = j; e.status = r.status; lastProblem = `${opts.method || 'GET'} ${path.split('?')[0]}: ${r.status} ${e.message}`; throw e; }
   return j;
 }
@@ -469,7 +471,7 @@ async function renderFiles() {
     ${me.perms?.editPeople ? `<div class="card"><b>Company logo</b><div class="mute">Goes at the top of every spreadsheet and PDF for ${esc(me.org || 'your organisation')}.</div>
       ${cfg.logo ? `<img class="logoprev" src="/api/logo?${fileQ()}&v=${esc(cfg.logo.v)}" alt="Company logo">` : ''}
       <div class="row" style="margin-top:8px"><label class="btn alt sm" style="margin:0">🖼 ${cfg.logo ? 'Change logo' : 'Add logo from photos'}<input type="file" id="f-logo" accept="image/*" hidden></label>${cfg.logo ? '<button class="btn alt sm" id="f-nologo">Remove</button>' : ''}</div></div>` : ''}
-    ${can.admin() ? `<button class="forgot" id="f-train">Speech recordings (admin)</button>` : ''}`;
+    ${can.orgAdmin() ? `<button class="forgot" id="f-train">Speech recordings${can.admin() ? ' (admin)' : ' (your organisation)'}</button>` : ''}`;
   const set = (k, v) => { f[k] = v; renderFiles(); };
   document.querySelectorAll('[data-month]').forEach(b => b.onclick = () => { f.from = b.dataset.month + '-01'; f.to = lastDay(b.dataset.month); renderFiles(); });
   $('#f-from').onchange = (e) => { if (!e.target.value) return; f.from = e.target.value; if (f.to < f.from) f.to = f.from; renderFiles(); };
@@ -1403,13 +1405,20 @@ async function renderRocks() {
 // ---------- more ----------
 // V3: People grouped by organisation, each with an Edit form (name, organisation, title, role, profile, usual language, new PIN).
 let editPerson = null;
+// V0.21.8: the latest lines of the audit log (the admin: everyone; managers and C-suite: their own organisation), folded away
+const auditList = (recs) => recs.length ? `<details style="margin-top:6px"><summary>Show the latest ${Math.min(50, recs.length)}</summary>${recs.slice(0, 50).map(r => `<div class="mute" style="font-size:calc(13px*var(--fs,1))">${esc(new Date(r.at).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))} · ${esc(r.who || 'SaDina')} · ${esc(r.action)}</div>`).join('')}</details>` : '';
 const ROLE_LABEL = { worker: 'Worker', bookkeeper: 'Bookkeeper', manager: 'Manager', ceo: 'C-suite', admin: 'Admin' };   // V0.13: "CEO" is now "C-suite"
 function peopleCard(users, roles) {
   // V0.12: first and last name; role from the roles list; only the admin edits. Managers see their organisation's people and can download each person's full Excel file.
   // V0.14: managers edit users in their organisation; the admin edits everyone, and alone edits admins and switches users off.
-  const edit = me.perms?.editPeople, admin = can.admin(), mayEdit = (u) => edit && (admin || u.role !== 'admin'), orgName = (u) => u.org || 'No organisation set';
+  const edit = me.perms?.editPeople, admin = can.admin(), boss = can.orgAdmin(), mayEdit = (u) => edit && (admin || u.role !== 'admin'), orgName = (u) => u.org || 'No organisation set';
   const orgs = [...new Set(users.map(orgName))].sort((a, b) => (a === 'No organisation set') - (b === 'No organisation set') || a.localeCompare(b));
-  const orgList = `<datalist id="orgs">${(cfg.orgs || []).map(o => `<option value="${esc(o)}">`).join('')}</datalist>`;
+  const orgList = '';
+  // V0.21.8: the admin picks the organisation from a list (or adds a new one on purpose), so a typo cannot put someone in an organisation
+  // of their own; everyone else adds people to their own organisation only.
+  const orgField = (attr, v) => admin ? `<select ${attr} data-orgsel>${[...new Set([...(cfg.orgs || []), v].filter(Boolean))].sort().map(o => `<option value="${esc(o)}" ${o === v ? 'selected' : ''}>${esc(o)}</option>`).join('')}<option value="__new">New organisation…</option></select>`
+    : `<input ${attr} value="${esc(v || '')}" readonly>`;
+  const consent = (u) => u.fpic === 'declined' ? ' <span class="pill rejected">said no to consent</span>' : u.fpic === 'waiting' ? ' <span class="pill none">consent not answered yet</span>' : '';
   const sel = (name, opts, v) => `<select name="${name}">${opts.map(([k, l]) => `<option value="${esc(k)}" ${k === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   // V0.18 (review 1): only the admin gives the C-suite and Bookkeeper roles, and nobody but the admin changes their own role
   const MGR = ['bookkeeper', 'manager', 'ceo', 'admin'], roleOpts = roles.filter(r => admin || r.base !== 'admin').map(r => [r.name, r.name]);
@@ -1420,25 +1429,25 @@ function peopleCard(users, roles) {
   const form = (u) => `<div class="card" style="background:#fffdf3" data-pform="${u.id}">
     <div class="row"><div><label>First name</label><input name="firstName" value="${esc(u.firstName)}"></div><div><label>Last name</label><input name="lastName" value="${esc(u.lastName)}"></div></div>
     <label>Email (used to sign in)</label><input name="email" type="email" autocapitalize="off" value="${esc(u.email || '')}" placeholder="name@example.com">
-    <label>Mobile (for the invite by text message)</label><input name="phone" type="tel" inputmode="tel" value="${esc(u.phone || '')}" placeholder="+679 912 3456"><label>Organisation</label><input name="org" list="orgs" value="${esc(u.org || '')}" ${admin ? '' : 'readonly'}>
+    <label>Mobile (for the invite by text message)</label><input name="phone" type="tel" inputmode="tel" value="${esc(u.phone || '')}" placeholder="+679 912 3456"><label>Organisation</label>${orgField('name="org"', u.org || '')}
     <label>Title</label><input name="title" value="${esc(u.title || '')}" placeholder="Operations Associate">
     <div class="row"><div><label>Role</label>${fixedRole(u) ? `<input value="${esc(u.roleLabel)}" readonly title="Only the admin can change this role">` : sel('roleName', rolesFor(u), u.roleLabel)}</div><div><label>Profile</label>${sel('profile', profiles, u.profile === 'text' ? 'full' : u.profile)}</div></div>
     <label>Usual language</label>${sel('lang', langs, u.lang)}
     <label>SaDina's voice${u.profile === 'voice' ? ' (reads their messages and read-backs to them)' : ''}</label>${sel('voice', [['', 'Chosen on their phone'], ...Object.entries(VOICES).map(([k, x]) => [k, x.label])], u.voice || '')}
     ${pwOk(u) ? `<label>New password (leave empty to keep)</label><input name="pin" type="text" autocomplete="off" autocapitalize="off" placeholder="At least 8 characters">` : `<div class="mute" style="margin-top:8px">To give a manager a new password, tap Send invite: the link goes to their own email or phone.</div>`}
-    ${admin ? `<label class="switch go" style="font-weight:600"><input type="checkbox" name="active" ${u.active ? 'checked' : ''} style="accent-color:var(--ok)"> Can sign in</label>` : ''}
+    ${boss && u.id !== me.id ? `<label class="switch go" style="font-weight:600"><input type="checkbox" name="active" ${u.active ? 'checked' : ''} style="accent-color:var(--ok)"> Can sign in</label>` : ''}
     <div class="row" style="margin-top:8px"><button class="btn sm" data-psave="${u.id}">Save</button><button class="btn alt sm" data-pedit="${u.id}">Cancel</button></div></div>`;
   return `<div class="card org"><b>Users</b>${orgList}
-    ${orgs.map(o => `<h3>${esc(o)}</h3>${users.filter(u => orgName(u) === o).map(u => `<div class="person"><div class="top"><div class="pwho">${avatar(u)}<div><b>${esc(u.firstName)} ${esc(u.lastName)}</b>${u.id !== me.id && (admin || (u.org || '') === (me.org || '')) ? ` <button class="linkbtn" data-person="${esc(u.id)}">Records ›</button>` : ''}${u.active ? '' : ' <span class="pill none">off</span>'}<div class="mute">${esc(u.roleLabel)}${u.title ? ' · ' + esc(u.title) : ''} · ${u.profile === 'voice' ? 'voice only' : 'voice and text'}</div>${u.email || u.phone ? `<div class="mute">${esc([u.email, u.phone].filter(Boolean).join(' · '))}</div>` : ''}</div></div></div>
+    ${orgs.map(o => `<h3>${esc(o)}</h3>${users.filter(u => orgName(u) === o).map(u => `<div class="person"><div class="top"><div class="pwho">${avatar(u)}<div><b>${esc(u.firstName)} ${esc(u.lastName)}</b>${u.id !== me.id && (admin || (u.org || '') === (me.org || '')) ? ` <button class="linkbtn" data-person="${esc(u.id)}">Records ›</button>` : ''}${u.active ? '' : ' <span class="pill none">off</span>'}${consent(u)}<div class="mute">${esc(u.roleLabel)}${u.title ? ' · ' + esc(u.title) : ''} · ${u.profile === 'voice' ? 'voice only' : 'voice and text'}</div>${u.email || u.phone ? `<div class="mute">${esc([u.email, u.phone].filter(Boolean).join(' · '))}</div>` : ''}</div></div></div>
       ${mayEdit(u) && u.profile === 'voice' ? `<button class="btn sm" data-toboth="${u.id}" style="margin:4px 0">Switch ${esc(u.firstName || u.name)} to voice and text</button>` : ''}
       ${mayEdit(u) ? `<div class="acts"><button class="btn alt sm" data-pedit="${u.id}">✎ Edit</button><button class="btn alt sm" data-invite="${u.id}">Send invite</button><button class="btn alt sm" data-signout="${u.id}">Sign out everywhere</button>
-      ${admin ? `<label class="switch go" style="margin:0 0 0 auto"><input type="checkbox" data-auto="${u.id}" ${(u.autonomy || 0) >= 1 ? 'checked' : ''} aria-label="Assistant for ${esc(u.firstName || u.name)}"><span>Assistant</span></label>` : ''}</div>` : ''}
+      ${boss ? `<label class="switch go" style="margin:0 0 0 auto"><input type="checkbox" data-auto="${u.id}" ${(u.autonomy || 0) >= 1 ? 'checked' : ''} aria-label="Assistant for ${esc(u.firstName || u.name)}"><span>Assistant</span></label>` : ''}</div>` : ''}
       ${editPerson === u.id ? form(u) : ''}
 </div>`).join('')}`).join('')}
     ${edit ? `<div id="u-link" style="margin-top:8px"></div>
     <h3>Add a user</h3><div class="row"><div><label>First name</label><input id="u-first"></div><div><label>Last name</label><input id="u-last"></div></div>
     <label>Email (used to sign in)</label><input id="u-email" type="email" autocapitalize="off" placeholder="name@example.com">
-    <label>Mobile (the invite goes by text message too)</label><input id="u-phone" type="tel" inputmode="tel" placeholder="+679 912 3456"><label>Organisation</label><input id="u-org" list="orgs" value="${esc(me.org || '')}" ${admin ? '' : 'readonly'}><label>Title</label><input id="u-title" placeholder="Cafe Manager">
+    <label>Mobile (the invite goes by text message too)</label><input id="u-phone" type="tel" inputmode="tel" placeholder="+679 912 3456"><label>Organisation</label>${orgField('id="u-org"', me.org || '')}<label>Title</label><input id="u-title" placeholder="Cafe Manager">
     <div class="row"><div><label>Role</label><select id="u-role">${rolesFor({ roleLabel: "" }).map(([k, l]) => `<option value="${esc(k)}">${esc(l)}</option>`).join('')}</select></div><div><label>Profile</label><select id="u-profile">${profiles.map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div></div>
     <label>Usual language</label><select id="u-lang">${langs.map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select>
     <label>Password (optional: the invite link signs them in, then they choose one)</label><input id="u-pin" type="text" autocomplete="off" autocapitalize="off" placeholder="At least 8 characters"><button class="btn" id="u-add" style="margin-top:8px;width:100%">Add user</button>
@@ -1794,10 +1803,10 @@ async function renderMore() {
 // someone off, the assistant, the speech recordings and the full audit log are the admin's alone.
 async function renderUsers() {
   if (!me.perms?.editPeople) return go('more');
-  const [users, roles, a] = await Promise.all([api('/users'), api('/roles'), can.admin() ? api('/audit').catch(() => null) : null]);
+  const [users, roles, a] = await Promise.all([api('/users'), api('/roles'), can.orgAdmin() ? api('/audit').catch(() => null) : null]);
   if (tab !== 'users') return;
   $('#view').innerHTML = backBar('Users') + peopleCard(users, roles) + rolesCard(roles)
-    + (a ? `<div class="card"><b>Audit trail</b><div class="mute">${a.intact ? '✓ Hash chain intact' : '✕ Audit log has been altered'} · ${a.records.length} recent records</div></div>` : `<div class="card"><b>Audit trail</b><div class="mute">${cfg.auditIntact ? '✓ Hash chain intact' : '✕ Audit log has been altered'}. The full log is for the admin.</div></div>`);
+    + (a ? `<div class="card"><b>Audit trail</b><div class="mute">${a.intact ? '✓ Hash chain intact' : '✕ Audit log has been altered'} · ${a.records.length} recent records${a.org ? ' for ' + esc(a.org) : ''}</div>${auditList(a.records)}</div>` : `<div class="card"><b>Audit trail</b><div class="mute">${cfg.auditIntact ? '✓ Hash chain intact' : '✕ Audit log has been altered'}. The log is for the admin, managers and C-suite.</div></div>`);
   const redraw = renderUsers;
   $('#r-add')?.addEventListener('click', async () => { try { await api('/roles', { method: 'POST', json: { name: $('#r-name').value, base: $('#r-base').value } }); toast('Role added'); redraw(); } catch (e) { toast(e.message); } });
   document.querySelectorAll('[data-rbase]').forEach(sl => sl.onchange = async () => { try { await api('/roles/' + encodeURIComponent(sl.dataset.rbase), { method: 'PATCH', json: { base: sl.value } }); toast('Saved'); } catch (e) { toast(e.message); } redraw(); });
@@ -1835,6 +1844,14 @@ async function renderUsers() {
     } catch (e) { toast(e.message); }
   });
   document.querySelectorAll('[data-pedit]').forEach(b => b.onclick = () => { editPerson = editPerson === b.dataset.pedit ? null : b.dataset.pedit; redraw(); });
+  document.querySelectorAll('[data-orgsel]').forEach(sel => { sel.dataset.was = sel.value; sel.onchange = () => {
+    if (sel.value !== '__new') return (sel.dataset.was = sel.value);
+    const n = (prompt('Name of the new organisation, spelled exactly as it should always appear') || '').trim().replace(/\s+/g, ' ');
+    if (!n) return (sel.value = sel.dataset.was);
+    const hit = [...sel.options].find(o => o.value.toLowerCase() === n.toLowerCase() && o.value !== '__new');   // already there, perhaps typed differently
+    if (!hit) sel.insertAdjacentHTML('afterbegin', `<option value="${esc(n)}">${esc(n)}</option>`);
+    sel.value = hit ? hit.value : n; sel.dataset.was = sel.value; if (hit) toast(`${hit.value} is already on the list`);
+  }; });
   document.querySelectorAll('[data-psave]').forEach(b => b.onclick = async () => {
     const box = document.querySelector(`[data-pform="${b.dataset.psave}"]`), v = (k) => box.querySelector(`[name="${k}"]`)?.value;
     const body = { firstName: v('firstName'), lastName: v('lastName'), email: v('email'), phone: v('phone'), org: v('org'), title: v('title'), roleName: v('roleName'), profile: v('profile'), lang: v('lang'), voice: v('voice') };
@@ -2622,6 +2639,39 @@ function showForgot(login = '') {
   };
 }
 // V0.14: passwords instead of PINs. After a Forgot password link, or the first time someone signs in with an old PIN.
+// V0.21.8: FPIC (free, prior and informed consent) for the pilot. It is the first thing a person sees after signing in, on every phone,
+// until they say yes: who can see their account, and that they may say no. Voice only: SaDina reads it out and they tap the tick or
+// the cross (nothing to read). A no keeps SaDina shut; the admin is told who said no and how to reach them, and will contact them.
+const fpicSay = (text) => sayIt(text, { lang: 'en', token: token(), server: !!cfg?.providers?.tts?.configured }).catch(() => {});
+function fpicPage(html) { loginPage(true); $('#nav').style.display = 'none'; $('#gear').hidden = true; $('#badge').innerHTML = ''; $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card fpic">${html}</div>`; }
+function showFpic(f) {
+  const voice = me.profile === 'voice', first = esc(me.name.split(' ')[0]), words = f.text.join(' ');
+  fpicPage(`<b style="font-size:calc(20px*var(--fs,1))">Bula ${first}</b>
+    ${f.status === 'declined' ? '<div class="warnbox">Last time you said no. You can say yes now, or no again.</div>' : ''}
+    ${f.text.map(p => `<p>${esc(p)}</p>`).join('')}
+    ${voice ? `<div class="vrow2" style="justify-content:center;gap:24px;margin:12px 0 52px"><button class="vbtn cam" id="fp-no" aria-label="I do not agree">${noCoin()}<span class="vlab">No</span></button><button class="vbtn cam" id="fp-yes" aria-label="I agree">${yesCoin()}<span class="vlab">Yes</span></button></div>`
+      : `<button class="btn" id="fp-yes" style="width:100%;margin-top:12px">I agree</button><button class="btn alt" id="fp-no" style="width:100%;margin-top:8px">I don't agree</button>`}
+    <div class="row" style="margin-top:12px;justify-content:space-between"><button class="btn alt sm" id="fp-hear">🔊 ${voice ? 'Hear it again' : 'Read it out to me'}</button><button class="linkbtn" id="fp-out">Sign out</button></div>`);
+  const read = () => fpicSay(words + (voice ? ' To agree, tap the green tick. To say no, tap the red cross.' : ''));
+  if (voice) read();
+  $('#fp-hear').onclick = read; $('#fp-out').onclick = signOut;
+  $('#fp-yes').onclick = async () => { try { await api('/fpic', { method: 'POST', json: { agree: true } }); if (voice) fpicSay('Thank you. Vinaka.'); toast('Thank you'); boot(); } catch (e) { toast(e.message); } };
+  $('#fp-no').onclick = async () => {
+    if (!voice && !confirm('Say no? You cannot use SaDina until you agree. The admin will contact you to talk about it.')) return;
+    try { await api('/fpic', { method: 'POST', json: { agree: false } }); showFpicNo(f); } catch (e) { toast(e.message); }
+  };
+}
+function showFpicNo(f) {
+  const voice = me.profile === 'voice', who = f.admins?.length ? f.admins.join(' and ') : 'The admin';
+  const msg = `You said no, so SaDina stays closed for now. ${who} has been told and will contact you to talk about it. If you change your mind, open SaDina again and say yes.`;
+  fpicPage(`<b style="font-size:calc(20px*var(--fs,1))">Thank you</b><p>${esc(msg)}</p>
+    ${voice ? `<div class="vrow2" style="justify-content:center;margin:12px 0 52px"><button class="vbtn cam" id="fp-again" aria-label="I changed my mind">${yesCoin()}<span class="vlab">Changed my mind</span></button></div>`
+      : `<button class="btn" id="fp-again" style="width:100%;margin-top:12px">I've changed my mind</button>`}
+    <div class="row" style="margin-top:12px;justify-content:space-between"><button class="btn alt sm" id="fp-hear">🔊 ${voice ? 'Hear it again' : 'Read it out to me'}</button><button class="linkbtn" id="fp-out">Sign out</button></div>`);
+  if (voice) fpicSay(msg);
+  $('#fp-hear').onclick = () => fpicSay(msg); $('#fp-out').onclick = signOut;
+  $('#fp-again').onclick = () => showFpic({ ...f, status: 'declined' });
+}
 function showSetPin(after, upgrade = false) {
   loginPage(true); $('#nav').style.display = 'none'; $('#gear').hidden = true; $('#badge').innerHTML = '';
   $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div><div class="card"><b style="font-size:calc(20px*var(--fs,1))">${upgrade ? 'Choose a password' : 'Set a new password'}, ${esc(me.name.split(' ')[0])}</b>
@@ -2699,6 +2749,7 @@ async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   remember(me); if (me.profile === 'voice') keepVoice(me.id, token());
   applyTextSize(me.textSize); if (me.voice) setVoiceKey(me.voice);   // V0.21.7: text size and SaDina's voice follow the person to every phone
+  if (cfg.fpic) return showFpic(cfg.fpic);   // V0.21.8: the pilot consent comes first, before anything else opens
   if (resetting && me.profile !== 'voice') return showSetPin(boot);
   if (me.needsPassword) return showSetPin(boot, true);   // V0.14: an old PIN signed in; now choose a password
   loginPage(false);

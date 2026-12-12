@@ -167,9 +167,17 @@ function refreshFlags(ws, entry) {
 }
 const userName = (id) => db.get('SELECT name FROM users WHERE id=?', id)?.name || 'unknown';
 // V0.12: each organisation is kept separate. Managers, bookkeepers and the CEO see only their own organisation's people and records;
-// the admin (who runs SaDina) sees everyone. Chat is the exception: anyone can message anyone, across organisations.
+// the admin (who runs SaDina) sees everyone.
+// V0.21.8: Chat too. Nobody sees or reaches anyone in another organisation: not in Chat, groups, contacts or spoken names. The one
+// exception is the admin, who runs the pilot: everyone can see and message the admin, and the admin sees everyone.
 const isAdmin = (u) => u.role === 'admin';
 const orgOf = (id) => db.get('SELECT org FROM users WHERE id=?', id)?.org || '';
+const sees = (viewer, other) => !!other && (isAdmin(viewer) || other.role === 'admin' || (other.org || '') === (viewer.org || ''));
+const seenPeople = (req, cols = 'id,name,first_name,last_name') => db.all(`SELECT ${cols},role AS role_,org AS org_ FROM users WHERE workspace_id=? AND active=1`, req.ws)
+  .filter(u => sees(req.user, { role: u.role_, org: u.org_ })).map(({ role_, org_, ...u }) => u);
+// V0.21.8: managers and C-suite run their own organisation the way the admin runs SaDina: switching people off, the assistant,
+// the audit log and the speech training set, for their own organisation only. Bookkeepers stay as they were.
+const orgBoss = (u) => isAdmin(u) || (['manager', 'ceo'].includes(u.role) && !!(u.org || ''));
 const inScope = (req, ownerId) => ownerId === req.user.id || (can.seeAll(req.user) && (isAdmin(req.user) || orgOf(ownerId) === (req.user.org || '')));
 const scopeIds = (req) => new Set(db.all('SELECT id, org FROM users WHERE workspace_id=?', req.ws).filter(u => isAdmin(req.user) || u.org === (req.user.org || '')).map(u => u.id));
 const reviewers = (ws, org) => db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager') AND org=?", ws, org || '');
@@ -262,15 +270,55 @@ app.post('/api/login/invite', wrap(async (req, res) => {
 app.use('/api', auth.middleware);
 app.get('/api/filekey', (req, res) => res.json({ fileKey: auth.fileKey(req.token) }));   // V0.18: a fresh file key, asked for every hour
 app.post('/api/logout', (req, res) => { auth.logout(req.token); res.json({ ok: true }); });
+
+// ================= V0.21.8: FPIC (free, prior and informed consent) for the pilot =================
+// Before anyone uses SaDina, they are told plainly that the admin can see what is in their account, and they choose. Nothing else
+// opens until they tap I agree (Voice only: SaDina reads it out, then they tap the tick). If they tap I don't agree, they cannot get in,
+// and the admin gets a Chat message saying who said no and how to reach them, so the admin can talk to them. The question comes back
+// each time they open SaDina until they agree. Every answer is in the audit log with the version of the words they saw.
+// The admin is not asked. Change FPIC_VERSION whenever the words change: everyone is then asked again.
+const FPIC_VERSION = '2026-12-pilot-1';
+const adminNames = (ws) => db.all("SELECT name FROM users WHERE workspace_id=? AND role='admin' AND active=1 ORDER BY created_at", ws).map(u => u.name);
+function fpicText(ws) {
+  const names = adminNames(ws), who = names.length ? listNames(names) : 'The admin', many = names.length > 1;
+  return ['Before you start.', 'SaDina is being tried out in a pilot.',
+    `During the pilot, ${who} ${many ? 'are the administrators' : 'is the administrator'}. ${many ? 'They' : names.length ? names[0].split(' ')[0] : 'The admin'} can see what is in your SaDina account: your hours, receipts, notes, chats, voice recordings and photos. This is to check that SaDina works and to fix problems.`,
+    'The managers in your organisation can see your records, as before.',
+    `You can say no. If you say no, you cannot use SaDina yet, and ${who} will contact you to talk about it.`,
+    'You can ask questions before you agree.'];
+}
+const fpicOk = (u) => isAdmin(u) || (u.fpic_status === 'agreed' && u.fpic_version === FPIC_VERSION);
+const fpicStatusOf = (u) => isAdmin(u) ? 'admin' : fpicOk(u) ? 'agreed' : u.fpic_status === 'declined' && u.fpic_version === FPIC_VERSION ? 'declined' : 'waiting';
+function fpicFor(req) { return fpicOk(req.user) ? null : { version: FPIC_VERSION, status: fpicStatusOf(req.user), text: fpicText(req.ws), admins: adminNames(req.ws) }; }
+// Until they agree, only these answer: who am I (it carries the question), the answer itself, signing out, and SaDina's voice reading it out.
+const FPIC_OPEN = new Set(['/me', '/fpic', '/logout', '/filekey', '/tts']);
+app.use('/api', (req, res, next) => (fpicOk(req.user) || FPIC_OPEN.has(req.path) ? next() : res.status(428).json({ error: 'Please read the consent and answer it first.', fpic: true })));
+app.post('/api/fpic', wrap(async (req, res) => {
+  if (isAdmin(req.user)) return res.json({ ok: true, status: 'admin' });
+  if (typeof req.body.agree !== 'boolean') throw bad(400, 'Say yes or no.');
+  const agree = req.body.agree, u = req.user, before = fpicStatusOf(u), now = new Date().toISOString(), status = agree ? 'agreed' : 'declined';
+  db.run('UPDATE users SET fpic_status=?, fpic_at=?, fpic_version=? WHERE id=?', status, now, FPIC_VERSION, u.id);
+  db.audit(req.ws, agree ? 'fpic-agree' : 'fpic-decline', u.id, { version: FPIC_VERSION, org: u.org || '', profile: u.profile }, u.name);
+  const reach = [u.phone, u.email].filter(Boolean).join(' · ') || 'no phone or email on their card';
+  const tell = (text) => { for (const a of db.all("SELECT id FROM users WHERE workspace_id=? AND role='admin' AND active=1", req.ws)) postChat(req, a.id, { text }); };
+  // Said no: the admin is told who and how to reach them (at most once in 12 hours for the same person, so a tap again is not a flood).
+  if (!agree && (!u.fpic_alerted_at || Date.now() - Date.parse(u.fpic_alerted_at) > 12 * 3600000)) {
+    tell(`⚠ ${u.name}${u.org ? ` (${u.org})` : ''} said NO to the SaDina consent (FPIC) and cannot use SaDina yet. Reach them: ${reach}. Please contact them and explain why it is needed. Next time they open SaDina, they are asked again.`);
+    db.run('UPDATE users SET fpic_alerted_at=? WHERE id=?', now, u.id);
+  }
+  if (agree && before === 'declined') tell(`✓ ${u.name}${u.org ? ` (${u.org})` : ''} has now agreed to the SaDina consent (FPIC).`);
+  res.json({ ok: true, status });
+}));
 app.get('/api/me', (req, res) => {
   const unread = db.get('SELECT COUNT(*) n FROM notifications WHERE user_id=? AND read_at IS NULL', req.user.id).n;
   const openTodos = db.get("SELECT COUNT(*) n FROM todos WHERE user_id=? AND status='open'", req.user.id).n, rv = req.user.notes_reviewed_at || '';
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
   res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: db.getSettings(req.ws), providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
-    roleNames: rolesOf(req.ws), orgs: [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort(),
+    roleNames: rolesOf(req.ws), orgs: isAdmin(req.user) ? [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort() : [req.user.org].filter(Boolean),   // V0.21.8: only the admin sees the other organisations' names
+    fpic: fpicFor(req),
     notes: { open: openTodos, reviewDue: openTodos >= 15 || (openTodos >= 3 && rv < weekAgo && !!db.get("SELECT 1 FROM todos WHERE user_id=? AND status='open' AND created_at<?", req.user.id, weekAgo)) },
     version: VERSION, released: releaseOf(VERSION)?.date || null, level: levelOf(req.user), dailyType: dailyType(req.ws, req.user.org || ''), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
-    perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
+    perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), orgAdmin: orgBoss(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
 });
 app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
   const s = { ...db.getSettings(req.ws), ...req.body }; db.setSettings(req.ws, s); db.audit(req.ws, 'settings', 'settings', Object.keys(req.body), req.user.name); res.json(s);
@@ -331,15 +379,15 @@ app.post('/api/me/photo', upload.single('image'), wrap(async (req, res) => {
 }));
 app.delete('/api/me/photo', (req, res) => { fs.rmSync(path.join(PHOTOS, `${req.user.id}.jpg`), { force: true }); db.run("UPDATE users SET photo='' WHERE id=?", req.user.id); db.audit(req.ws, 'photo-remove', req.user.id, {}, req.user.name); res.json({ ok: true }); });
 app.get('/api/users/:id/photo', (req, res) => {
-  const u = db.get('SELECT id, photo FROM users WHERE workspace_id=? AND id=?', req.ws, req.params.id);
-  if (!u || !u.photo) return res.status(404).end();
+  const u = db.get('SELECT id, photo, role, org FROM users WHERE workspace_id=? AND id=?', req.ws, req.params.id);
+  if (!u || !u.photo || (u.id !== req.user.id && !sees(req.user, u))) return res.status(404).end();   // V0.21.8: not someone in another organisation
   res.set('cache-control', 'private, max-age=86400'); res.sendFile(path.join(PHOTOS, `${path.basename(u.id)}.jpg`));
 });
 // V0.21.7: SaDina's six voices (public/voices.js) and the three text sizes
 const VOICE_KEYS = ['us_f', 'uk_f', 'us_m', 'uk_m', 'hi_f', 'hi_m'], VOICE_NAMES = { us_f: 'April', uk_f: 'Joanna', us_m: 'James', uk_m: 'David', hi_f: 'Priya', hi_m: 'Ravi' }, TEXT_SIZES = ['s', 'm', 'l'];
 app.get('/api/users', auth.require('review'), (req, res) => { const ids = scopeIds(req);
-  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV,voice FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
-    .filter(u => ids.has(u.id)).map(({ role_label, ...u }) => ({ ...u, roleLabel: roleLabelOf({ ...u, role_label }) }))); });
+  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV,voice,fpic_status,fpic_version,fpic_at AS fpicAt FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
+    .filter(u => ids.has(u.id)).map(({ role_label, fpic_status, fpic_version, ...u }) => ({ ...u, roleLabel: roleLabelOf({ ...u, role_label }), fpic: fpicStatusOf({ ...u, fpic_status, fpic_version }) }))); });   // V0.21.8: fpic = agreed, declined, waiting (or admin)
 // V0.12: a role name picks the permission level it works like (Associate works like Worker, and so on).
 function roleFrom(ws, body, cur) {
   if (body.roleName) { const r = db.get('SELECT name, base FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', ws, String(body.roleName).trim()); if (!r) throw bad(400, 'Unknown role'); return { role: r.base, label: r.name }; }
@@ -406,8 +454,12 @@ app.patch('/api/users/:id', auth.require('editPeople'), wrap(async (req, res) =>
   // V0.14: managers edit users too. The admin alone edits admins, makes someone an admin, switches a user off and sets the assistant.
   if (!isAdmin(req.user)) {
     if (u.role === 'admin') throw bad(403, 'Only the admin can change an admin.');
-    if (req.body.active !== undefined && !req.body.active !== !u.active) throw bad(403, 'Only the admin can remove a user.');
-    if (req.body.autonomy !== undefined && Number(req.body.autonomy) !== Number(u.autonomy || 0)) throw bad(403, 'Only the admin can switch the assistant on or off.');
+    // V0.21.8: managers and C-suite also switch people off and the assistant on or off, in their own organisation (inScope, above)
+    if (req.body.active !== undefined && !req.body.active !== !u.active) {
+      if (!orgBoss(req.user)) throw bad(403, 'Only the admin, a manager or C-suite can switch a user off.');
+      if (u.id === req.user.id) throw bad(403, 'You cannot switch yourself off. Ask the admin.');
+    }
+    if (req.body.autonomy !== undefined && Number(req.body.autonomy) !== Number(u.autonomy || 0) && !orgBoss(req.user)) throw bad(403, 'Only the admin, a manager or C-suite can switch the assistant on or off.');
     if (req.body.org !== undefined && String(req.body.org).trim() !== (req.user.org || '')) throw bad(403, 'You can keep users in your own organisation only.');
   }
   const email = req.body.email === undefined ? u.email : normEmail(req.body.email);
@@ -480,7 +532,7 @@ const MSG_JOIN = /^(?:that|to say|saying|and say|and tell (?:her|him|them)|say|:
 function messageIntent(req, text) {
   const m = MSG_VERB.exec(String(text || '').replace(/[“”"]/g, '')); if (!m) return null;
   const words = m[1].replace(/^(?:to|the)\s+/i, '').split(/\s+/);
-  const people = db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1 AND id<>?', req.ws, req.user.id);
+  const people = seenPeople(req).filter(u => u.id !== req.user.id);   // V0.21.8: own organisation (and the admin) only
   const team = /^(?:the\s+)?(?:team|everyone|everybody|all|group|whole team)$/i;
   for (let n = Math.min(3, words.length - 1); n >= 1; n--) {
     const said = words.slice(0, n).join(' ').replace(/[,:.!?]+$/, ''), key = nameKey(said);
@@ -904,14 +956,26 @@ app.post('/api/signoff/reopen', auth.require('signOff'), wrap(async (req, res) =
   if (!reason) throw bad(400, 'Say why the month is being reopened.');
   const rows = db.all("SELECT * FROM signoffs WHERE workspace_id=? AND month=? AND reopened_at IS NULL", req.ws, month).filter(s => isAdmin(req.user) || s.org === (req.user.org || '') || (s.org === '' ));
   if (!rows.length) throw bad(404, 'That month is not signed off.');
-  if (!isAdmin(req.user) && rows.some(s => s.org === '*')) throw bad(403, 'The admin signed off this month for everyone, so only the admin can reopen it.');
+  // V0.21.8: a sign-off from before 0.18 ('') also closes the month for every organisation, so only the admin reopens it too
+  if (!isAdmin(req.user) && rows.some(s => s.org === '*' || s.org === '')) throw bad(403, 'This month is signed off for every organisation, so only the admin can reopen it.');
   const at = new Date().toISOString();
   for (const s of rows) db.run('UPDATE signoffs SET reopened_at=?, reopened_by=?, reopen_reason=? WHERE id=?', at, req.user.name, reason, s.id);
   db.audit(req.ws, 'signoff-reopen', month, { reason, signoffs: rows.map(s => s.id) }, req.user.name);
   res.json({ ok: true, month, reopened: rows.length });
 }));
-app.get('/api/signoffs', auth.require('review'), (req, res) => res.json(db.all('SELECT * FROM signoffs WHERE workspace_id=? ORDER BY at DESC', req.ws).map(s => ({ ...s, summary: JSON.parse(s.summary) }))));
-app.get('/api/audit', auth.require('adminOnly'), (req, res) => res.json({ intact: db.auditIntact(req.ws), records: db.all('SELECT at,action,ref,detail,who FROM audit WHERE workspace_id=? ORDER BY seq DESC LIMIT 200', req.ws) }));
+// V0.21.8: each organisation sees its own sign-offs. One that closes the month for everyone ('*', or '' from before 0.18) shows that the
+// month is closed and by whom, but its figures (which may count other organisations) only to the admin.
+app.get('/api/signoffs', auth.require('review'), (req, res) => res.json(db.all('SELECT * FROM signoffs WHERE workspace_id=? ORDER BY at DESC', req.ws)
+  .filter(s => isAdmin(req.user) || ['', '*', req.user.org || ''].includes(s.org))
+  .map(s => isAdmin(req.user) || s.org === (req.user.org || '') ? { ...s, summary: JSON.parse(s.summary) } : { id: s.id, month: s.month, by_user: s.by_user, at: s.at, org: s.org, reopened_at: s.reopened_at, summary: { month: s.month, forEveryone: true } })));
+// V0.21.8: managers and C-suite see the audit log for their own organisation: what its people did, and what was done to them
+app.get('/api/audit', (req, res) => {
+  if (!orgBoss(req.user)) return res.status(403).json({ error: 'Not allowed for your role' });
+  if (isAdmin(req.user)) return res.json({ intact: db.auditIntact(req.ws), records: db.all('SELECT at,action,ref,detail,who FROM audit WHERE workspace_id=? ORDER BY seq DESC LIMIT 200', req.ws) });
+  const mine = db.all('SELECT id,name FROM users WHERE workspace_id=? AND org=?', req.ws, req.user.org || ''), ids = new Set(mine.map(u => u.id)), names = new Set(mine.map(u => u.name));
+  const records = db.all('SELECT at,action,ref,detail,who FROM audit WHERE workspace_id=? ORDER BY seq DESC LIMIT 5000', req.ws).filter(r => names.has(r.who) || ids.has(r.ref)).slice(0, 200);
+  res.json({ intact: db.auditIntact(req.ws), org: req.user.org, records });
+});
 
 // ================= export: one workbook per person =================
 app.get('/api/export', wrap(async (req, res) => {
@@ -1161,16 +1225,22 @@ app.get('/api/clock/mine', (req, res) => {
 
 // ================= V1.1: team chat. One room for the whole team, plus one-to-one messages. =================
 // A message is typed or spoken. Spoken ones are transcribed so readers see text, and the recording is kept so anyone can play it.
-// V0.12: like WhatsApp. "team" is your organisation's group (Matanataki, Naivuatolu Cafe, ...); one-to-one works with anyone, across organisations.
-// V0.14: groups, like WhatsApp. Anyone can make one, give it a name and add people (from any organisation); any member can add
-// more people, rename it or leave. A group's thread id is "g:<id>". Groups have no read ticks (like the team group).
+// V0.12: like WhatsApp. "team" is your organisation's group (Matanataki, Naivuatolu Cafe, ...).
+// V0.14: groups, like WhatsApp. Anyone can make one, give it a name and add people; any member can add more people, rename it or
+// leave. A group's thread id is "g:<id>". Groups have no read ticks (like the team group).
+// V0.21.8: still like WhatsApp, but inside each organisation only. One-to-one chats and groups are with people in your own
+// organisation (and the admin). A group holds one organisation's people (the admin can be in any). Chats made before 0.21.8 that
+// cross organisations are hidden from the people in them; nothing is deleted, and the admin still sees them.
 const isGroup = (t) => /^g:[\w-]+$/.test(String(t || ''));
 const gid = (t) => String(t).slice(2);
 const memberOf = (uid, groupId) => !!db.get('SELECT 1 FROM chat_members WHERE group_id=? AND user_id=?', groupId, uid);
-const myGroups = (req) => db.all('SELECT g.* FROM chat_groups g JOIN chat_members m ON m.group_id=g.id WHERE g.workspace_id=? AND m.user_id=? ORDER BY g.created_at', req.ws, req.user.id);
+const groupOrgs = (groupId, extra = []) => new Set([...db.all("SELECT u.org FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? AND u.role<>'admin'", groupId).map(r => r.org || ''),
+  ...extra.map(id => db.get('SELECT org, role FROM users WHERE id=?', id)).filter(u => u && u.role !== 'admin').map(u => u.org || '')]);
+const groupSeen = (viewer, groupId) => { if (isAdmin(viewer)) return true; const o = groupOrgs(groupId); return o.size === 0 || (o.size === 1 && o.has(viewer.org || '')); };
+const myGroups = (req) => db.all('SELECT g.* FROM chat_groups g JOIN chat_members m ON m.group_id=g.id WHERE g.workspace_id=? AND m.user_id=? ORDER BY g.created_at', req.ws, req.user.id).filter(g => groupSeen(req.user, g.id));
 const groupMembers = (groupId) => db.all('SELECT u.id, u.name, u.first_name AS firstName, u.photo AS photoV, u.profile FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.first_name, u.name', groupId);
 const chatWhere = (me, thread, org) => thread === 'team' ? ['to_id IS NULL AND group_id IS NULL AND org=?', [org || '']] : isGroup(thread) ? ['group_id=?', [gid(thread)]] : ['((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))', [me, thread, thread, me]];
-const chatThreadOk = (req, thread) => thread === 'team' || (isGroup(thread) ? memberOf(req.user.id, gid(thread)) : (thread !== req.user.id && db.get('SELECT 1 FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, thread)));
+const chatThreadOk = (req, thread) => thread === 'team' || (isGroup(thread) ? memberOf(req.user.id, gid(thread)) && groupSeen(req.user, gid(thread)) : (thread !== req.user.id && sees(req.user, db.get('SELECT role, org FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, thread))));
 const lastRead = (uid, thread) => db.get('SELECT last_at FROM chat_reads WHERE user_id=? AND thread=?', uid, thread)?.last_at || '';
 const markRead = (uid, thread, at) => db.run('INSERT INTO chat_reads(user_id,thread,last_at) VALUES(?,?,?) ON CONFLICT(user_id,thread) DO UPDATE SET last_at=MAX(last_at, excluded.last_at)', uid, thread, at || new Date().toISOString());
 const LANG_NAME = { en: 'English', fj: 'Vakaviti', hif: 'Fiji Hindi', rtm: 'Rotuman' };
@@ -1199,6 +1269,7 @@ function chatUnread(req) {
   const gq = groups.length ? ` OR group_id IN (${groups.map(() => '?').join(',')})` : '';
   for (const m of db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND from_id<>? AND kind<>'system' AND ((to_id IS NULL AND group_id IS NULL AND org=?) OR to_id=?${gq}) ORDER BY at`, req.ws, me, req.user.org || '', me, ...groups)) {
     const thread = m.group_id ? 'g:' + m.group_id : m.to_id ? m.from_id : 'team', pf = prefsOf(me, thread);
+    if (m.to_id && !sees(req.user, db.get('SELECT role, org FROM users WHERE id=?', m.from_id))) continue;   // V0.21.8: an old chat across organisations
     if (m.at > lastRead(me, thread) && m.at > (pf.cleared_at || '')) out.push({ ...m, thread, quiet: !!(pf.muted || pf.archived) });
   }
   return out;
@@ -1269,8 +1340,8 @@ app.get('/api/chat/threads', (req, res) => {
   const me = req.user.id, names = chatNames(req.ws), unread = chatUnread(req), P = allPrefs(me);
   const count = (t) => unread.filter(m => m.thread === t).length;
   const last = (t) => { const [w, a] = chatWhere(me, t, req.user.org); const m = db.get(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 1`, req.ws, ...a, P[t]?.cleared_at || ''); if (!m) return null; const o = chatOut(m, me, names); if (o.media && !o.deleted) o.text = `${o.media.kind === 'video' ? '🎥 Video' : '📷 Photo'}${o.text ? ': ' + o.text : ''}`; return o; };   // V0.21.4: a photo or video shows as such in the list
-  const people = db.all('SELECT id,name,title,profile,org,photo,voice AS vk FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
-    .map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.org || '', voice: u.profile === 'voice', ...(u.profile === 'voice' ? { voiceName: VOICE_NAMES[u.vk] || 'April' } : {}), photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));   // V0.21.7: voiceName, the voice their messages are read to them in
+  const people = db.all('SELECT id,name,title,profile,org,role,photo,voice AS vk FROM users WHERE workspace_id=? AND active=1 AND id<>? ORDER BY name', req.ws, me)
+    .filter(u => sees(req.user, u)).map(u => ({ id: u.id, name: u.name, title: u.title || '', org: u.role === 'admin' && u.org !== req.user.org && !isAdmin(req.user) ? 'SaDina admin' : u.org || '' /* V0.21.8: never another organisation's name */, voice: u.profile === 'voice', ...(u.profile === 'voice' ? { voiceName: VOICE_NAMES[u.vk] || 'April' } : {}), photoV: u.photo || '', last: last(u.id), unread: count(u.id) }));   // V0.21.7: voiceName, the voice their messages are read to them in
   const groups = myGroups(req).map(g => { const t = 'g:' + g.id, mem = groupMembers(g.id); return { id: t, group: true, name: g.name, members: mem.map(x => ({ id: x.id, name: x.name })), last: last(t), unread: count(t), at: g.created_at }; });
   // V0.20.2: my settings on each chat. Pinned first; archived ones in their own list; a deleted chat comes back with its next message;
   // muted and archived chats are left out of the total (no badge, not read out on the voice screens).
@@ -1314,7 +1385,10 @@ app.delete('/api/chat/:thread', wrap(async (req, res) => {
   db.audit(req.ws, 'chat-remove', t, { for: 'self', left: isGroup(t) }, req.user.name); res.json({ ok: true });
 }));
 // ---- groups
-const peopleIn = (req, ids) => [...new Set((Array.isArray(ids) ? ids : []).map(String))].filter(id => db.get('SELECT 1 FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, id));
+const peopleIn = (req, ids) => [...new Set((Array.isArray(ids) ? ids : []).map(String))].filter(id => sees(req.user, db.get('SELECT role, org FROM users WHERE workspace_id=? AND id=? AND active=1', req.ws, id)));
+// V0.21.8: a group is for one organisation's people (the admin can be in any group)
+const ONE_ORG = 'A group is for people in one organisation. Make a separate group for each organisation.';
+const oneOrg = (ids) => new Set(ids.map(id => db.get('SELECT org, role FROM users WHERE id=?', id)).filter(u => u && u.role !== 'admin').map(u => u.org || '')).size <= 1;
 const firstOf = (id) => { const u = db.get('SELECT name, first_name FROM users WHERE id=?', id); return u ? u.first_name || splitName(u.name).first : 'Someone'; };
 const listNames = (a) => a.length < 2 ? a.join('') : `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}`;
 app.post('/api/chat/groups', wrap(async (req, res) => {
@@ -1322,6 +1396,7 @@ app.post('/api/chat/groups', wrap(async (req, res) => {
   if (!name) throw bad(400, 'Give the group a name.');
   const add = peopleIn(req, req.body.members).filter(id => id !== req.user.id);
   if (!add.length) throw bad(400, 'Pick at least one person for the group.');
+  if (!oneOrg([req.user.id, ...add])) throw bad(400, ONE_ORG);
   const id = crypto.randomUUID(), now = new Date().toISOString();
   db.run('INSERT INTO chat_groups(id,workspace_id,name,created_by,created_at) VALUES(?,?,?,?,?)', id, req.ws, name, req.user.id, now);
   for (const u of [req.user.id, ...add]) db.run('INSERT OR IGNORE INTO chat_members(group_id,user_id,added_by,added_at) VALUES(?,?,?,?)', id, u, req.user.id, now);
@@ -1329,7 +1404,7 @@ app.post('/api/chat/groups', wrap(async (req, res) => {
   db.audit(req.ws, 'group-create', id, { name, members: add.length + 1 }, req.user.name);
   res.json({ id: 'g:' + id, name, members: groupMembers(id).map(x => ({ id: x.id, name: x.name })) });
 }));
-const groupOf = (req) => { const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g || !memberOf(req.user.id, g.id)) throw bad(404, 'No such group'); return g; };
+const groupOf = (req) => { const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g || !memberOf(req.user.id, g.id) || !groupSeen(req.user, g.id)) throw bad(404, 'No such group'); return g; };
 app.get('/api/chat/groups/:id', wrap(async (req, res) => { const g = groupOf(req); res.json({ id: 'g:' + g.id, name: g.name, createdBy: userName(g.created_by), members: groupMembers(g.id).map(x => ({ id: x.id, name: x.name, photoV: x.photoV || '', voice: x.profile === 'voice' })) }); }));
 app.patch('/api/chat/groups/:id', wrap(async (req, res) => {
   const g = groupOf(req), name = String(req.body.name || '').trim().replace(/\s+/g, ' ').slice(0, 60); if (!name) throw bad(400, 'Give the group a name.');
@@ -1338,6 +1413,7 @@ app.patch('/api/chat/groups/:id', wrap(async (req, res) => {
 }));
 app.post('/api/chat/groups/:id/members', wrap(async (req, res) => {
   const g = groupOf(req), add = peopleIn(req, req.body.add).filter(id => !memberOf(id, g.id)); if (!add.length) throw bad(400, 'Those people are already in the group.');
+  if (groupOrgs(g.id, add).size > 1) throw bad(400, ONE_ORG);
   const now = new Date().toISOString(); for (const u of add) db.run('INSERT OR IGNORE INTO chat_members(group_id,user_id,added_by,added_at) VALUES(?,?,?,?)', g.id, u, req.user.id, now);
   postChat(req, 'g:' + g.id, { text: `${firstOf(req.user.id)} added ${listNames(add.map(firstOf))}.`, kind: 'system' });
   db.audit(req.ws, 'group-add', g.id, { added: add.length }, req.user.name); res.json({ ok: true, members: groupMembers(g.id).map(x => ({ id: x.id, name: x.name })) });
@@ -1392,7 +1468,7 @@ app.post('/api/chat/match', upload.single('audio'), wrap(async (req, res) => {
   let text = String(req.body.text || '').trim();
   if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
   // the person themself is in the list too ("me and Jodi", or their own name), so their name is not mistaken for someone else's; they are then left out
-  const people = db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1', req.ws), m = matchPeople(text, people);
+  const people = seenPeople(req), m = matchPeople(text, people);   // V0.21.8: own organisation (and the admin) only
   res.json({ transcript: text, people: m.people.filter(p => p.id !== req.user.id), unclear: m.unclear });
 }));
 // V0.17: a spoken group name, with any team member's name in it spelled the way SaDina has it ("Isack" -> "Isaac")
@@ -1408,7 +1484,7 @@ app.post('/api/names/fix', upload.single('audio'), wrap(async (req, res) => {
   let text = String(req.body.text || '').trim();
   if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
   text = text.replace(/^(?:it'?s|it is|call it|the group is|the group'?s|group is|called|name it)\s+/i, '').replace(/[.!?]+$/, '').trim();
-  const fixed = fixNames(text, db.all('SELECT id,name,first_name,last_name FROM users WHERE workspace_id=? AND active=1', req.ws));
+  const fixed = fixNames(text, seenPeople(req));
   res.json({ heard: text, text: fixed ? fixed.charAt(0).toUpperCase() + fixed.slice(1) : '' });
 }));
 // V0.17: Schedule on Voice only. "Monday to Friday 8 to 4, and Saturday 9 to 12" becomes shifts for the next four weeks, read back
@@ -2589,8 +2665,10 @@ app.post('/api/me/consent', wrap(async (req, res) => {
   db.run('UPDATE users SET speech_consent=?, speech_chosen=1 WHERE id=?', req.body.speech ? 1 : 0, req.user.id);
   db.audit(req.ws, 'speech-consent', req.user.id, { speech: !!req.body.speech }, req.user.name); res.json({ ok: true, speech: !!req.body.speech });
 }));
-app.get('/api/speech/training', auth.require('adminOnly'), wrap(async (req, res) => {
-  const rows = db.all("SELECT v.*, u.name AS who FROM voice_notes v JOIN users u ON u.id=v.owner_id WHERE v.workspace_id=? AND u.speech_consent=1 AND coalesce(v.transcript,'')<>'' ORDER BY v.created_at", req.ws);
+app.get('/api/speech/training', wrap(async (req, res) => {
+  if (!orgBoss(req.user)) throw bad(403, 'Not allowed for your role');   // V0.21.8: managers and C-suite get their own organisation's recordings
+  const rows = db.all("SELECT v.*, u.name AS who, u.org AS org_ FROM voice_notes v JOIN users u ON u.id=v.owner_id WHERE v.workspace_id=? AND u.speech_consent=1 AND coalesce(v.transcript,'')<>'' ORDER BY v.created_at", req.ws)
+    .filter(v => isAdmin(req.user) || v.org_ === (req.user.org || ''));
   if (!rows.length) throw bad(404, 'No recordings yet from people who agreed. Each person turns this on in Settings.');
   const files = rows.map(v => ({ src: path.join(VOICE, path.basename(v.file)), name: `audio/${path.basename(v.file)}` }));
   const tsv = ['file\tperson\tlanguage\ttext\trecorded', ...rows.map(v => [`audio/${path.basename(v.file)}`, v.who, v.lang || '', String(v.transcript).replace(/\s+/g, ' '), v.created_at].join('\t'))].join('\n');
