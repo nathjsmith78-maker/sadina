@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import multer from 'multer';
 import sharp from 'sharp';
 import crypto from 'node:crypto';
@@ -112,7 +113,10 @@ app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-
   if (req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https') res.set('strict-transport-security', 'max-age=15552000');
   next(); });
 app.use(express.json({ limit: '1mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+// V0.21.9: everything SaDina sends is compressed (app.js goes from 331 KB to about 80 KB), except the live chat stream, which must not wait.
+app.use(compression({ filter: (req, res) => req.path !== '/api/events' && compression.filter(req, res) }));
+// The phone keeps the app's own files (sw.js serves them from the phone straight away); sw.js itself is always checked, so an update arrives.
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res, f) => { if (/sw\.js$|index\.html$/.test(f)) res.set('Cache-Control', 'no-cache'); } }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });   // V0.19 (review 22): newer iPhones make photos over 15 MB
 // V0.19 (review 22): a photo SaDina can read. iPhone photos may come as HEIC, which the picture library here cannot open: on the Mac,
 // macOS's own "sips" turns them into JPEG first. Anything else that cannot be read gets a plain message instead of nothing happening.
@@ -1264,22 +1268,54 @@ const chatOut = (m, me, names) => m.deleted_at
 // V0.13 (review notes 17 and 20): like WhatsApp, a one-to-one message I sent shows "read" once the other person has opened it.
 const withRead = (out, thread) => { if (thread === 'team' || isGroup(thread)) return out; const seen = lastRead(thread, out.find(m => m.mine)?.fromId || ''); return out.map(m => m.mine ? { ...m, read: !!seen && m.at <= seen } : m); };
 const chatNames = (ws) => Object.fromEntries(db.all('SELECT id,name FROM users WHERE workspace_id=?', ws).map(u => [u.id, u.name]));
+// V0.21.9: much faster. Before, every message the person had ever received was read and checked one by one (two more lookups each),
+// on every chat-list refresh: about 0.7 s of server time with 20,000 messages, while the server answers one request at a time.
+// Now the database itself skips what has been read (a join on chat_reads) and only the unread few are looked at here.
 function chatUnread(req) {
-  const me = req.user.id, out = [], groups = myGroups(req).map(g => g.id);
-  const gq = groups.length ? ` OR group_id IN (${groups.map(() => '?').join(',')})` : '';
-  for (const m of db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND from_id<>? AND kind<>'system' AND ((to_id IS NULL AND group_id IS NULL AND org=?) OR to_id=?${gq}) ORDER BY at`, req.ws, me, req.user.org || '', me, ...groups)) {
-    const thread = m.group_id ? 'g:' + m.group_id : m.to_id ? m.from_id : 'team', pf = prefsOf(me, thread);
-    if (m.to_id && !sees(req.user, db.get('SELECT role, org FROM users WHERE id=?', m.from_id))) continue;   // V0.21.8: an old chat across organisations
-    if (m.at > lastRead(me, thread) && m.at > (pf.cleared_at || '')) out.push({ ...m, thread, quiet: !!(pf.muted || pf.archived) });
+  const me = req.user.id, out = [], groups = myGroups(req).map(g => g.id), P = allPrefs(me), seen = new Map();
+  const gq = groups.length ? ` OR m.group_id IN (${groups.map(() => '?').join(',')})` : '';
+  const rows = db.all(`SELECT m.* FROM chat_messages m
+    LEFT JOIN chat_reads r ON r.user_id=? AND r.thread = (CASE WHEN m.group_id IS NOT NULL THEN 'g:' || m.group_id WHEN m.to_id IS NOT NULL THEN m.from_id ELSE 'team' END)
+    WHERE m.workspace_id=? AND m.from_id<>? AND m.kind<>'system' AND ((m.to_id IS NULL AND m.group_id IS NULL AND m.org=?) OR m.to_id=?${gq})
+      AND m.at > coalesce(r.last_at, '') ORDER BY m.at`, me, req.ws, me, req.user.org || '', me, ...groups);
+  for (const m of rows) {
+    const thread = m.group_id ? 'g:' + m.group_id : m.to_id ? m.from_id : 'team', pf = P[thread] || NO_PREFS;
+    if (m.to_id) {   // V0.21.8: an old chat across organisations
+      if (!seen.has(m.from_id)) seen.set(m.from_id, sees(req.user, db.get('SELECT role, org FROM users WHERE id=?', m.from_id)));
+      if (!seen.get(m.from_id)) continue;
+    }
+    if (m.at > (pf.cleared_at || '')) out.push({ ...m, thread, quiet: !!(pf.muted || pf.archived) });
   }
   return out;
 }
+// ================= V0.21.9: live chat =================
+// Each open SaDina keeps one connection open (/api/events). When something changes in a chat (a new message, a reaction, a delete,
+// a message read), the server tells the phones of the people in that chat straight away, and they fetch just that chat. Before, phones
+// asked every 6 to 15 seconds, so messages came late and the server was kept busy answering "anything new?". If the connection drops
+// (a phone going to sleep, a bad signal), the phone reconnects and the old slow checking carries on in the meantime.
+const live = new Map();   // user id -> the open connections of that person's phones and computers
+app.get('/api/events', (req, res) => {
+  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' }); res.flushHeaders();
+  res.write('retry: 5000\n\n');
+  const id = req.user.id; if (!live.has(id)) live.set(id, new Set()); live.get(id).add(res);
+  const beat = setInterval(() => res.write(': still here\n\n'), 25000);   // keeps the connection open through Railway's proxy
+  req.on('close', () => { clearInterval(beat); live.get(id)?.delete(res); if (!live.get(id)?.size) live.delete(id); });
+});
+const tellLive = (userId, ev) => { for (const r of live.get(userId) || []) try { r.write(`data: ${JSON.stringify(ev)}\n\n`); } catch {} };
+// Everyone a chat belongs to, each with the chat's name as THEY see it (a one-to-one chat is named after the other person).
+function chatPeople(req, thread) {
+  if (thread === 'team') return db.all('SELECT id FROM users WHERE workspace_id=? AND org=? AND active=1', req.ws, req.user.org || '').map(u => [u.id, 'team']);
+  if (isGroup(thread)) return db.all('SELECT user_id AS id FROM chat_members WHERE group_id=?', gid(thread)).map(u => [u.id, thread]);
+  return [[req.user.id, thread], [thread, req.user.id]];
+}
+const chatChanged = (req, thread, type = 'chat') => { for (const [id, t] of chatPeople(req, thread)) tellLive(id, { type, thread: t, by: req.user.id }); };
 function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '', mediaId = null }) {
   const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind, media_id: mediaId };
   db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind,media_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind, mediaId);
   markRead(req.user.id, thread, m.at);
   if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
   if (kind !== 'system') chatAlert(req, thread, m);   // V0.21.3: a phone alert for everyone it went to
+  chatChanged(req, thread);   // V0.21.9: their open SaDina shows it straight away
   return m;
 }
 // ================= V0.21.3: phone alerts for chat messages (web push) =================
@@ -1607,6 +1643,7 @@ app.post('/api/chat/:thread/:id/react', wrap(async (req, res) => {
   for (const x of Object.keys(r)) { r[x] = r[x].filter(id => id !== req.user.id); if (!r[x].length) delete r[x]; }
   if (e && e !== had) (r[e] = r[e] || []).push(req.user.id);   // tapping the same one again takes it off
   db.run('UPDATE chat_messages SET reactions=? WHERE id=?', JSON.stringify(r), m.id);
+  chatChanged(req, req.params.thread);
   res.json({ ok: true, reactions: reactOut({ reactions: JSON.stringify(r) }, req.user.id) });
 }));
 // Only managers delete messages, anyone's, in a conversation they can see. The words are gone for everyone; "deleted by" shows in its place.
@@ -1618,6 +1655,7 @@ app.delete('/api/chat/:thread/:id', wrap(async (req, res) => {
   if (m.media_id) dropMedia(m.media_id);   // V0.21.4: the photo or video goes too
   if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
   db.audit(req.ws, 'chat-delete', m.id, { thread: req.params.thread, from: userName(m.from_id), at: m.at }, req.user.name);
+  chatChanged(req, req.params.thread);
   res.json({ ok: true });
 }));
 app.get('/api/chat/:thread', (req, res) => {
@@ -1625,7 +1663,8 @@ app.get('/api/chat/:thread', (req, res) => {
   const [w, a] = chatWhere(req.user.id, thread, req.user.org), names = chatNames(req.ws);
   const pf = prefsOf(req.user.id, thread);
   const rows = db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 100`, req.ws, ...a, pf.cleared_at || '').reverse();
-  if (rows.length) markRead(req.user.id, thread, rows[rows.length - 1].at);
+  if (rows.length) { const was = lastRead(req.user.id, thread); markRead(req.user.id, thread, rows[rows.length - 1].at);
+    if (thread !== 'team' && !isGroup(thread) && rows[rows.length - 1].at > was) tellLive(thread, { type: 'read', thread: req.user.id }); }   // V0.21.9: their ticks turn now
   if (pf.marked) setPrefs(req.user.id, thread, { marked: 0 });   // opened: no longer marked unread
   res.json(withRead(rows.map(m => chatOut(m, req.user.id, names)), thread));
 });

@@ -178,6 +178,40 @@ function renderCapture() { return tab === 'receipts' ? renderReceipts() : tab ==
 const backBar = (title) => `<h1 class="ptitle">${title}</h1>`;
 function wireBack() {}
 // V0.14: Chat is no longer on Home, so new messages show as a number on the Chat button in the bottom bar.
+// ================= V0.21.9: live chat =================
+// One connection stays open to the server (/api/events). When a message arrives, a reaction changes or a message is read, the server
+// says which chat, and SaDina fetches just that chat (or the list, or the number on Chat). Phones used to ask every 6 to 15 seconds.
+// If the connection drops, it tries again after 5 seconds; the slow checks carry on meanwhile, so nothing is missed.
+let liveOn = false, openThreadLoad = null, liveBadgeT = 0, liveStop = null;
+const stopLive = () => { liveOn = false; try { liveStop?.abort(); } catch {} };
+async function startLive() {
+  if (liveOn || !window.ReadableStream) return; liveOn = true;
+  while (liveOn && token()) {
+    try {
+      liveStop = new AbortController();
+      const r = await fetch('/api/events', { headers: { authorization: 'Bearer ' + token() }, cache: 'no-store', signal: liveStop.signal });
+      if ([401, 403, 428].includes(r.status)) break;   // signed out, or the consent is not answered: stop
+      if (!r.ok || !r.body) throw new Error('live ' + r.status);
+      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { value, done } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n\n')) >= 0) {
+          const line = buf.slice(0, i).split('\n').find(l => l.startsWith('data: ')); buf = buf.slice(i + 2);
+          if (line) try { onLive(JSON.parse(line.slice(6))); } catch {}
+        }
+      }
+    } catch {}
+    if (liveOn) await new Promise(r => setTimeout(r, 5000));
+  }
+  liveOn = false;
+}
+function onLive(ev) {
+  dispatchEvent(new CustomEvent('sadina-live', { detail: ev }));   // the Voice only screens listen for this
+  if (me?.profile === 'voice') return;
+  if (tab === 'chat' && chatThread?.id === ev.thread) return openThreadLoad?.();
+  if (tab === 'chat' && !chatThread && !groupForm && !contactsOpen) return renderChat();
+  if (ev.type === 'chat' && ev.by !== me?.id) { clearTimeout(liveBadgeT); liveBadgeT = setTimeout(() => api('/chat/unread').then(u => setChatBadge(u.length)).catch(() => {}), 300); }
+}
 function setChatBadge(n) { const b = document.querySelector('#nav [data-tab=chat]'); if (!b) return; b.querySelector('.nbadge')?.remove(); if (n > 0) b.insertAdjacentHTML('beforeend', `<span class="nbadge">${n > 99 ? '99+' : n}</span>`); }
 async function renderHome() {
   let c = null, chat = null, strip = null, team = []; try { [c, chat, strip, team] = await Promise.all([api('/clock'), api('/chat/threads'), can.review() ? api('/daily/strip').catch(() => null) : null, can.review() ? api('/users').catch(() => []) : []]); } catch {}
@@ -835,7 +869,7 @@ async function renderChat() {
   $('#c-arch')?.addEventListener('click', () => { chatArchived = true; renderChat(); });
   $('#c-unarch')?.addEventListener('click', () => { chatArchived = false; renderChat(); });
   document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { if (b.closest('.tswipe')?._swiped > Date.now() - 300) return; const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group, voiceName: t.voiceName }; renderChat(); });
-  chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && renderChat(), 15000);
+  chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && renderChat(), 30000);   // V0.21.9: a back-up; live news comes at once
 }
 // V0.20.2: the '...' (More) menu on a chat, like WhatsApp. Everything here is for you only: nobody else's chat changes,
 // and Clear and Delete only hide messages from you (the records keep them).
@@ -990,7 +1024,8 @@ async function renderThread() {
     $('#g-leave').onclick = async () => { if (!confirm(`Leave ${th.name}? You will not see its messages any more.`)) return; try { await api(`/chat/groups/${encodeURIComponent(th.id)}/leave`, { method: 'POST', json: {} }); chatThread = null; renderChat(); } catch (e) { toast(e.message); } };
   }
   await load();
-  chatTimer = setInterval(() => tab === 'chat' && chatThread === th && load(), 6000);
+  chatTimer = setInterval(() => tab === 'chat' && chatThread === th && load(), 20000);   // V0.21.9: a back-up; live news comes at once
+  openThreadLoad = () => tab === 'chat' && chatThread === th && load();
 }
 async function playVoice(id, b) {
   try {
@@ -1676,7 +1711,9 @@ async function checkVersion() {
   updateBar = true; const el = document.createElement('div'); el.className = 'updbar'; el.setAttribute('role', 'status');
   el.innerHTML = `<span><b>A new version of SaDina is ready</b><small>${esc(v.version)}${v.released ? ' · ' + esc(longDate(v.released)) : ''}${v.notes?.[0] ? ' · ' + esc(v.notes[0]) : ''}</small></span><button class="btn sm" id="upd-go">Update</button><button class="lbbtn" id="upd-x" aria-label="Later">✕</button>`;
   document.body.appendChild(el);
-  el.querySelector('#upd-go').onclick = async () => { el.querySelector('#upd-go').textContent = 'Updating…'; try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); } catch {} location.reload(); };
+  el.querySelector('#upd-go').onclick = async () => { el.querySelector('#upd-go').textContent = 'Updating…'; try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); } catch {}
+    try { await Promise.all((await caches.keys()).map(k => caches.delete(k))); } catch {}   // V0.21.9: the app's files are kept on the phone; Update fetches them fresh
+    location.reload(); };
   el.querySelector('#upd-x').onclick = () => { el.remove(); setTimeout(() => { updateBar = false; }, 30 * 60000); };
 }
 const longDate = (d) => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -2692,7 +2729,7 @@ async function endSession() {
   else { await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} }
   localStorage.removeItem('mpl_token'); drafts = []; questions = []; noteText = ''; rcptText = '';
 }
-async function signOut() { if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
+async function signOut() { stopLive(); if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
 async function switchUser() { await endSession(); closeSheet(); showLogin('Tap your name, or type your email, then your password.'); }
 // V0.12: tapping the sand dollar goes back one screen: a chat to the chat list, Rocks to Settings, any page to Home.
 // Unsaved receipts and notes are kept (they are still there when you come back).
@@ -2757,6 +2794,7 @@ async function boot() {
   if (me.profile === 'voice') {   // someone who cannot read: no tabs, no text, just talk and photograph
     // V0.17 (review): the full Settings cog on Voice only too, at the top right next to the name. The sand dollar comes back.
     $('#nav').style.display = 'none'; $('#gear').hidden = false; $('#gear').innerHTML = cogCoin(); $('#gear').onclick = () => { voiceCtl?.stop?.(); go('more'); };
+    startLive();   // V0.21.9: live chat for Voice only too
     voiceCtl = startVoiceHome({ root: $('#view'), api, token: token(), me, cfg, toast, signOut: switchUser, shareFile, showMedia, mediaUrl, backToBoth: async () => { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } });
     return;
   }
@@ -2771,6 +2809,6 @@ async function boot() {
   // V0.21.3: tapping a chat alert opens that chat (SaDina already open: a message from the service worker; closed: ?chat= in the address)
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open-chat' && e.data.thread) openChatFrom(e.data.thread); });
   const fromAlert = new URLSearchParams(location.search).get('chat'); if (fromAlert) { history.replaceState({}, '', '/'); openChatFrom(fromAlert); }
-  pushRefresh(); afterUpdate(); startPing();
+  pushRefresh(); afterUpdate(); startPing(); startLive();
 }
 boot();
