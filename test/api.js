@@ -11,10 +11,14 @@ const PORT = 3200 + Math.floor(Math.random() * 500), B = `http://localhost:${POR
 const env = { ...process.env, NO_BACKUP: '1', MOCK: '1', PORT, DATA_DIR: dir, ADMIN_NAME: 'Jodi Smith', ADMIN_PIN: '4321', TZ: 'Pacific/Fiji' };
 const srv = spawn('node', ['server.js'], { env, stdio: process.env.DEBUG_SERVER ? 'inherit' : 'ignore' });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-async function call(method, p, { token, json, form } = {}) {
+async function call(method, p, { token, json, form, fpic = true } = {}) {
   const headers = {}; if (token) headers.authorization = 'Bearer ' + token; if (json) headers['content-type'] = 'application/json';
   const r = await fetch(B + p, { method, headers, body: json ? JSON.stringify(json) : form });
-  const type = r.headers.get('content-type') || ''; return { status: r.status, body: type.includes('json') ? await r.json() : await r.arrayBuffer() };
+  const type = r.headers.get('content-type') || '', body = type.includes('json') ? await r.json() : await r.arrayBuffer();
+  // V0.21.8: everyone but the admin answers the FPIC consent before anything else. Most tests are about other things, so the helper
+  // says yes for them the first time it is asked (and tries again). The FPIC tests pass fpic: false and answer it themselves.
+  if (r.status === 428 && body?.fpic && fpic && token) { const a = await call('POST', '/fpic', { token, json: { agree: true }, fpic: false }); assert.equal(a.status, 200); return call(method, p, { token, json, form, fpic: false }); }
+  return { status: r.status, body };
 }
 let ok = 0; const t = (name, fn) => fn().then(() => { ok++; console.log('  ok  ' + name); });
 try {
@@ -379,7 +383,7 @@ try {
     assert.equal((await call('DELETE', '/roles/Worker', { token: ceo })).status, 409, 'built-in roles stay');
   });
   let koto, mere;
-  await t('V0.12: organisations are kept separate, but chat crosses them (WhatsApp style)', async () => {
+  await t('V0.12 / V0.21.8: organisations are kept separate, in Chat too', async () => {
     koto = (await call('POST', '/login', { json: { login: 'Koto Naivalu', pin: 'pass2222' } })).body.token; mere = (await call('POST', '/login', { json: { login: 'Mereani Vula', pin: 'pass1111' } })).body.token;
     await call('POST', '/entries', { token: mere, json: { kind: 'reimbursement', clientId: 'cafe1', date: today, party: 'Ice shop', category: 'Other', paid_with: 'Personal cash', amount: 12 } });
     const kotoSees = (await call('GET', '/entries', { token: koto })).body; assert.ok(kotoSees.some(e => e.party === 'Ice shop')); assert.ok(!kotoSees.some(e => e.ownerName === 'Vakasa Fuakilau'), 'cafe manager cannot see Matanataki records');
@@ -390,8 +394,8 @@ try {
     const th = (await call('GET', '/chat/threads', { token: mere })).body; assert.equal(th.threads[0].name, 'Naivuatolu Cafe group'); assert.equal(th.threads[0].unread, 1);
     assert.equal((await call('GET', '/chat/threads', { token: vaks })).body.threads[0].unread, 0, 'Matanataki does not get the cafe group');
     const users = (await call('GET', '/users', { token: ceo })).body, v = users.find(x => x.name === 'Vakasa Fuakilau');
-    assert.equal((await call('POST', `/chat/${v.id}`, { token: mere, json: { text: 'Bula Vaks, from the cafe' } })).status, 200, 'one-to-one across organisations');
-    assert.ok((await call('GET', '/chat/unread', { token: vaks })).body.some(m => m.text === 'Bula Vaks, from the cafe'));
+    assert.equal((await call('POST', `/chat/${v.id}`, { token: mere, json: { text: 'Bula Vaks, from the cafe' } })).status, 404, 'V0.21.8: no one-to-one across organisations');
+    assert.ok(!(await call('GET', '/chat/unread', { token: vaks })).body.some(m => m.text === 'Bula Vaks, from the cafe'));
   });
   await t('V0.12: only a manager fixes clock times, with a reason; staff cannot', async () => {
     const users = (await call('GET', '/users', { token: ceo })).body, m = users.find(x => x.name === 'Mereani Vula');
@@ -454,7 +458,9 @@ try {
     assert.equal((await call('GET', '/speech/training', { token: ceo })).status, 404, 'everyone turned it off');
     await call('POST', '/me/consent', { token: mere, json: { speech: true } });
     const z = await call('GET', '/speech/training', { token: ceo }); assert.equal(z.status, 200); assert.equal(Buffer.from(z.body).slice(0, 2).toString(), 'PK');
-    assert.equal((await call('GET', '/speech/training', { token: koto })).status, 403);
+    // V0.21.8: a manager gets their own organisation's recordings (Mere is in Koto's cafe); a bookkeeper does not
+    assert.equal((await call('GET', '/speech/training', { token: koto })).status, 200);
+    assert.equal((await call('GET', '/speech/training', { token: book })).status, 403);
   });
   // ---------- V0.13 ----------
   const U = async () => (await call('GET', '/users', { token: ceo })).body;
@@ -550,7 +556,7 @@ try {
     r = await get('receipts?from=1999-01-01&to=1999-01-31&format=csv'); assert.equal((await r.text()).trim().split('\r\n').length, 1, 'only the header: nothing in those months');
   });
   await t('V0.13.1: the Week and Month views ask for their own days', async () => {
-    const m = (await call('GET', '/clock/mine?from=2000-01-01&to=2000-01-31', { token: vaks })).body; assert.equal(m.past.length, 0); assert.equal(m.totalWorked, '0h 00m');
+    const m = (await call('GET', '/clock/mine?from=2000-01-01&to=2000-01-31', { token: vaks })).body; assert.equal(m.past.length, 31, 'V0.22: every day shows'); assert.ok(m.past.every(d => !d.firstIn)); assert.equal(m.totalWorked, '0h 00m');
     const n = (await call('GET', '/clock/mine', { token: vaks })).body; assert.ok(Array.isArray(n.past));
   });
   // ---------- V0.13.2 ----------
@@ -607,35 +613,42 @@ try {
     const fd = new FormData(); fd.append('image', new Blob([img], { type: 'image/jpeg' }), 'me.jpg');
     const p = await call('POST', '/me/photo', { token: mere, form: fd }); assert.equal(p.status, 200);
     const meId = (await call('GET', '/me', { token: mere })).body.user.id;
-    const pic = await call('GET', `/users/${meId}/photo`, { token: vaks }); assert.equal(pic.status, 200, 'others see it in chat');
+    const pic = await call('GET', `/users/${meId}/photo`, { token: koto }); assert.equal(pic.status, 200, 'others in her organisation see it in chat');
     const meta = await sharp(Buffer.from(pic.body)).metadata(); assert.equal(meta.width, 320); assert.equal(meta.height, 320);
-    const th = (await call('GET', '/chat/threads', { token: vaks })).body.threads.find(x => x.id === meId); assert.ok(th.photoV);
+    const th = (await call('GET', '/chat/threads', { token: koto })).body.threads.find(x => x.id === meId); assert.ok(th.photoV);
+    assert.equal((await call('GET', `/users/${meId}/photo`, { token: vaks })).status, 404, 'V0.21.8: not someone in another organisation');
   });
   let grp;
   await t('V0.14: anyone makes a named group; only members see it; any member adds people or leaves', async () => {
     const users = (await call('GET', '/users', { token: ceo })).body, id = (n) => users.find(u => u.name === n).id;
     assert.equal((await call('POST', '/chat/groups', { token: vaks, json: { name: 'Chickens', members: [] } })).status, 400, 'needs people');
-    const g = await call('POST', '/chat/groups', { token: vaks, json: { name: 'Chickens', members: [id('Mereani Vula')] } }); assert.equal(g.status, 200); grp = g.body.id; assert.match(grp, /^g:/);
+    // V0.21.8: a group is for one organisation. Someone in another organisation cannot be added, by anyone, the admin included.
+    assert.equal((await call('POST', '/chat/groups', { token: vaks, json: { name: 'Mixed', members: [id('Mereani Vula')] } })).status, 400, 'not someone in the cafe');
+    assert.equal((await call('POST', '/chat/groups', { token: ceo, json: { name: 'Mixed', members: [id('Mereani Vula'), id('Vakasa Fuakilau')] } })).status, 400, 'not even the admin mixes organisations');
+    const g = await call('POST', '/chat/groups', { token: vaks, json: { name: 'Chickens', members: [id('Bea Keeper')] } }); assert.equal(g.status, 200); grp = g.body.id; assert.match(grp, /^g:/);
     assert.equal(g.body.members.length, 2);
     assert.equal((await call('POST', '/chat/' + grp, { token: vaks, json: { text: 'Feed them at 2' } })).status, 200);
     assert.equal((await call('GET', '/chat/' + grp, { token: koto })).status, 404, 'not a member');
-    const mt = (await call('GET', '/chat/threads', { token: mere })).body.threads.find(x => x.id === grp); assert.equal(mt.name, 'Chickens'); assert.equal(mt.unread, 1);
-    assert.ok((await call('GET', '/chat/unread', { token: mere })).body.some(m => m.thread === grp));
-    assert.equal((await call('POST', `/chat/groups/${grp}/members`, { token: mere, json: { add: [id('Koto Naivalu')] } })).status, 200);
-    const msgs = (await call('GET', '/chat/' + grp, { token: koto })).body; assert.ok(msgs.some(m => m.kind === 'system' && /added Koto/.test(m.text)));
-    assert.equal((await call('PATCH', `/chat/groups/${grp}`, { token: koto, json: { name: 'Chicken team' } })).status, 200);
-    assert.equal((await call('POST', `/chat/groups/${grp}/leave`, { token: koto, json: {} })).status, 200);
-    assert.equal((await call('GET', '/chat/' + grp, { token: koto })).status, 404, 'gone after leaving');
+    const mt = (await call('GET', '/chat/threads', { token: book })).body.threads.find(x => x.id === grp); assert.equal(mt.name, 'Chickens'); assert.equal(mt.unread, 1);
+    assert.ok((await call('GET', '/chat/unread', { token: book })).body.some(m => m.thread === grp));
+    assert.equal((await call('POST', `/chat/groups/${grp}/members`, { token: book, json: { add: [id('Mereani Vula')] } })).status, 400, 'V0.21.8: not someone in another organisation');
+    assert.equal((await call('POST', `/chat/groups/${grp}/members`, { token: book, json: { add: [id('Jodi Smith')] } })).status, 200, 'the admin can join any group');
+    const msgs = (await call('GET', '/chat/' + grp, { token: ceo })).body; assert.ok(msgs.some(m => m.kind === 'system' && /added Jodi/.test(m.text)));
+    assert.equal((await call('PATCH', `/chat/groups/${grp}`, { token: ceo, json: { name: 'Chicken team' } })).status, 200);
+    assert.equal((await call('POST', `/chat/groups/${grp}/leave`, { token: ceo, json: {} })).status, 200);
+    assert.equal((await call('GET', '/chat/' + grp, { token: ceo })).status, 404, 'gone after leaving');
     const fd = new FormData(); fd.append('audio', new Blob([Buffer.from('fake-audio')], { type: 'audio/webm' }), 'c.webm'); fd.append('mockTranscript', 'eggs are in');
     const v = (await call('POST', '/chat/' + grp, { token: vaks, form: fd })).body;
-    assert.equal((await call('GET', `/voice/${v.voiceId}/audio`, { token: mere })).status, 200, 'a member plays it');
-    assert.equal((await call('GET', `/voice/${v.voiceId}/audio`, { token: koto })).status, 404, 'a former member cannot');
+    assert.equal((await call('GET', `/voice/${v.voiceId}/audio`, { token: book })).status, 200, 'a member plays it');
+    assert.equal((await call('GET', `/voice/${v.voiceId}/audio`, { token: koto })).status, 404, 'someone outside it cannot');
   });
-  await t('V0.14: names said for a group are matched to people in SaDina only ("Akasa and Jody")', async () => {
-    const r = (await call('POST', '/chat/match', { token: mere, json: { text: 'Akasa and Jody' } })).body;
+  await t('V0.14: names said for a group are matched to people in SaDina only ("Akasa and Jody"); V0.21.8: own organisation and the admin', async () => {
+    const r = (await call('POST', '/chat/match', { token: book, json: { text: 'Akasa and Jody' } })).body;
     assert.deepEqual(r.people.map(p => p.name).sort(), ['Jodi Smith', 'Vakasa Fuakilau']);
     const r2 = (await call('POST', '/chat/match', { token: mere, json: { text: 'Koto and Zebedee' } })).body;
     assert.deepEqual(r2.people.map(p => p.name), ['Koto Naivalu']); assert.ok(r2.unclear.some(u => u.said === 'zebedee'));
+    const r3 = (await call('POST', '/chat/match', { token: mere, json: { text: 'Vakasa' } })).body;
+    assert.deepEqual(r3.people, [], 'the cafe never hears a Matanataki name');
   });
   await t('V0.14: a voice message can be sent in English; the original words and language are kept and shown', async () => {
     const tr = (await call('POST', '/translate', { token: vaks, json: { text: 'Au na lako mai ena tolu', from: 'fj', to: 'en' } })).body; assert.ok(tr.text); assert.equal(tr.unsure, true);
@@ -1398,7 +1411,7 @@ try {
     assert.equal((await call('DELETE', `/todos/${td.id}`, { token: W.tok })).status, 200); assert.equal((await call('GET', `/media/${ph.id}`, { token: W.tok })).status, 404, 'gone with the note');
   });
   await t('V0.21.4: the version, the date it came out and what is new, for the update bar and Account', async () => {
-    const v = (await call('GET', '/version')).body; assert.match(v.version, /^0\.21\.\d/); assert.match(v.released, /^\d{4}-\d{2}-\d{2}$/); assert.ok(v.notes.length >= 1); assert.ok(v.history.length >= 2);
+    const v = (await call('GET', '/version')).body; assert.match(v.version, /^0\.2\d\.\d/); assert.match(v.released, /^\d{4}-\d{2}-\d{2}$/); assert.ok(v.notes.length >= 1); assert.ok(v.history.length >= 2);
     assert.equal((await call('GET', '/me', { token: W.tok })).body.released, v.released); assert.equal((await call('GET', '/public')).body.version, v.version);
   });
   await t('V0.21.4: staff copy their own day and week, like a manager does for them; the copies wait for a manager', async () => {
@@ -1437,6 +1450,148 @@ try {
     assert.equal((await call('POST', '/backup', { token: M.tok, json: {} })).status, 403);
     assert.ok((await call('GET', '/me', { token: ceo })).body.backup); assert.equal((await call('GET', '/me', { token: M.tok })).body.backup, undefined);
   });
+  await t('V0.21.7: save a photo or video; text size and voice go with the person; the sender is told a voice-only person hears it; https only', async () => {
+    const meV = (await call('GET', '/me', { token: vaks })).body.user, meJ = (await call('GET', '/me', { token: ceo })).body.user;
+    const fd = new FormData(); fd.append('file', new Blob([await sharp({ create: { width: 400, height: 300, channels: 3, background: '#a73' } }).jpeg().toBuffer()], { type: 'image/jpeg' }), 'p.jpg');
+    const ph = (await call('POST', '/media', { token: ceo, form: fd })).body;
+    await call('POST', `/chat/${meV.id}`, { token: ceo, json: { mediaId: ph.id, text: 'The new sign' } });
+    const dl = await fetch(`${B}/media/${ph.id}?dl=1`, { headers: { authorization: 'Bearer ' + vaks } });
+    assert.equal(dl.status, 200, 'the person it went to can save it'); assert.match(dl.headers.get('content-disposition') || '', /attachment; filename="SaDina photo \d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.jpg"/);
+    assert.equal((await fetch(`${B}/media/${ph.id}`, { headers: { authorization: 'Bearer ' + vaks } })).headers.get('content-disposition'), null, 'shown, not saved, without dl');
+    assert.equal((await fetch(`${B}/media/${ph.id}?dl=1`, { headers: { authorization: 'Bearer ' + koto } })).status, 404, 'nobody else');
+    // the voice-only person sees the photo in their messages with its words, so their phone can say "Jodi sent a photo. It says: The new sign"
+    const got = (await call('GET', `/chat/${meJ.id}`, { token: vaks })).body.find(m => m.media?.id === ph.id); assert.equal(got.media.kind, 'photo'); assert.equal(got.text, 'The new sign');
+    // text size and voice: kept with the person, checked
+    assert.equal((await call('GET', '/me', { token: ceo })).body.user.textSize, 'm', 'medium to start');
+    assert.equal((await call('POST', '/me/prefs', { token: ceo, json: { textSize: 'l' } })).status, 200);
+    assert.equal((await call('POST', '/me/prefs', { token: ceo, json: { textSize: 'huge' } })).status, 400);
+    assert.equal((await call('POST', '/me/prefs', { token: ceo, json: { voice: 'uk_m' } })).status, 200);
+    let u = (await call('GET', '/me', { token: ceo })).body.user; assert.equal(u.textSize, 'l'); assert.equal(u.voice, 'uk_m'); assert.equal(u.profile, 'full', 'nothing else changed');
+    // a manager picks the voice SaDina speaks to a voice-only person with; the sender is told
+    assert.equal((await call('PATCH', `/users/${meV.id}`, { token: ceo, json: { voice: 'robot' } })).status, 400);
+    assert.equal((await call('PATCH', `/users/${meV.id}`, { token: ceo, json: { voice: 'hi_f' } })).status, 200);
+    assert.equal((await call('GET', '/me', { token: vaks })).body.user.voice, 'hi_f', 'their phone uses it');
+    const th = (await call('GET', '/chat/threads', { token: ceo })).body.threads.find(x => x.id === meV.id); assert.equal(th.voice, true); assert.equal(th.voiceName, 'Priya');
+    assert.equal((await call('GET', '/chat/threads', { token: vaks })).body.threads.find(x => x.id === meJ.id).voiceName, undefined, 'only for voice-only people');
+    // https: phones are told to use https only, never on plain http
+    assert.equal((await fetch(B + '/health')).headers.get('strict-transport-security'), null);
+    assert.match((await fetch(B + '/health', { headers: { 'x-forwarded-proto': 'https' } })).headers.get('strict-transport-security') || '', /max-age=\d+/);
+    await call('POST', '/me/prefs', { token: ceo, json: { textSize: 'm', voice: '' } });
+  });
+  // ---------- V0.21.8 ----------
+  await t('V0.21.8: FPIC consent first; nothing opens until yes; a no tells the admin who and how to reach them', async () => {
+    const add = await call('POST', '/users', { token: ceo, json: { firstName: 'Sela', lastName: 'Tuni', roleName: 'Associate', org: 'Naivuatolu Cafe', phone: '+679 777 1234', password: 'coconut palms' } });
+    assert.equal(add.status, 200); const sela = (await call('POST', '/login', { json: { login: 'Sela Tuni', password: 'coconut palms' } })).body.token;
+    const no = { token: sela, fpic: false };
+    const blocked = await call('GET', '/entries', no); assert.equal(blocked.status, 428); assert.equal(blocked.body.fpic, true);
+    assert.equal((await call('POST', '/entries', { ...no, json: { kind: 'event', clientId: 'fp1', date: today, start: '09:00', end: '10:00' } })).status, 428, 'nothing is saved before the answer');
+    assert.equal((await call('GET', '/chat/threads', no)).status, 428);
+    const m = (await call('GET', '/me', no)).body; assert.equal(m.fpic.status, 'waiting'); assert.equal(m.fpic.version, '2026-12-pilot-1');
+    const words = m.fpic.text.join(' '); assert.match(words, /Jodi Smith is the administrator/); assert.match(words, /can see what is in your SaDina account/); assert.match(words, /You can say no/);
+    assert.equal((await call('GET', '/me', { token: ceo })).body.fpic, null, 'the admin is not asked');
+    assert.equal((await call('POST', '/fpic', { ...no, json: { agree: 'yes' } })).status, 400, 'a real yes or no only');
+    const before = (await call('GET', '/chat/unread', { token: ceo })).body.filter(x => /Sela Tuni/.test(x.text)).length;
+    assert.equal((await call('POST', '/fpic', { ...no, json: { agree: false } })).body.status, 'declined');
+    assert.equal((await call('GET', '/entries', no)).status, 428, 'still shut after a no');
+    assert.equal((await call('GET', '/me', no)).body.fpic.status, 'declined', 'asked again next time');
+    const alert = (await call('GET', '/chat/unread', { token: ceo })).body.filter(x => /Sela Tuni/.test(x.text));
+    assert.equal(alert.length, before + 1); assert.match(alert.at(-1).text, /said NO/); assert.match(alert.at(-1).text, /Naivuatolu Cafe/); assert.match(alert.at(-1).text, /\+6797771234/);
+    await call('POST', '/fpic', { ...no, json: { agree: false } });
+    assert.equal((await call('GET', '/chat/unread', { token: ceo })).body.filter(x => /said NO/.test(x.text) && /Sela Tuni/.test(x.text)).length, 1, 'a second no in a row is not a second alert');
+    const us = (await call('GET', '/users', { token: koto })).body; assert.equal(us.find(u => u.name === 'Sela Tuni').fpic, 'declined', 'her manager sees she said no');
+    assert.equal((await call('POST', '/fpic', { ...no, json: { agree: true } })).body.status, 'agreed');
+    assert.equal((await call('GET', '/entries', no)).status, 200, 'open after yes');
+    assert.equal((await call('GET', '/me', no)).body.fpic, null);
+    assert.ok((await call('GET', '/chat/unread', { token: ceo })).body.some(x => /Sela Tuni/.test(x.text) && /now agreed/.test(x.text)), 'the admin is told she changed her mind');
+    const log = (await call('GET', '/audit', { token: ceo })).body.records.filter(r => r.who === 'Sela Tuni').map(r => r.action);
+    assert.ok(log.includes('fpic-decline') && log.includes('fpic-agree'), 'every answer is in the audit log');
+    assert.equal((await call('GET', '/users', { token: ceo })).body.find(u => u.name === 'Jodi Smith').fpic, 'admin');
+  });
+  await t('V0.21.8: organisations never see each other: contacts, chats, old chats, groups, names; only the admin sees across', async () => {
+    const all = (await call('GET', '/users', { token: ceo })).body, id = (n) => all.find(u => u.name === n).id, cafe = new Set(all.filter(u => u.org === 'Naivuatolu Cafe').map(u => u.name));
+    const contacts = (await call('GET', '/chat/threads', { token: mere })).body.contacts.map(c => c.name);
+    assert.ok(contacts.length && contacts.every(n => cafe.has(n) || n === 'Jodi Smith'), 'the cafe sees only the cafe and the admin: ' + contacts.join(', '));
+    assert.ok(!(await call('GET', '/chat/threads', { token: vaks })).body.contacts.some(c => cafe.has(c.name)), 'and Matanataki never sees the cafe');
+    assert.equal((await call('GET', '/chat/threads', { token: mere })).body.contacts.find(c => c.name === 'Jodi Smith').org, 'SaDina admin', 'not the admin\'s organisation name');
+    assert.deepEqual((await call('GET', '/me', { token: mere })).body.orgs, ['Naivuatolu Cafe'], 'only their own organisation name');
+    assert.ok((await call('GET', '/me', { token: ceo })).body.orgs.length >= 2, 'the admin sees them all');
+    assert.equal((await call('POST', `/chat/${id('Jodi Smith')}`, { token: mere, json: { text: 'Bula Jodi' } })).status, 200, 'everyone can message the admin');
+    assert.equal((await call('GET', `/chat/${id('Mereani Vula')}`, { token: vaks })).status, 404);
+    // chats made before 0.21.8 that cross organisations: hidden from the people in them, kept for the admin
+    const { DatabaseSync } = await import('node:sqlite'); const raw = new DatabaseSync(path.join(dir, 'mpl.sqlite')), now = new Date().toISOString();
+    raw.prepare("INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,at,org) VALUES('old-x','default',?,?,'Old message across',?,'')").run(id('Vakasa Fuakilau'), id('Mereani Vula'), now);
+    raw.prepare("INSERT INTO chat_groups(id,workspace_id,name,created_by,created_at) VALUES('oldmix','default','Old mixed group',?,?)").run(id('Vakasa Fuakilau'), now);
+    for (const n of ['Vakasa Fuakilau', 'Mereani Vula']) raw.prepare("INSERT INTO chat_members(group_id,user_id,added_at) VALUES('oldmix',?,?)").run(id(n), now);
+    raw.prepare("INSERT INTO chat_messages(id,workspace_id,from_id,group_id,text,at,org) VALUES('old-g','default',?,'oldmix','Old group message',?,'')").run(id('Vakasa Fuakilau'), now); raw.close();
+    assert.ok(!(await call('GET', '/chat/unread', { token: mere })).body.some(x => /^Old /.test(x.text)), 'old chats across organisations are hidden');
+    assert.ok(!(await call('GET', '/chat/threads', { token: mere })).body.threads.some(x => x.id === 'g:oldmix'));
+    assert.equal((await call('GET', '/chat/g:oldmix', { token: mere })).status, 404); assert.equal((await call('GET', '/chat/g:oldmix', { token: vaks })).status, 404);
+    assert.ok((await call('GET', '/chat/groups-all', { token: ceo })).body.some(g => g.id === 'g:oldmix'), 'the admin still sees it (and can delete it)');
+    // a sign-off for everyone shows the month is closed, not the other organisations' figures
+    const so = (await call('GET', '/signoffs', { token: koto })).body; assert.ok(so.every(s => ['', '*', 'Naivuatolu Cafe'].includes(s.org)));
+    assert.ok(so.filter(s => s.org !== 'Naivuatolu Cafe').every(s => s.summary.forEveryone && s.summary.records === undefined));
+  });
+  await t('V0.21.8: managers and C-suite switch people off, set the assistant, see the audit log and speech set, own organisation only', async () => {
+    const all = (await call('GET', '/users', { token: ceo })).body, id = (n) => all.find(u => u.name === n).id;
+    assert.equal((await call('GET', '/me', { token: koto })).body.perms.orgAdmin, true); assert.equal((await call('GET', '/me', { token: book })).body.perms.orgAdmin, false, 'a bookkeeper does not');
+    assert.equal((await call('PATCH', `/users/${id('Sela Tuni')}`, { token: koto, json: { active: false } })).status, 200, 'a manager switches someone off');
+    assert.equal((await call('POST', '/login', { json: { login: 'Sela Tuni', password: 'coconut palms' } })).status, 401, 'and they cannot sign in');
+    assert.equal((await call('PATCH', `/users/${id('Sela Tuni')}`, { token: koto, json: { active: true } })).status, 200);
+    assert.equal((await call('PATCH', `/users/${id('Mereani Vula')}`, { token: koto, json: { autonomy: 3 } })).status, 200, 'a manager sets the assistant');
+    assert.equal((await call('PATCH', `/users/${id('Mereani Vula')}`, { token: koto, json: { autonomy: 0 } })).status, 200);
+    assert.equal((await call('PATCH', `/users/${id('Vakasa Fuakilau')}`, { token: koto, json: { active: false } })).status, 404, 'not in another organisation');
+    assert.equal((await call('PATCH', `/users/${id('Koto Naivalu')}`, { token: koto, json: { active: false } })).status, 403, 'not themselves');
+    assert.equal((await call('PATCH', `/users/${id('Jodi Smith')}`, { token: koto, json: { active: false } })).status, 404, 'not the admin');
+    assert.equal((await call('PATCH', `/users/${id('Vakasa Fuakilau')}`, { token: book, json: { active: false } })).status, 403, 'a bookkeeper cannot');
+    const a = await call('GET', '/audit', { token: koto }); assert.equal(a.status, 200);
+    const cafe = new Set(all.filter(u => u.org === 'Naivuatolu Cafe').map(u => u.name)), cafeIds = new Set(all.filter(u => u.org === 'Naivuatolu Cafe').map(u => u.id));
+    assert.ok(a.body.records.length && a.body.records.every(r => cafe.has(r.who) || cafeIds.has(r.ref)), 'only the cafe in the cafe log');
+    assert.ok(!a.body.records.some(r => r.who === 'Vakasa Fuakilau'));
+    assert.equal((await call('GET', '/audit', { token: book })).status, 403);
+    assert.equal((await call('GET', '/audit', { token: vaks })).status, 403);
+  });
+  await t('V0.22: timesheets work like schedules: every day shows, hours are copied to days and weeks, a manager ticks them one by one or all at once', async () => {
+    const ago = (n) => { const y = new Date(today + 'T12:00:00Z'); y.setUTCDate(y.getUTCDate() - n); return y.toISOString().slice(0, 10); };
+    const [d5, d4, d3, d12] = [ago(5), ago(4), ago(3), ago(12)], tomorrow = ago(-1);
+    await call('POST', '/time/requests', { token: vaks, json: { day: d5, start: '08:00', end: '16:00', note: 'Forgot to clock in' } });
+    let mine = (await call('GET', `/clock/mine?from=${d5}&to=${today}`, { token: vaks })).body;
+    assert.equal(mine.past.length, 6, 'every day of the span shows, blank ones too'); assert.equal(mine.past.find(d => d.day === d5).ask.start, '08:00'); assert.equal(mine.waiting, '8h 00m');
+    const c = (await call('POST', '/time/requests/copy', { token: vaks, json: { source: 'day', date: d5, targets: [d4, d3, tomorrow] } })).body;
+    assert.equal(c.added, 2); assert.equal(c.saved, false); assert.ok(c.skipped.some(x => x.day === tomorrow && x.why === 'not yet'), 'not onto days to come');
+    assert.equal((await call('POST', '/time/requests/copy', { token: vaks, json: { source: 'day', date: ago(40), targets: [d4] } })).status, 400, 'nothing to copy');
+    mine = (await call('GET', `/clock/mine?from=${d5}&to=${today}`, { token: vaks })).body;
+    assert.equal(mine.past.find(d => d.day === d4).ask.status, 'open'); assert.match(mine.past.find(d => d.day === d4).ask.note, /Copied from/);
+    const open = (await call('GET', '/time/requests?scope=team', { token: ceo })).body.filter(r => [d5, d4, d3].includes(r.day) && r.name === 'Vakasa Fuakilau');
+    assert.equal(open.length, 3);
+    assert.equal((await call('POST', '/time/requests/approve', { token: mere, json: { ids: open.map(r => r.id) } })).status, 403, 'not by a worker');
+    const ok = (await call('POST', '/time/requests/approve', { token: ceo, json: { ids: [...open.map(r => r.id), open[0].id] } })).body; assert.equal(ok.approved, 3);
+    mine = (await call('GET', `/clock/mine?from=${d5}&to=${today}`, { token: vaks })).body;
+    for (const d of [d5, d4, d3]) { const x = mine.past.find(y => y.day === d); assert.equal(x.worked, '8h 00m'); assert.equal(x.ask.status, 'accepted'); }
+    assert.equal(mine.waiting, '');
+    assert.ok((await call('GET', '/notifications', { token: vaks })).body.some(n => /ticked your hours on 3 days/.test(n.text)), 'one message, not three');
+    // a day with real clock taps is never copied over
+    const again = (await call('POST', '/time/requests/copy', { token: vaks, json: { source: 'day', date: d5, targets: [d4] } })).body;
+    assert.equal(again.added, 0); assert.equal(again.skipped[0].why, 'clocked');
+    // a whole week, to the week before
+    const w = (await call('POST', '/time/requests/copy', { token: vaks, json: { source: 'week', date: d5, targets: [d12] } })).body;
+    assert.ok(w.added >= 3, 'the week came across');
+  });
+  await t('V0.22: chat is live: a new message reaches the other person straight away; unread still counts right', async () => {
+    const vid = (await call('GET', '/me', { token: vaks })).body.user.id, cid = (await call('GET', '/me', { token: ceo })).body.user.id;
+    const ac = new AbortController(), r = await fetch(`${B}/events`, { headers: { authorization: 'Bearer ' + vaks }, signal: ac.signal });
+    assert.equal(r.status, 200); assert.match(r.headers.get('content-type'), /event-stream/);
+    const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+    const until = async (re) => { const end = Date.now() + 3000; while (Date.now() < end && !re.test(buf)) { const x = await Promise.race([rd.read(), new Promise(res => setTimeout(() => res({}), 300))]); if (x.value) buf += dec.decode(x.value); } return re.test(buf); };
+    assert.ok(await until(/event: hello/));
+    const before = (await call('GET', '/chat/unread', { token: vaks })).body.length;
+    assert.equal((await call('POST', `/chat/${vid}`, { token: ceo, json: { text: 'Live test' } })).status, 200);
+    assert.ok(await until(new RegExp(`event: chat\\ndata: \\{"thread":"${cid}"\\}`)), 'told at once, with the chat as they see it');
+    assert.equal((await call('GET', '/chat/unread', { token: vaks })).body.length, before + 1);
+    await call('POST', '/chat/read', { token: vaks, json: { thread: cid } });
+    assert.equal((await call('GET', '/chat/unread', { token: vaks })).body.length, before);
+    ac.abort();
+    const g = await fetch(B.replace('/api', '') + '/app.js', { headers: { 'accept-encoding': 'gzip' } }); assert.equal(g.headers.get('content-encoding'), 'gzip', 'app files are compressed');
+  });
   console.log(`\n${ok} API tests passed`);
-} catch (e) { console.error('\nFAILED:', e.message); process.exitCode = 1; }
+} catch (e) { console.error('\nFAILED:', e.message, process.env.DEBUG_STACK ? e.stack : ''); process.exitCode = 1; }
 finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); }

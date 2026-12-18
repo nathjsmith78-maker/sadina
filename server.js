@@ -1,5 +1,5 @@
-import express from 'express';
 import compression from 'compression';
+import express from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
 import crypto from 'node:crypto';
@@ -112,11 +112,11 @@ app.use((req, res, next) => { res.set({ 'x-content-type-options': 'nosniff', 'x-
   // V0.21.7: over https (Railway, the secure link), phones are told to use https only for this address from now on, so nothing is ever sent unencrypted
   if (req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https') res.set('strict-transport-security', 'max-age=15552000');
   next(); });
-app.use(express.json({ limit: '1mb' }));
-// V0.21.9: everything SaDina sends is compressed (app.js goes from 331 KB to about 80 KB), except the live chat stream, which must not wait.
+// V0.22 (speed, as in 0.21.9): answers are compressed, and the app files are kept on the phone by the service worker (public/sw.js).
+// Fonts and icons never change, so the phone keeps them for a month; the app's own files are checked each time (ETag), which is cheap.
 app.use(compression({ filter: (req, res) => req.path !== '/api/events' && compression.filter(req, res) }));
-// The phone keeps the app's own files (sw.js serves them from the phone straight away); sw.js itself is always checked, so an update arrives.
-app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res, f) => { if (/sw\.js$|index\.html$/.test(f)) res.set('Cache-Control', 'no-cache'); } }));
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public'), { setHeaders: (res, f) => { if (/\/(fonts)\/|\.(png|woff2)$/.test(f)) res.set('cache-control', 'public, max-age=2592000, immutable'); else res.set('cache-control', 'no-cache'); } }));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });   // V0.19 (review 22): newer iPhones make photos over 15 MB
 // V0.19 (review 22): a photo SaDina can read. iPhone photos may come as HEIC, which the picture library here cannot open: on the Mac,
 // macOS's own "sips" turns them into JPEG first. Anything else that cannot be read gets a plain message instead of nothing happening.
@@ -1215,14 +1215,15 @@ app.get('/api/clock/mine', (req, res) => {
   const okDay = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x || ''), from = okDay(req.query.from) ? req.query.from : '', to = okDay(req.query.to) ? (req.query.to < today ? req.query.to : today) : '';
   if (from && to && from <= to) { for (let d = new Date(to + 'T12:00:00'), n = 0; n < 62; n++, d.setDate(d.getDate() - 1)) { const x = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; if (x < from) break; days.unshift(x); } }
   else if (!from) for (let i = 13; i >= 0; i--) { const d = new Date(today + 'T12:00:00'); d.setDate(d.getDate() - i); days.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`); }   // local dates, not UTC
-  const past = days.map(day => ({ day, ...clockSummary(req.ws, req.user.id, day) })).filter(d => d.events.length || d.shift).reverse();
+  const past = days.map(day => ({ day, ...clockSummary(req.ws, req.user.id, day) })).filter(d => from || d.events.length || d.shift).reverse();   // V0.22: a chosen week or month shows every day, blank ones too
   const shifts = db.listEntries(req.ws, { ownerId: req.user.id, kind: 'event' }).filter(e => e.category === 'Shift' && e.date >= today).sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start)).slice(0, 20).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end }));
   // V0.13: hours asked for and waiting for a manager, and the total for the 14 days
-  const asks = days.length ? db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status IN ('open','declined') AND day>=? ORDER BY created_at", req.ws, req.user.id, days[0]) : [];
+  const asks = days.length ? db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status IN ('open','declined','accepted') AND day>=? ORDER BY created_at", req.ws, req.user.id, days[0]) : [];
   for (const r of asks) if (!past.some(d => d.day === r.day) && (!days.length || r.day <= days[days.length - 1])) past.push({ day: r.day, ...clockSummary(req.ws, req.user.id, r.day) });
   past.sort((a, b) => b.day.localeCompare(a.day));
   const total = past.reduce((n, d) => n + (d.workedMinutes || 0), 0);
-  res.json({ today, totalWorked: fmtHours(total), totalHours: Math.round(total / 60 * 100) / 100,
+  const waitMin = past.reduce((n, d) => { const r = asks.filter(x => x.day === d.day).pop(); return n + (r && r.status === 'open' ? Math.max(0, (+r.end.slice(0, 2) * 60 + +r.end.slice(3)) - (+r.start.slice(0, 2) * 60 + +r.start.slice(3))) : 0); }, 0);
+  res.json({ today, totalWorked: fmtHours(total), totalHours: Math.round(total / 60 * 100) / 100, waiting: waitMin ? fmtHours(waitMin) : '',
     past: past.map(d => ({ day: d.day, firstIn: d.firstIn, lastOut: d.lastOut, worked: fmtHours(d.workedMinutes), minutes: d.workedMinutes || 0, shift: d.shift, notes: d.notes, flags: d.flags,
       changed: d.events.filter(e => e.note).map(e => `${CLOCK_LABEL[e.kind]} ${e.local}: ${e.note}`), ask: (() => { const r = asks.filter(x => x.day === d.day).pop(); return r ? reqOut(r) : null; })() })), shifts });
 });
@@ -1268,54 +1269,42 @@ const chatOut = (m, me, names) => m.deleted_at
 // V0.13 (review notes 17 and 20): like WhatsApp, a one-to-one message I sent shows "read" once the other person has opened it.
 const withRead = (out, thread) => { if (thread === 'team' || isGroup(thread)) return out; const seen = lastRead(thread, out.find(m => m.mine)?.fromId || ''); return out.map(m => m.mine ? { ...m, read: !!seen && m.at <= seen } : m); };
 const chatNames = (ws) => Object.fromEntries(db.all('SELECT id,name FROM users WHERE workspace_id=?', ws).map(u => [u.id, u.name]));
-// V0.21.9: much faster. Before, every message the person had ever received was read and checked one by one (two more lookups each),
-// on every chat-list refresh: about 0.7 s of server time with 20,000 messages, while the server answers one request at a time.
-// Now the database itself skips what has been read (a join on chat_reads) and only the unread few are looked at here.
+// V0.22 (speed, as in 0.21.9): only the messages that are unread come back from the database, not every message ever received.
 function chatUnread(req) {
-  const me = req.user.id, out = [], groups = myGroups(req).map(g => g.id), P = allPrefs(me), seen = new Map();
+  const me = req.user.id, out = [], groups = myGroups(req).map(g => g.id), seen = new Map();
   const gq = groups.length ? ` OR m.group_id IN (${groups.map(() => '?').join(',')})` : '';
-  const rows = db.all(`SELECT m.* FROM chat_messages m
-    LEFT JOIN chat_reads r ON r.user_id=? AND r.thread = (CASE WHEN m.group_id IS NOT NULL THEN 'g:' || m.group_id WHEN m.to_id IS NOT NULL THEN m.from_id ELSE 'team' END)
-    WHERE m.workspace_id=? AND m.from_id<>? AND m.kind<>'system' AND ((m.to_id IS NULL AND m.group_id IS NULL AND m.org=?) OR m.to_id=?${gq})
-      AND m.at > coalesce(r.last_at, '') ORDER BY m.at`, me, req.ws, me, req.user.org || '', me, ...groups);
-  for (const m of rows) {
-    const thread = m.group_id ? 'g:' + m.group_id : m.to_id ? m.from_id : 'team', pf = P[thread] || NO_PREFS;
-    if (m.to_id) {   // V0.21.8: an old chat across organisations
-      if (!seen.has(m.from_id)) seen.set(m.from_id, sees(req.user, db.get('SELECT role, org FROM users WHERE id=?', m.from_id)));
-      if (!seen.get(m.from_id)) continue;
-    }
-    if (m.at > (pf.cleared_at || '')) out.push({ ...m, thread, quiet: !!(pf.muted || pf.archived) });
+  const TH = "(CASE WHEN m.group_id IS NOT NULL THEN 'g:' || m.group_id WHEN m.to_id IS NOT NULL THEN m.from_id ELSE 'team' END)";
+  for (const m of db.all(`SELECT m.*, ${TH} AS thread, COALESCE(p.muted,0) AS p_muted, COALESCE(p.archived,0) AS p_archived FROM chat_messages m
+      LEFT JOIN chat_reads r ON r.user_id=? AND r.thread=${TH} LEFT JOIN chat_prefs p ON p.user_id=? AND p.thread=${TH}
+      WHERE m.workspace_id=? AND m.from_id<>? AND m.kind<>'system' AND ((m.to_id IS NULL AND m.group_id IS NULL AND m.org=?) OR m.to_id=?${gq})
+        AND m.at > COALESCE(r.last_at,'') AND m.at > COALESCE(p.cleared_at,'') ORDER BY m.at`, me, me, req.ws, me, req.user.org || '', me, ...groups)) {
+    if (m.to_id) { if (!seen.has(m.from_id)) seen.set(m.from_id, sees(req.user, db.get('SELECT role, org FROM users WHERE id=?', m.from_id))); if (!seen.get(m.from_id)) continue; }   // V0.21.8: an old chat across organisations
+    const { p_muted, p_archived, ...msg } = m; out.push({ ...msg, quiet: !!(p_muted || p_archived) });
   }
   return out;
 }
-// ================= V0.21.9: live chat =================
-// Each open SaDina keeps one connection open (/api/events). When something changes in a chat (a new message, a reaction, a delete,
-// a message read), the server tells the phones of the people in that chat straight away, and they fetch just that chat. Before, phones
-// asked every 6 to 15 seconds, so messages came late and the server was kept busy answering "anything new?". If the connection drops
-// (a phone going to sleep, a bad signal), the phone reconnects and the old slow checking carries on in the meantime.
-const live = new Map();   // user id -> the open connections of that person's phones and computers
+// V0.22 (speed, as in 0.21.9): chat is live. Each open app keeps one connection (/api/events); when a message, reaction or read tick
+// changes, the server tells the phones of the people in that chat straight away, and they fetch it. Polling stays, slower, as a fallback.
+const live = new Map();   // user id -> Set of open connections
 app.get('/api/events', (req, res) => {
-  res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' }); res.flushHeaders();
-  res.write('retry: 5000\n\n');
-  const id = req.user.id; if (!live.has(id)) live.set(id, new Set()); live.get(id).add(res);
-  const beat = setInterval(() => res.write(': still here\n\n'), 25000);   // keeps the connection open through Railway's proxy
-  req.on('close', () => { clearInterval(beat); live.get(id)?.delete(res); if (!live.get(id)?.size) live.delete(id); });
+  res.set({ 'content-type': 'text/event-stream', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no', connection: 'keep-alive' }); res.flushHeaders?.();
+  const uid = req.user.id; if (!live.has(uid)) live.set(uid, new Set()); live.get(uid).add(res);
+  res.write('event: hello\ndata: {}\n\n');
+  const beat = setInterval(() => res.write(': ping\n\n'), 25000);
+  req.on('close', () => { clearInterval(beat); live.get(uid)?.delete(res); if (!live.get(uid)?.size) live.delete(uid); });
 });
-const tellLive = (userId, ev) => { for (const r of live.get(userId) || []) try { r.write(`data: ${JSON.stringify(ev)}\n\n`); } catch {} };
-// Everyone a chat belongs to, each with the chat's name as THEY see it (a one-to-one chat is named after the other person).
-function chatPeople(req, thread) {
-  if (thread === 'team') return db.all('SELECT id FROM users WHERE workspace_id=? AND org=? AND active=1', req.ws, req.user.org || '').map(u => [u.id, 'team']);
-  if (isGroup(thread)) return db.all('SELECT user_id AS id FROM chat_members WHERE group_id=?', gid(thread)).map(u => [u.id, thread]);
-  return [[req.user.id, thread], [thread, req.user.id]];
-}
-const chatChanged = (req, thread, type = 'chat') => { for (const [id, t] of chatPeople(req, thread)) tellLive(id, { type, thread: t, by: req.user.id }); };
+const pushLive = (uids, ev, data) => { for (const u of new Set(uids)) for (const r of live.get(u) || []) { try { r.write(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`); } catch {} } };
+const chatAudience = (req, thread) => thread === 'team' ? db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND org=?", req.ws, req.user.org || '').map(u => u.id)
+  : isGroup(thread) ? db.all('SELECT user_id AS id FROM chat_members WHERE group_id=?', gid(thread)).map(u => u.id) : [req.user.id, thread];
+// the thread as the other person sees it: a one-to-one chat is named after the other person
+const liveChat = (req, thread) => { for (const u of chatAudience(req, thread)) pushLive([u], 'chat', { thread: thread === 'team' || isGroup(thread) ? thread : u === req.user.id ? thread : req.user.id }); };
 function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '', mediaId = null }) {
   const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind, media_id: mediaId };
   db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind,media_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind, mediaId);
   markRead(req.user.id, thread, m.at);
   if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
+  setImmediate(() => liveChat(req, thread));
   if (kind !== 'system') chatAlert(req, thread, m);   // V0.21.3: a phone alert for everyone it went to
-  chatChanged(req, thread);   // V0.21.9: their open SaDina shows it straight away
   return m;
 }
 // ================= V0.21.3: phone alerts for chat messages (web push) =================
@@ -1392,7 +1381,7 @@ app.get('/api/chat/threads', (req, res) => {
 app.get('/api/chat/unread', (req, res) => { const names = chatNames(req.ws); res.json(chatUnread(req).filter(m => !m.quiet).map(m => ({ ...chatOut(m, req.user.id, names), thread: m.thread }))); });
 app.post('/api/chat/read', (req, res) => {
   const thread = String(req.body.thread || ''); if (!chatThreadOk(req, thread)) throw bad(404, 'No such conversation');
-  markRead(req.user.id, thread, req.body.at); res.json({ ok: true });
+  markRead(req.user.id, thread, req.body.at); res.json({ ok: true }); if (!isGroup(thread) && thread !== 'team') liveChat(req, thread);
 });
 // V0.20.2: the '...' (More) menu on a chat, like WhatsApp. All of it is for me only.
 //   pin / mute / archive / mark as unread: POST /chat/:thread/prefs { pinned, muted, archived, unread } (any of them)
@@ -1642,8 +1631,7 @@ app.post('/api/chat/:thread/:id/react', wrap(async (req, res) => {
   const had = REACTIONS.find(x => r[x]?.includes(req.user.id));
   for (const x of Object.keys(r)) { r[x] = r[x].filter(id => id !== req.user.id); if (!r[x].length) delete r[x]; }
   if (e && e !== had) (r[e] = r[e] || []).push(req.user.id);   // tapping the same one again takes it off
-  db.run('UPDATE chat_messages SET reactions=? WHERE id=?', JSON.stringify(r), m.id);
-  chatChanged(req, req.params.thread);
+  db.run('UPDATE chat_messages SET reactions=? WHERE id=?', JSON.stringify(r), m.id); liveChat(req, req.params.thread);
   res.json({ ok: true, reactions: reactOut({ reactions: JSON.stringify(r) }, req.user.id) });
 }));
 // Only managers delete messages, anyone's, in a conversation they can see. The words are gone for everyone; "deleted by" shows in its place.
@@ -1655,7 +1643,6 @@ app.delete('/api/chat/:thread/:id', wrap(async (req, res) => {
   if (m.media_id) dropMedia(m.media_id);   // V0.21.4: the photo or video goes too
   if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
   db.audit(req.ws, 'chat-delete', m.id, { thread: req.params.thread, from: userName(m.from_id), at: m.at }, req.user.name);
-  chatChanged(req, req.params.thread);
   res.json({ ok: true });
 }));
 app.get('/api/chat/:thread', (req, res) => {
@@ -1663,8 +1650,7 @@ app.get('/api/chat/:thread', (req, res) => {
   const [w, a] = chatWhere(req.user.id, thread, req.user.org), names = chatNames(req.ws);
   const pf = prefsOf(req.user.id, thread);
   const rows = db.all(`SELECT * FROM chat_messages WHERE workspace_id=? AND ${w} AND at>? ORDER BY at DESC LIMIT 100`, req.ws, ...a, pf.cleared_at || '').reverse();
-  if (rows.length) { const was = lastRead(req.user.id, thread); markRead(req.user.id, thread, rows[rows.length - 1].at);
-    if (thread !== 'team' && !isGroup(thread) && rows[rows.length - 1].at > was) tellLive(thread, { type: 'read', thread: req.user.id }); }   // V0.21.9: their ticks turn now
+  if (rows.length) markRead(req.user.id, thread, rows[rows.length - 1].at);
   if (pf.marked) setPrefs(req.user.id, thread, { marked: 0 });   // opened: no longer marked unread
   res.json(withRead(rows.map(m => chatOut(m, req.user.id, names)), thread));
 });
@@ -1905,7 +1891,7 @@ app.post('/api/vat/settings', auth.require('approve'), wrap(async (req, res) => 
 // Clock times stay exactly as tapped. A manager can move a time, add a missing one (someone forgot to clock out) or remove a wrong one,
 // always with a reason. The change is shown on the timesheet, kept in the audit log, and the person is told.
 // V0.13: the checks and the saving are shared with "a person asks, a manager says yes" (time requests, below).
-function applyClockChanges(req, u, day, reason, changes) {
+function applyClockChanges(req, u, day, reason, changes, quiet = false) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw bad(400, 'Which day?');
   if (!reason) throw bad(400, 'Give a reason for the change, for example "Forgot to clock out".');
   if (!changes.length) throw bad(400, 'Nothing to change.');
@@ -1925,7 +1911,7 @@ function applyClockChanges(req, u, day, reason, changes) {
     else if (e._from && e._from !== e.local) db.run('UPDATE clock_events SET local=?, at=?, note=? WHERE id=?', e.local, atOf(e.local), `${stamp} (was ${e._from})`, e.id);
   }
   db.audit(req.ws, 'clock-override', u.id, { day, reason, changes }, req.user.name);
-  if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} changed your clock times for ${day}: ${reason}`, 'clock');
+  if (u.id !== req.user.id && !quiet) db.notify(u.id, `${req.user.name} changed your clock times for ${day}: ${reason}`, 'clock');
   const sm = clockSummary(req.ws, u.id, day); return { day, ...sm, worked: fmtHours(sm.workedMinutes) };
 }
 const selfFixOk = (u) => ['ceo', 'admin'].includes(u.role);   // the admin and C-suite may fix their own times; other managers ask someone else
@@ -2025,41 +2011,101 @@ app.delete('/api/shifts/:id', wrap(async (req, res) => {
 // Hours: clock times still stay exactly as tapped (V0.12). A person who forgot to clock in or out, or tapped late, asks for their hours
 // to be added or changed; a manager says yes (the change is made, with the reason, as a manager fix) or no. The person is told either way.
 const reqOut = (r) => ({ id: r.id, userId: r.user_id, name: userName(r.user_id), day: r.day, start: r.start, end: r.end, note: r.note, status: r.status, createdAt: r.created_at, decidedBy: r.decided_by, decidedAt: r.decided_at, voiceId: r.voice_id });
+// V0.22 (review 0.22): one place that files a request for hours, used by Add hours and by Copy.
+function fileHoursRequest(req, day, start, end, note, voiceId, tell = true) {
+  db.run("UPDATE time_requests SET status='replaced', decided_at=? WHERE user_id=? AND day=? AND status='open'", new Date().toISOString(), req.user.id, day);
+  const id = crypto.randomUUID();
+  db.run('INSERT INTO time_requests(id,workspace_id,user_id,day,start,end,note,created_at,voice_id) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, start, end, note, new Date().toISOString(), voiceId);
+  db.audit(req.ws, 'time-request', id, { day, start, end, note }, req.user.name);
+  if (tell) tellManagers(req, `${req.user.name} asked for their hours on ${day} to be ${start}–${end}${note ? ': ' + note : ''}. Check it in Schedules and timesheets.`);
+  return db.get('SELECT * FROM time_requests WHERE id=?', id);
+}
+const tellManagers = (req, msg) => { for (const m of db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager','ceo','admin') AND (org=? OR role='admin') AND id<>?", req.ws, req.user.org || '', req.user.id)) db.notify(m.id, msg, 'clock'); };
 app.post('/api/time/requests', wrap(async (req, res) => {
   const day = String(req.body.day || ''), start = String(req.body.start || ''), end = String(req.body.end || ''), note = String(req.body.note || '').trim().slice(0, 300);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) throw bad(400, 'Give the day, when you started and when you finished.');
   if (end <= start) throw bad(400, 'The finish time must be after the start.');
   if (day > todayStr()) throw bad(400, 'Hours are for days that have happened. Add a shift for a day to come.');
   const voiceId = req.body.voiceId && db.get('SELECT 1 FROM voice_notes WHERE id=? AND owner_id=?', String(req.body.voiceId), req.user.id) ? String(req.body.voiceId) : null;
-  db.run("UPDATE time_requests SET status='replaced', decided_at=? WHERE user_id=? AND day=? AND status='open'", new Date().toISOString(), req.user.id, day);
-  const id = crypto.randomUUID();
-  db.run('INSERT INTO time_requests(id,workspace_id,user_id,day,start,end,note,created_at,voice_id) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, start, end, note, new Date().toISOString(), voiceId);
-  db.audit(req.ws, 'time-request', id, { day, start, end, note }, req.user.name);
-  for (const m of db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager','ceo','admin') AND (org=? OR role='admin') AND id<>?", req.ws, req.user.org || '', req.user.id))
-    db.notify(m.id, `${req.user.name} asked for their hours on ${day} to be ${start}–${end}${note ? ': ' + note : ''}. Check it in Schedules and timesheets.`, 'clock');
-  res.json(reqOut(db.get('SELECT * FROM time_requests WHERE id=?', id)));
+  res.json(reqOut(fileHoursRequest(req, day, start, end, note, voiceId)));
+}));
+// V0.22 (review 0.22): timesheets work like schedules. Copy a day's hours to other days, or a week's hours to other weeks. Only days that
+// have happened, and never over real clock taps (those days are left alone and named). The copies wait for a manager's tick, like typed hours;
+// the admin and C-suite, who may fix their own times, get theirs saved straight away.
+const isoAddS = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.getDate() + n); return `${x.getFullYear()}-${pad(x.getMonth() + 1)}-${pad(x.getDate())}`; };
+const hoursOn = (ws, uid, day) => {
+  const ev = dayEvents(ws, uid, day), first = ev.find(e => e.kind === 'in'), last = [...ev].reverse().find(e => e.kind === 'out');
+  if (first && last && last.local > first.local) return { start: first.local, end: last.local };
+  const r = db.get("SELECT start, end FROM time_requests WHERE workspace_id=? AND user_id=? AND day=? AND status IN ('open','accepted') ORDER BY created_at DESC LIMIT 1", ws, uid, day);
+  return r ? { start: r.start, end: r.end } : null;
+};
+app.post('/api/time/requests/copy', wrap(async (req, res) => {
+  const week = req.body.source === 'week', src = String(req.body.date || ''), ok = (x) => /^\d{4}-\d{2}-\d{2}$/.test(x);
+  const targets = [...new Set((Array.isArray(req.body.targets) ? req.body.targets : []).map(String).filter(ok))].filter(t => t !== src).slice(0, 12);
+  if (!ok(src)) throw bad(400, 'Which day to copy from?');
+  if (!targets.length) throw bad(400, 'Choose where to copy to.');
+  const pairs = [];   // [from day, to day]
+  for (const t of targets) for (let i = 0; i < (week ? 7 : 1); i++) pairs.push([isoAddS(src, i), isoAddS(t, i)]);
+  const today = todayStr(), added = [], skipped = [], self = selfFixOk(req.user);
+  let any = false;
+  for (const [from, to] of pairs) {
+    const h = hoursOn(req.ws, req.user.id, from); if (!h) continue; any = true;
+    if (to > today) { skipped.push({ day: to, why: 'not yet' }); continue; }
+    if (dayEvents(req.ws, req.user.id, to).length) { skipped.push({ day: to, why: 'clocked' }); continue; }
+    if (monthLocked(req.ws, req.user.id, to)) { skipped.push({ day: to, why: 'signed off' }); continue; }
+    const r = fileHoursRequest(req, to, h.start, h.end, `Copied from ${new Date(from + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}`, null, false);
+    if (self) approveHours(req, r); added.push({ day: to, start: h.start, end: h.end });
+  }
+  if (!any) throw bad(400, week ? 'There are no hours that week to copy.' : 'There are no hours that day to copy.');
+  db.audit(req.ws, 'hours-copy', req.user.id, { from: src, week, targets, added: added.length, skipped: skipped.length }, req.user.name);
+  if (added.length && !self) tellManagers(req, `${req.user.name} copied hours to ${added.length} day${added.length === 1 ? '' : 's'}. Tick them in Schedules and timesheets.`);
+  res.json({ added: added.length, saved: self, days: added, skipped });
 }));
 app.get('/api/time/requests', wrap(async (req, res) => {
   if (req.query.scope === 'team') { if (!can.overrideClock(req.user)) throw bad(403, 'Only a manager can see these.'); const ids = scopeIds(req);
     return res.json(db.all("SELECT * FROM time_requests WHERE workspace_id=? AND status='open' ORDER BY day, created_at", req.ws).filter(r => ids.has(r.user_id) && !(r.user_id === req.user.id && !selfFixOk(req.user))).map(reqOut)); }
   res.json(db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status<>'replaced' ORDER BY created_at DESC LIMIT 30", req.ws, req.user.id).map(reqOut));
 }));
+// Yes to a request: the change is made as a manager fix, with the person's reason.
+function approveHours(req, r) {
+  const u = db.get('SELECT * FROM users WHERE id=?', r.user_id);
+  const ev = dayEvents(req.ws, u.id, r.day), first = ev.find(e => e.kind === 'in'), last = [...ev].reverse().find(e => e.kind === 'out'), changes = [];
+  if (first) { if (first.local !== r.start) changes.push({ id: first.id, time: r.start }); } else changes.push({ kind: 'in', time: r.start });
+  if (last) { if (last.local !== r.end) changes.push({ id: last.id, time: r.end }); } else changes.push({ kind: 'out', time: r.end });
+  const why = `asked by ${u.name}${r.note ? ': ' + r.note : ''}`;
+  const out = changes.length ? applyClockChanges(req, u, r.day, why, changes, true) : null;
+  db.run("UPDATE time_requests SET status='accepted', decided_by=?, decided_at=? WHERE id=?", req.user.name, new Date().toISOString(), r.id);
+  db.audit(req.ws, 'time-request-accept', r.id, { day: r.day, for: u.name }, req.user.name);
+  return out;
+}
 app.post('/api/time/requests/:id/decide', auth.require('overrideClock'), wrap(async (req, res) => {
   const r = db.get("SELECT * FROM time_requests WHERE workspace_id=? AND id=?", req.ws, req.params.id); if (!r) throw bad(404, 'No such request');
   if (r.status !== 'open') throw bad(409, 'Someone has already answered this one.');
   const u = db.get('SELECT * FROM users WHERE id=?', r.user_id); mayFix(req, u);
-  let out = null;
   if (req.body.accept) {
-    const ev = dayEvents(req.ws, u.id, r.day), first = ev.find(e => e.kind === 'in'), last = [...ev].reverse().find(e => e.kind === 'out'), changes = [];
-    if (first) { if (first.local !== r.start) changes.push({ id: first.id, time: r.start }); } else changes.push({ kind: 'in', time: r.start });
-    if (last) { if (last.local !== r.end) changes.push({ id: last.id, time: r.end }); } else changes.push({ kind: 'out', time: r.end });
-    const why = `asked by ${u.name}${r.note ? ': ' + r.note : ''}`;
-    if (changes.length) out = applyClockChanges(req, u, r.day, why, changes);
+    const out = approveHours(req, r);
+    if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} ticked your hours on ${r.day}: ${r.start}–${r.end}.`, 'clock');
+    return res.json({ ok: true, status: 'accepted', ...(out ? { worked: out.worked } : {}) });
   }
-  db.run('UPDATE time_requests SET status=?, decided_by=?, decided_at=? WHERE id=?', req.body.accept ? 'accepted' : 'declined', req.user.name, new Date().toISOString(), r.id);
-  db.audit(req.ws, 'time-request-' + (req.body.accept ? 'accept' : 'decline'), r.id, { day: r.day, for: u.name }, req.user.name);
-  if (!req.body.accept && u.id !== req.user.id) db.notify(u.id, `${req.user.name} said no to changing your hours on ${r.day}${req.body.note ? ': ' + String(req.body.note).slice(0, 200) : '.'}`, 'clock');
-  res.json({ ok: true, status: req.body.accept ? 'accepted' : 'declined', ...(out ? { worked: out.worked } : {}) });
+  db.run("UPDATE time_requests SET status='declined', decided_by=?, decided_at=? WHERE id=?", req.user.name, new Date().toISOString(), r.id);
+  db.audit(req.ws, 'time-request-decline', r.id, { day: r.day, for: u.name }, req.user.name);
+  if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} said no to changing your hours on ${r.day}${req.body.note ? ': ' + String(req.body.note).slice(0, 200) : '.'}`, 'clock');
+  res.json({ ok: true, status: 'declined' });
+}));
+// V0.22 (review 0.22): tick many at once (a person's whole week, or everything waiting). One message to each person, not one per day.
+app.post('/api/time/requests/approve', auth.require('overrideClock'), wrap(async (req, res) => {
+  const ids = [...new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(String))].slice(0, 200);
+  if (!ids.length) throw bad(400, 'Nothing to tick.');
+  const done = [], skipped = [], told = new Map();
+  for (const id of ids) {
+    const r = db.get("SELECT * FROM time_requests WHERE workspace_id=? AND id=?", req.ws, id);
+    if (!r || r.status !== 'open') { skipped.push({ id, why: 'already answered' }); continue; }
+    const u = db.get('SELECT * FROM users WHERE id=?', r.user_id);
+    try { mayFix(req, u); approveHours(req, r); done.push(r.id); if (u.id !== req.user.id) told.set(u.id, (told.get(u.id) || 0) + 1); }
+    catch (e) { skipped.push({ id, why: e.message }); }
+  }
+  for (const [uid, n] of told) db.notify(uid, `${req.user.name} ticked your hours on ${n} day${n === 1 ? '' : 's'}.`, 'clock');
+  res.json({ approved: done.length, skipped });
 }));
 
 // ================= V0.12: roles =================
