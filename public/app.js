@@ -178,40 +178,6 @@ function renderCapture() { return tab === 'receipts' ? renderReceipts() : tab ==
 const backBar = (title) => `<h1 class="ptitle">${title}</h1>`;
 function wireBack() {}
 // V0.14: Chat is no longer on Home, so new messages show as a number on the Chat button in the bottom bar.
-// ================= V0.21.9: live chat =================
-// One connection stays open to the server (/api/events). When a message arrives, a reaction changes or a message is read, the server
-// says which chat, and SaDina fetches just that chat (or the list, or the number on Chat). Phones used to ask every 6 to 15 seconds.
-// If the connection drops, it tries again after 5 seconds; the slow checks carry on meanwhile, so nothing is missed.
-let liveOn = false, openThreadLoad = null, liveBadgeT = 0, liveStop = null;
-const stopLive = () => { liveOn = false; try { liveStop?.abort(); } catch {} };
-async function startLive() {
-  if (liveOn || !window.ReadableStream) return; liveOn = true;
-  while (liveOn && token()) {
-    try {
-      liveStop = new AbortController();
-      const r = await fetch('/api/events', { headers: { authorization: 'Bearer ' + token() }, cache: 'no-store', signal: liveStop.signal });
-      if ([401, 403, 428].includes(r.status)) break;   // signed out, or the consent is not answered: stop
-      if (!r.ok || !r.body) throw new Error('live ' + r.status);
-      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
-      for (;;) {
-        const { value, done } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true });
-        let i; while ((i = buf.indexOf('\n\n')) >= 0) {
-          const line = buf.slice(0, i).split('\n').find(l => l.startsWith('data: ')); buf = buf.slice(i + 2);
-          if (line) try { onLive(JSON.parse(line.slice(6))); } catch {}
-        }
-      }
-    } catch {}
-    if (liveOn) await new Promise(r => setTimeout(r, 5000));
-  }
-  liveOn = false;
-}
-function onLive(ev) {
-  dispatchEvent(new CustomEvent('sadina-live', { detail: ev }));   // the Voice only screens listen for this
-  if (me?.profile === 'voice') return;
-  if (tab === 'chat' && chatThread?.id === ev.thread) return openThreadLoad?.();
-  if (tab === 'chat' && !chatThread && !groupForm && !contactsOpen) return renderChat();
-  if (ev.type === 'chat' && ev.by !== me?.id) { clearTimeout(liveBadgeT); liveBadgeT = setTimeout(() => api('/chat/unread').then(u => setChatBadge(u.length)).catch(() => {}), 300); }
-}
 function setChatBadge(n) { const b = document.querySelector('#nav [data-tab=chat]'); if (!b) return; b.querySelector('.nbadge')?.remove(); if (n > 0) b.insertAdjacentHTML('beforeend', `<span class="nbadge">${n > 99 ? '99+' : n}</span>`); }
 async function renderHome() {
   let c = null, chat = null, strip = null, team = []; try { [c, chat, strip, team] = await Promise.all([api('/clock'), api('/chat/threads'), can.review() ? api('/daily/strip').catch(() => null) : null, can.review() ? api('/users').catch(() => []) : []]); } catch {}
@@ -656,15 +622,37 @@ function scheduleView(m, ev, days) {
     ${pageShare('share-sched', 'Schedule')}`;
 }
 let tsMeOpen = null;   // V0.18 (review 15): the day opened on your own Timesheet
+let tsCopyDay = null;   // V0.22 (review 0.22): the day of your own Timesheet being copied
+// V0.22 (review 0.22): the Timesheet works like the Schedule. Every day of the week shows; a blank day has ＋ Add; hours you put in or copy
+// show as real times with ⏳ until your manager ticks them (✓). Copy a day to other days, or the whole week to another week.
 function timesheetView(m) {
-  const askLine = (a) => !a ? '' : a.status === 'open' ? `<div class="mute tsnote">⏳ You asked for ${esc(a.start)}–${esc(a.end)}${a.note ? ` (${esc(a.note)})` : ''}. Waiting for a manager.</div>`
-    : a.status === 'declined' ? `<div class="mute tsnote">✕ ${esc(a.decidedBy || 'A manager')} said no to ${esc(a.start)}–${esc(a.end)}.</div>` : '';
-  return `<div class="card"><b>My hours</b>
-      ${m.past.length ? `<table class="ts">${m.past.map(d => `<tr class="tap" data-tsme="${d.day}"><td>${esc(dname(d.day))}</td><td>${esc(d.firstIn || '–')}–${esc(d.lastOut || (d.day === m.today && d.firstIn ? 'now' : '…'))}</td><td class="n"><b>${esc(d.worked)}</b></td><td class="n"><button class="tbtn" data-hours="${d.day}" aria-label="Add or change hours on ${esc(dname(d.day))}">✎</button></td></tr>
-        ${tsMeOpen === d.day ? `<tr><td colspan="4">${dayDetailHtml(d)}</td></tr>` : ''}${d.notes.length || d.changed.length || d.ask ? `<tr><td colspan="4">${d.notes.length ? `<div class="mute tsnote">${esc(d.notes.map(n => n.text).join(' / '))}</div>` : ''}${d.changed.map(c => `<div class="mute tsnote">✎ ${esc(c)}</div>`).join('')}${askLine(d.ask)}</td></tr>` : ''}`).join('')}
-        <tr class="tot"><td colspan="2">Total</td><td class="n"><b>${esc(m.totalWorked)}</b></td><td></td></tr></table>` : '<p class="mute">No hours yet.</p>'}</div>
-    ${timeEdit?.what === 'hours' ? '' : '<button class="btn" id="add-hours" style="width:100%">＋ Add or change hours</button>'}
+  const wait = (a) => a && a.status === 'open', tick = (a) => a && a.status === 'accepted';
+  const rows = [...m.past].sort((x, y) => x.day.localeCompare(y.day));
+  const has = (d) => (d.firstIn && d.lastOut) || wait(d.ask);
+  const span = (a, b) => Math.max(0, mins(b) - mins(a));
+  const timesCell = (d) => wait(d.ask) ? `<b class="tswait">${esc(d.ask.start)}–${esc(d.ask.end)}</b> <span class="tsst" title="Waiting for your manager">⏳</span>`
+    : d.firstIn ? `<b>${esc(d.firstIn)}–${esc(d.lastOut || (d.day === m.today ? 'now' : '…'))}</b>${tick(d.ask) ? ' <span class="tsst ok" title="Ticked by your manager">✓</span>' : ''}`
+    : `<button class="tsadd" data-hours="${d.day}">＋ Add</button>`;
+  const workedCell = (d) => wait(d.ask) ? `<span class="mute">${esc(hhmm(span(d.ask.start, d.ask.end)))}</span>` : d.firstIn ? `<b>${esc(d.worked || '')}</b>` : '<span class="mute">–</span>';
+  const others = (day) => { const out = []; for (let i = -7; i <= 7; i++) { const t = isoAdd(day, i); if (i && t <= cfg.today) out.push(t); } return out; };
+  const copyRow = (d) => tsCopyDay !== d.day ? '' : `<tr><td colspan="4"><div class="copyday"><b>Copy ${esc(dname(d.day))} (${esc(wait(d.ask) ? d.ask.start + '–' + d.ask.end : d.firstIn + '–' + d.lastOut)}) to</b>
+      <div class="chips">${others(d.day).map(t => `<button class="chip" data-tscpd="${t}">${esc(new Date(t + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }))}</button>`).join('')}</div>
+      <div class="row"><button class="btn sm" data-tscpgo disabled>Copy</button><button class="btn alt sm" data-tscpx>Cancel</button></div>${selfFix() ? '' : '<div class="mute">Your manager ticks the copied hours.</div>'}</div></td></tr>`;
+  const rowsHtml = rows.map(d => `<tr class="tap ${wait(d.ask) ? 'waiting' : ''}" data-tsme="${d.day}"><td>${esc(dname(d.day))}</td><td>${timesCell(d)}</td><td class="n">${workedCell(d)}</td>
+      <td class="n tsacts">${has(d) ? `<button class="tbtn" data-tscp="${d.day}" aria-label="Copy ${esc(dname(d.day))}">⧉</button>` : ''}<button class="tbtn" data-hours="${d.day}" aria-label="Add or change hours on ${esc(dname(d.day))}">✎</button></td></tr>
+      ${tsMeOpen === d.day ? `<tr><td colspan="4">${dayDetailHtml(d)}</td></tr>` : ''}${copyRow(d)}
+      ${d.notes.length || d.changed.length || d.ask?.status === 'declined' ? `<tr><td colspan="4">${d.notes.length ? `<div class="mute tsnote">${esc(d.notes.map(n => n.text).join(' / '))}</div>` : ''}${d.changed.map(c => `<div class="mute tsnote">✎ ${esc(c)}</div>`).join('')}${d.ask?.status === 'declined' ? `<div class="mute tsnote">✕ ${esc(d.ask.decidedBy || 'A manager')} said no to ${esc(d.ask.start)}–${esc(d.ask.end)}.</div>` : ''}</td></tr>` : ''}`).join('');
+  const days = spanDays(), wk0 = days[0];
+  const weekChips = timeSpan === 'week' && rows.some(has) ? [-2, -1, 1, 2].map(k => isoAdd(wk0, 7 * k)).filter(t => t <= cfg.today) : [];
+  return `${timeEdit?.what === 'hours' ? '' : `<button class="btn tsbig" id="add-hours">＋ Put in my hours</button>
+      <div class="mute tshelp">Forgot to clock in? Put in your start and finish times${selfFix() ? '' : ', and your manager ticks them'}.</div>`}
     ${timeEdit?.what === 'hours' ? timeEditor() : ''}
+    <div class="card"><b>My hours</b>
+      ${rows.length ? `<table class="ts">${rowsHtml}
+        <tr class="tot"><td colspan="2">Total</td><td class="n"><b>${esc(m.totalWorked)}</b></td><td></td></tr>
+        ${m.waiting ? `<tr><td colspan="2" class="mute">⏳ Waiting for a tick</td><td class="n mute">${esc(m.waiting)}</td><td></td></tr>` : ''}</table>
+        <div class="mute tsnote" style="margin-top:6px">⧉ copies a day · ⏳ waiting for your manager · ✓ ticked</div>` : '<p class="mute">No days yet.</p>'}</div>
+    ${weekChips.length ? `<div class="copybar"><b>Copy this week's hours to</b><div class="chips">${weekChips.map(t => `<button class="chip" data-tscpw="${t}">Week of ${esc(new Date(t + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }))}</button>`).join('')}</div><div class="mute">Days you clocked in on, and days still to come, are left as they are.${selfFix() ? '' : ' Your manager ticks the copied hours.'}</div></div>` : ''}
     ${pageShare('share-ts', 'Timesheet')}`;
 }
 // One editor for both: say it, type it ("Saturday 8 to 4"), or fill in the boxes. The words only fill the boxes; Save does the rest.
@@ -709,9 +697,22 @@ function wireSchedule(m, ev) {
   const d = spanDays(); $('#share-sched').onclick = () => pageFile(`/export/time?only=schedule&from=${d[0]}&to=${d[d.length - 1]}`, 'Getting your schedule ready');
 }
 function wireTimesheet(m) {
-  $('#add-hours')?.addEventListener('click', () => { timeEdit = { what: 'hours', date: cfg.today }; renderTime(); });
-  document.querySelectorAll('[data-tsme]').forEach(r => r.onclick = (e) => { if (e.target.closest('[data-hours]')) return; tsMeOpen = tsMeOpen === r.dataset.tsme ? null : r.dataset.tsme; renderTime(); });
-  document.querySelectorAll('[data-hours]').forEach(b => b.onclick = () => { const d = m.past.find(x => x.day === b.dataset.hours); timeEdit = { what: 'hours', date: d.day, start: d.firstIn || '08:00', end: d.lastOut || '16:00' }; renderTime(); });
+  $('#add-hours')?.addEventListener('click', () => { timeEdit = { what: 'hours', date: cfg.today }; tsCopyDay = null; renderTime(); });
+  document.querySelectorAll('[data-tsme]').forEach(r => r.onclick = (e) => { if (e.target.closest('[data-hours],[data-tscp]')) return; tsMeOpen = tsMeOpen === r.dataset.tsme ? null : r.dataset.tsme; renderTime(); });
+  document.querySelectorAll('[data-hours]').forEach(b => b.onclick = (e) => { e.stopPropagation(); const d = m.past.find(x => x.day === b.dataset.hours) || { day: b.dataset.hours };
+    const a = d.ask?.status === 'open' ? d.ask : null; timeEdit = { what: 'hours', date: d.day, start: a?.start || d.firstIn || '08:00', end: a?.end || d.lastOut || '16:00' }; tsCopyDay = null; renderTime(); });
+  document.querySelectorAll('[data-tscp]').forEach(b => b.onclick = (e) => { e.stopPropagation(); tsCopyDay = tsCopyDay === b.dataset.tscp ? null : b.dataset.tscp; timeEdit = null; renderTime(); });
+  const picks = new Set(), go = document.querySelector('[data-tscpgo]');
+  const told = (r) => { const sk = r.skipped || [], why = { 'not yet': 'still to come', clocked: 'already clocked', 'signed off': 'signed off' };
+    const left = Object.entries(sk.reduce((o, x) => { o[x.why] = (o[x.why] || 0) + 1; return o; }, {})).map(([k, n]) => `${n} ${why[k] || k}`).join(', ');
+    toast(`✓ Hours copied to ${r.added} day${r.added === 1 ? '' : 's'}${r.saved ? '' : ', waiting for a tick'}${left ? ` (left alone: ${left})` : ''}`); };
+  document.querySelectorAll('[data-tscpd]').forEach(c => c.onclick = () => { const d = c.dataset.tscpd; picks.has(d) ? picks.delete(d) : picks.add(d); c.classList.toggle('on', picks.has(d)); if (go) { go.disabled = !picks.size; go.textContent = picks.size ? `Copy to ${picks.size} day${picks.size === 1 ? '' : 's'}` : 'Copy'; } });
+  document.querySelector('[data-tscpx]')?.addEventListener('click', () => { tsCopyDay = null; renderTime(); });
+  go?.addEventListener('click', async () => { try { told(await withBusy('Copying hours', () => api('/time/requests/copy', { method: 'POST', json: { source: 'day', date: tsCopyDay, targets: [...picks] } }))); tsCopyDay = null; renderTime(); } catch (e) { toast(e.message); } });
+  document.querySelectorAll('[data-tscpw]').forEach(b => b.onclick = async () => {
+    const from = spanDays()[0], to = b.dataset.tscpw; if (!confirm(`Copy this week's hours to the week of ${dname(to)}? Hours waiting there are replaced.`)) return;
+    try { told(await withBusy('Copying hours', () => api('/time/requests/copy', { method: 'POST', json: { source: 'week', date: from, targets: [to] } }))); renderTime(); } catch (e) { toast(e.message); }
+  });
   const d = spanDays(); $('#share-ts').onclick = () => pageFile(`/export/time?only=timesheet&from=${d[0]}&to=${d[d.length - 1]}`, 'Getting your timesheet ready');
 }
 function wireTimeEdit() {
@@ -869,7 +870,7 @@ async function renderChat() {
   $('#c-arch')?.addEventListener('click', () => { chatArchived = true; renderChat(); });
   $('#c-unarch')?.addEventListener('click', () => { chatArchived = false; renderChat(); });
   document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { if (b.closest('.tswipe')?._swiped > Date.now() - 300) return; const t = list.find(x => x.id === b.dataset.t); chatThread = { id: t.id, name: t.name, group: !!t.group, voiceName: t.voiceName }; renderChat(); });
-  chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && renderChat(), 30000);   // V0.21.9: a back-up; live news comes at once
+  chatTimer = setInterval(() => tab === 'chat' && !chatThread && !groupForm && !contactsOpen && (!liveOn || Date.now() % 60000 < 15000) && renderChat(), 15000);
 }
 // V0.20.2: the '...' (More) menu on a chat, like WhatsApp. Everything here is for you only: nobody else's chat changes,
 // and Clear and Delete only hide messages from you (the records keep them).
@@ -1023,9 +1024,32 @@ async function renderThread() {
       try { await api(`/chat/groups/${encodeURIComponent(th.id)}`, { method: 'DELETE' }); toast('Group deleted'); chatThread = null; renderChat(); } catch (e) { toast(e.message); } });
     $('#g-leave').onclick = async () => { if (!confirm(`Leave ${th.name}? You will not see its messages any more.`)) return; try { await api(`/chat/groups/${encodeURIComponent(th.id)}/leave`, { method: 'POST', json: {} }); chatThread = null; renderChat(); } catch (e) { toast(e.message); } };
   }
-  await load();
-  chatTimer = setInterval(() => tab === 'chat' && chatThread === th && load(), 20000);   // V0.21.9: a back-up; live news comes at once
-  openThreadLoad = () => tab === 'chat' && chatThread === th && load();
+  await load(); liveThread = () => tab === 'chat' && chatThread === th && load();
+  chatTimer = setInterval(() => tab === 'chat' && chatThread === th && (!liveOn || Date.now() % 30000 < 6000) && load(), 6000);   // V0.22: live first; a check every 30 s as well
+}
+// V0.22 (speed, as in 0.21.9): one live connection. The server says when a chat changes; the open chat (or the list) reloads at once.
+// If the connection drops (no signal, the phone sleeps), it tries again, and the slower polling keeps working in the meantime.
+let liveOn = false, liveThread = null;
+async function startLive() {
+  if (startLive.running) return; startLive.running = true;
+  for (let wait = 2000; token(); ) {
+    try {
+      const r = await fetch('/api/events', { headers: { authorization: 'Bearer ' + token() } });
+      if (!r.ok || !r.body) throw new Error('no live');
+      liveOn = true; wait = 2000;
+      const rd = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+      for (;;) { const { value, done } = await rd.read(); if (done) break; buf += dec.decode(value, { stream: true });
+        let i; while ((i = buf.indexOf('\n\n')) >= 0) { const block = buf.slice(0, i); buf = buf.slice(i + 2);
+          const ev = /^event: (.+)$/m.exec(block)?.[1], data = /^data: (.*)$/m.exec(block)?.[1]; if (ev === 'chat') onLiveChat(JSON.parse(data || '{}')); } }
+    } catch {}
+    liveOn = false; await new Promise(res => setTimeout(res, wait)); wait = Math.min(wait * 2, 60000);
+  }
+  startLive.running = false;
+}
+function onLiveChat(d) {
+  if (tab === 'chat' && chatThread && liveThread && chatThread.id === d.thread) return liveThread();
+  if (tab === 'chat' && !chatThread && !groupForm && !contactsOpen) return renderChat();
+  clearTimeout(onLiveChat.t); onLiveChat.t = setTimeout(async () => { try { setChatBadge((await api('/chat/unread')).length); } catch {} }, 300);
 }
 async function playVoice(id, b) {
   try {
@@ -1711,9 +1735,7 @@ async function checkVersion() {
   updateBar = true; const el = document.createElement('div'); el.className = 'updbar'; el.setAttribute('role', 'status');
   el.innerHTML = `<span><b>A new version of SaDina is ready</b><small>${esc(v.version)}${v.released ? ' · ' + esc(longDate(v.released)) : ''}${v.notes?.[0] ? ' · ' + esc(v.notes[0]) : ''}</small></span><button class="btn sm" id="upd-go">Update</button><button class="lbbtn" id="upd-x" aria-label="Later">✕</button>`;
   document.body.appendChild(el);
-  el.querySelector('#upd-go').onclick = async () => { el.querySelector('#upd-go').textContent = 'Updating…'; try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); } catch {}
-    try { await Promise.all((await caches.keys()).map(k => caches.delete(k))); } catch {}   // V0.21.9: the app's files are kept on the phone; Update fetches them fresh
-    location.reload(); };
+  el.querySelector('#upd-go').onclick = async () => { el.querySelector('#upd-go').textContent = 'Updating…'; try { const reg = await navigator.serviceWorker?.getRegistration(); await reg?.update(); } catch {} location.reload(); };
   el.querySelector('#upd-x').onclick = () => { el.remove(); setTimeout(() => { updateBar = false; }, 30 * 60000); };
 }
 const longDate = (d) => new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -1740,6 +1762,7 @@ function startPing() {
   const ping = () => { if (document.hidden || !me) return; fetch('/api/ping', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + localStorage.getItem('mpl_token') },
     body: JSON.stringify({ screen: me.profile === 'voice' ? 'voice' : tab, standalone: matchMedia('(display-mode: standalone)').matches || navigator.standalone === true }), keepalive: true }).catch(() => {}); };
   ping(); setInterval(ping, 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) ping(); });
+  startLive();
 }
 let metricsDays = 30;
 const AREA_NAME = { home: 'Home', chat: 'Chat', notes: 'Notes', time: 'Schedule & timesheets', receipts: 'Receipts', daily: 'Daily Report', gmonth: 'Monthly Report', vat: 'VAT', files: 'Shares', account: 'Account', more: 'Settings', person: "A person's page", people: 'Users', metrics: 'Metrics', voice: 'Voice only', other: 'Other' };
@@ -2499,8 +2522,10 @@ async function drawTeam() {
   try { [t, users, asks] = await Promise.all([api('/clock/team' + (teamDay ? '?day=' + teamDay : '')), api('/users').catch(() => []), me.perms?.overrideClock ? api('/time/requests?scope=team').catch(() => []) : []]); } catch (e) { return toast(e.message); }
   if (tab !== 'time' || !$('#teamsec')) return;
   // V0.13: hours people asked for. Yes makes the change (as a manager fix, with their reason); No tells them.
-  const askCard = asks.length ? `<div class="card"><b>Hours to answer <span class="obadge">${asks.length}</span></b>${asks.map(a => `<div class="person"><div class="top"><div><b>${esc(a.name)}</b><div class="mute">${esc(dname(a.day))}: ${esc(a.start)}–${esc(a.end)}${a.note ? ' · ' + esc(a.note) : ''}</div></div></div>
-      <div class="row" style="margin-top:4px">${a.voiceId ? `<button class="btn alt sm mplay" data-v="${esc(a.voiceId)}" aria-label="Play">▶</button>` : ''}<button class="btn ok sm" data-ask-yes="${a.id}">Yes</button><button class="btn alt sm" data-ask-no="${a.id}">No</button></div></div>`).join('')}</div>` : '';
+  // V0.22 (review 0.22): grouped by person, a ✓ tick for each day and "Tick all" for the person, like confirming shifts.
+  const byPerson = asks.reduce((o, a) => { (o[a.userId] = o[a.userId] || []).push(a); return o; }, {});
+  const askCard = asks.length ? `<div class="card"><b>Hours to tick <span class="obadge">${asks.length}</span></b>${Object.values(byPerson).map(list => `<div class="person"><div class="top"><div><b>${esc(list[0].name)}</b></div>${list.length > 1 ? `<button class="btn ok sm" data-ask-all="${list.map(a => a.id).join(',')}">✓ Tick all ${list.length}</button>` : ''}</div>
+      ${list.map(a => `<div class="askrow"><span><b>${esc(dname(a.day))}</b> ${esc(a.start)}–${esc(a.end)}${a.note ? `<span class="mute"> · ${esc(a.note)}</span>` : ''}</span><span class="row">${a.voiceId ? `<button class="btn alt sm mplay" data-v="${esc(a.voiceId)}" aria-label="Play">▶</button>` : ''}<button class="btn ok sm" data-ask-yes="${a.id}" aria-label="Tick ${esc(dname(a.day))}">✓</button><button class="btn alt sm" data-ask-no="${a.id}" aria-label="Say no to ${esc(dname(a.day))}">✕</button></span></div>`).join('')}</div>`).join('')}</div>` : '';
   const chip = (p) => ({ none: ['none', 'Not in'], in: ['verified', 'Working'], break: ['review', 'On break'], out: ['none', 'Finished'] })[p.state];   // V0.18 (review 11): green, yellow, then no colour
   const KL = { in: 'Clock in', break_start: 'Break start', break_end: 'Break end', out: 'Finish' };
   const fixForm = (p) => `<div class="card fixbox"><b>Fix ${esc(p.name.split(' ')[0])}'s times</b>
@@ -2530,9 +2555,10 @@ async function drawTeam() {
   $('#sh-open').onclick = () => toShifts($('#sh-who').value);
   el.querySelectorAll('.mplay').forEach(b => b.onclick = () => playVoice(b.dataset.v, b));
   const decide = async (id, accept) => { const note = accept ? '' : (prompt('Why not? (optional, they will see this)', '') ?? null); if (note === null) return;
-    try { const r = await api(`/time/requests/${id}/decide`, { method: 'POST', json: { accept, note } }); toast(accept ? `Done.${r.worked ? ' Worked ' + r.worked + '.' : ''}` : 'Told them no.'); } catch (e) { toast(e.message); } drawTeam(); };
+    try { const r = await api(`/time/requests/${id}/decide`, { method: 'POST', json: { accept, note } }); toast(accept ? `✓ Ticked.${r.worked ? ' Worked ' + r.worked + '.' : ''}` : 'Told them no.'); } catch (e) { toast(e.message); } drawTeam(); };
   el.querySelectorAll('[data-ask-yes]').forEach(b => b.onclick = () => decide(b.dataset.askYes, true));
   el.querySelectorAll('[data-ask-no]').forEach(b => b.onclick = () => decide(b.dataset.askNo, false));
+  el.querySelectorAll('[data-ask-all]').forEach(b => b.onclick = async () => { try { const r = await withBusy('Ticking hours', () => api('/time/requests/approve', { method: 'POST', json: { ids: b.dataset.askAll.split(',') } })); toast(`✓ ${r.approved} day${r.approved === 1 ? '' : 's'} ticked${r.skipped.length ? `, ${r.skipped.length} not` : ''}`); } catch (e) { toast(e.message); } drawTeam(); });
   $('#fx-cancel')?.addEventListener('click', () => { fixing = null; drawTeam(); });
   $('#fx-save')?.addEventListener('click', async () => {
     const p = t.people.find(x => x.id === fixing), changes = [];
@@ -2729,7 +2755,7 @@ async function endSession() {
   else { await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} }
   localStorage.removeItem('mpl_token'); drafts = []; questions = []; noteText = ''; rcptText = '';
 }
-async function signOut() { stopLive(); if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
+async function signOut() { if (me) { keepVoice(me.id, null); if (me.profile === 'voice') forget(me.id); } await pushOff(); try { await api('/logout', { method: 'POST', json: {} }); } catch {} localStorage.removeItem('mpl_token'); location.href = '/'; }
 async function switchUser() { await endSession(); closeSheet(); showLogin('Tap your name, or type your email, then your password.'); }
 // V0.12: tapping the sand dollar goes back one screen: a chat to the chat list, Rocks to Settings, any page to Home.
 // Unsaved receipts and notes are kept (they are still there when you come back).
@@ -2794,7 +2820,6 @@ async function boot() {
   if (me.profile === 'voice') {   // someone who cannot read: no tabs, no text, just talk and photograph
     // V0.17 (review): the full Settings cog on Voice only too, at the top right next to the name. The sand dollar comes back.
     $('#nav').style.display = 'none'; $('#gear').hidden = false; $('#gear').innerHTML = cogCoin(); $('#gear').onclick = () => { voiceCtl?.stop?.(); go('more'); };
-    startLive();   // V0.21.9: live chat for Voice only too
     voiceCtl = startVoiceHome({ root: $('#view'), api, token: token(), me, cfg, toast, signOut: switchUser, shareFile, showMedia, mediaUrl, backToBoth: async () => { await api('/me/prefs', { method: 'POST', json: { profile: 'full' } }); localStorage.setItem('sadina_wasvoice_' + me.id, '1'); boot(); } });
     return;
   }
@@ -2809,6 +2834,6 @@ async function boot() {
   // V0.21.3: tapping a chat alert opens that chat (SaDina already open: a message from the service worker; closed: ?chat= in the address)
   navigator.serviceWorker?.addEventListener('message', (e) => { if (e.data?.type === 'open-chat' && e.data.thread) openChatFrom(e.data.thread); });
   const fromAlert = new URLSearchParams(location.search).get('chat'); if (fromAlert) { history.replaceState({}, '', '/'); openChatFrom(fromAlert); }
-  pushRefresh(); afterUpdate(); startPing(); startLive();
+  pushRefresh(); afterUpdate(); startPing();
 }
 boot();

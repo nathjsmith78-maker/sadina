@@ -493,7 +493,7 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
   // V0.13 (review notes 17 and 20): Messages work like WhatsApp. One conversation at a time, every message in order, mine on the right.
   // Tap a message to hear it (the sender's own voice when it was spoken). ✓ sent, ✓✓ read. The faces at the top are the people;
   // tap one to hear their name and open your messages with them. The mic sends a spoken message to whoever is open.
-  let chatTimer = null, voiceLive = null;
+  let chatTimer = null;
   async function onChat(threadId) {
     if (busy) return; stopSpeaking();
     let unread = []; try { unread = await api('/chat/unread'); } catch (e) { return toast(e.message); }
@@ -582,13 +582,9 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
       const list = waiting; waiting = []; const g = readGen; talking++;
       try { await say(P(lang, 'newMsg')); for (const m of list) { if (g !== readGen) return; await sayMsg(m, g, 'says'); } } finally { talking--; }
     };
-    const tick = async () => { if (!q('#v-msgs')) { clearInterval(chatTimer); return removeEventListener('sadina-live', onLive); } if (rec) return; try { const n = await api('/chat/' + encodeURIComponent(t.id)); if (JSON.stringify(n) !== JSON.stringify(msgs)) { msgs = n; draw(msgs); }
+    chatTimer = setInterval(async () => { if (!q('#v-msgs')) return clearInterval(chatTimer); if (rec) return; try { const n = await api('/chat/' + encodeURIComponent(t.id)); if (JSON.stringify(n) !== JSON.stringify(msgs)) { msgs = n; draw(msgs); }
       for (const m of n) if (!heard.has(m.id)) { heard.add(m.id); if (!m.mine && !m.deleted && m.kind !== 'system') waiting.push(m); }
-      readNew(); } catch {} };
-    // V0.21.9: a new message in this chat arrives straight away (the server says so); the slow check is only a back-up now
-    const onLive = (e) => { if (e.detail?.thread === t.id) tick(); };
-    removeEventListener('sadina-live', voiceLive); voiceLive = onLive; addEventListener('sadina-live', onLive);
-    chatTimer = setInterval(tick, 20000);
+      readNew(); } catch {} }, 8000);
     if (playNew) playAll(fresh); else if (!msgs.length) say(t.name);
   }
   const LNAME = { fj: 'Vakaviti', hif: 'Hindi', rtm: 'Rotuman', all: 'your language', en: 'English' }, LBTN = { fj: 'FJ', hif: 'HI', rtm: 'RT', all: '🗣', en: 'EN' };
@@ -693,8 +689,6 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
       return await new Promise(res => { audioEl.onended = () => res(true); audioEl.onerror = () => res(false); audioEl.play().catch(() => res(false)); });
     } catch { return false; }
   }
-  // V0.21.9: on the home screen, a new message puts the number on the chat coin straight away
-  addEventListener('sadina-live', (e) => { if (e.detail?.type === 'chat' && q('#v-chat') && !q('#v-msgs')) api('/chat/unread').then(u => { const b = q('#v-chat .cbadge'); if (b && u.length) { b.textContent = u.length; b.hidden = false; q('#v-chat').classList.add('pulse'); } }).catch(() => {}); });
   async function checkNews() {   // a number on the chat coin when there are new messages
     try { const n = (await api('/chat/unread')).length; const b = q('#v-chat .cbadge'); if (b && n) { b.textContent = n; b.hidden = false; q('#v-chat').classList.add('pulse'); } } catch {}
     try {   // system notices (a record was checked, and so on) are read out once when the home screen opens
