@@ -8,8 +8,8 @@ import sharp from 'sharp';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mpl-'));
 const PORT = 3200 + Math.floor(Math.random() * 500), B = `http://localhost:${PORT}/api`;
-const env = { ...process.env, NO_BACKUP: '1', MOCK: '1', PORT, DATA_DIR: dir, ADMIN_NAME: 'Jodi Smith', ADMIN_PIN: '4321', TZ: 'Pacific/Fiji' };
-const srv = spawn('node', ['server.js'], { env, stdio: process.env.DEBUG_SERVER ? 'inherit' : 'ignore' });
+const env = { ...process.env, NO_BACKUP: '1', BACKUP_DIR: dir + '-backups', BACKUP_KEY: '', MATANATAKI_LANGUAGES: '1', MOCK: '1', PORT, DATA_DIR: dir, ADMIN_NAME: 'Jodi Smith', ADMIN_PIN: '4321', TZ: 'Pacific/Fiji' };
+let srv = spawn('node', ['server.js'], { env, stdio: process.env.DEBUG_SERVER ? 'inherit' : 'ignore' });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 async function call(method, p, { token, json, form, fpic = true } = {}) {
   const headers = {}; if (token) headers.authorization = 'Bearer ' + token; if (json) headers['content-type'] = 'application/json';
@@ -263,7 +263,7 @@ try {
   });
   await t('V3: a hand-corrected VAT is saved on the record', async () => {
     const r = await call('POST', '/entries', { token: ceo, json: { kind: 'reimbursement', clientId: 'v3-vat', date: today, party: 'Shop', category: 'Other', paid_with: 'Personal cash', amount: 57.33, vat_charged: 'Y', vat_amount: 6.37 } });
-    assert.equal(r.body.vat_amount, 6.37);
+    assert.equal(r.body.vat_amount, null, 'V0.22.1: Matanataki keeps no VAT');
   });
   // ---- V4
   await t('V4: sign in with email (any capitals), and a name still works', async () => {
@@ -311,17 +311,21 @@ try {
     assert.equal((await call('POST', '/shifts', { token: book, json: { userId: v.id, date: today, start: '10:00', end: '09:00' } })).status, 400);
     const csv = await call('GET', '/clock/timesheet.csv', { token: book }); assert.match(Buffer.from(csv.body).toString(), /Vakasa Fuakilau/);
   });
+  let shop;
   await t('V1.0: VAT replay from a Xero CSV export: today, month, quarter, and the gap to the filed return', async () => {
+    assert.equal((await call('GET', '/vat', { token: book })).status, 404, 'V0.22.1: no VAT for Matanataki');
+    await call('POST', '/users', { token: ceo, json: { name: 'Shop Books', role: 'bookkeeper', profile: 'full', lang: 'en', org: 'Test Shop', password: 'pass-shop-1' } });
+    shop = (await call('POST', '/login', { json: { login: 'Shop Books', password: 'pass-shop-1' } })).body.token;
     const csvText = 'Date,Type,Reference,Net,Tax,Gross\n01/07/2025,Sales,Takings,400.00,50.00,450.00\n02/07/2025,Sales,Takings,800.00,100.00,900.00\n02/07/2025,Purchases,Market,160.00,20.00,180.00\n15/08/2025,Sales,"Takings, Fri",80.00,10.00,90.00\n';
     const fd = new FormData(); fd.append('file', new Blob([csvText], { type: 'text/csv' }), 'sales_tax.csv');
-    const imp = await call('POST', '/vat/import', { token: book, form: fd }); assert.equal(imp.status, 200); assert.equal(imp.body.lines, 4); assert.equal(imp.body.purchases, 1);
-    await call('POST', '/vat/settings', { token: book, json: { period: 'quarterly', filed: { '2025-Q3': 135 } } });
-    const v = await call('GET', '/vat?asOf=2025-07-02', { token: book }); assert.equal(v.body.today.owing, 80); assert.equal(v.body.quarter.owing, 130); assert.equal(v.body.setAside, 100);
+    const imp = await call('POST', '/vat/import', { token: shop, form: fd }); assert.equal(imp.status, 200); assert.equal(imp.body.lines, 4); assert.equal(imp.body.purchases, 1);
+    await call('POST', '/vat/settings', { token: shop, json: { period: 'quarterly', filed: { '2025-Q3': 135 } } });
+    const v = await call('GET', '/vat?asOf=2025-07-02', { token: shop }); assert.equal(v.body.today.owing, 80); assert.equal(v.body.quarter.owing, 130); assert.equal(v.body.setAside, 100);
     assert.equal(v.body.periods[0].gap, 5);
-    const replay = await call('GET', '/vat', { token: book }); assert.equal(replay.body.asOf, '2025-08-15', 'an old export replays from its last day');
-    assert.equal((await call('GET', '/vat', { token: vaks })).status, 403);
+    const replay = await call('GET', '/vat', { token: shop }); assert.equal(replay.body.asOf, '2025-08-15', 'an old export replays from its last day');
+    assert.equal((await call('GET', '/vat', { token: vaks })).status, 404);
     const bad_ = new FormData(); bad_.append('file', new Blob(['a,b\n1,2'], { type: 'text/csv' }), 'x.csv');
-    assert.equal((await call('POST', '/vat/import', { token: book, form: bad_ })).status, 400);
+    assert.equal((await call('POST', '/vat/import', { token: shop, form: bad_ })).status, 400);
   });
   await t('V1.1: profile and language are saved; the four languages and All are accepted', async () => {
     assert.equal((await call('POST', '/me/prefs', { token: book, json: { profile: 'full', lang: 'rtm' } })).status, 200);
@@ -388,7 +392,7 @@ try {
     await call('POST', '/entries', { token: mere, json: { kind: 'reimbursement', clientId: 'cafe1', date: today, party: 'Ice shop', category: 'Other', paid_with: 'Personal cash', amount: 12 } });
     const kotoSees = (await call('GET', '/entries', { token: koto })).body; assert.ok(kotoSees.some(e => e.party === 'Ice shop')); assert.ok(!kotoSees.some(e => e.ownerName === 'Vakasa Fuakilau'), 'cafe manager cannot see Matanataki records');
     assert.ok(!(await call('GET', '/entries', { token: book })).body.some(e => e.party === 'Ice shop'), 'Matanataki bookkeeper cannot see the cafe');
-    assert.ok((await call('GET', '/entries', { token: ceo })).body.some(e => e.party === 'Ice shop'), 'the admin sees everyone');
+    assert.ok(!(await call('GET', '/entries', { token: ceo })).body.some(e => e.party === 'Ice shop'), 'V0.22.1: Matanataki\'s admin sees Matanataki in the lists');
     assert.ok(!(await call('GET', '/users', { token: koto })).body.some(u => u.name === 'Bea Keeper'));
     await call('POST', '/chat/team', { token: koto, json: { text: 'Cafe team: stocktake at 4' } });
     const th = (await call('GET', '/chat/threads', { token: mere })).body; assert.equal(th.threads[0].name, 'Naivuatolu Cafe group'); assert.equal(th.threads[0].unread, 1);
@@ -569,9 +573,10 @@ try {
     assert.equal((await call('POST', '/shifts/bulk', { token: vaks, json: { days: r.days, start: '14:00', end: '09:00' } })).status, 400);
   });
   await t('V0.13.2: the VAT estimate comes from the receipts; the sales tax report is a file', async () => {
-    const v = (await call('GET', '/vat/receipts?from=2000-01-01&to=2099-12-31', { token: ceo })).body; assert.ok(v.receipts >= 1); assert.ok(v.vat >= 0); assert.ok(v.total > 0);
-    const r = await fetch(`${B}/export/vat?format=csv`, { headers: { authorization: 'Bearer ' + ceo } }); assert.equal(r.status, 200); assert.match((await r.text()).split('\r\n')[0], /Total incl VAT,VAT/);
-    assert.equal((await call('GET', '/vat/receipts', { token: vaks })).status, 403, 'workers do not see it');
+    await call('POST', '/entries', { token: shop, json: { kind: 'reimbursement', clientId: 'shop-vat', date: today, party: 'Shop', category: 'Other', paid_with: 'Personal cash', amount: 57.33, vat_charged: 'Y', vat_amount: 6.37 } });
+    const v = (await call('GET', '/vat/receipts?from=2000-01-01&to=2099-12-31', { token: shop })).body; assert.equal(v.vat, 6.37, 'other organisations only, never Matanataki'); assert.ok(v.total > 0);
+    const r = await fetch(`${B}/export/vat?format=csv`, { headers: { authorization: 'Bearer ' + shop } }); assert.equal(r.status, 200); assert.match((await r.text()).split('\r\n')[0], /Total incl VAT,VAT/);
+    assert.equal((await call('GET', '/vat/receipts', { token: vaks })).status, 404, 'workers do not see it');
   });
   // ---------- V0.14 ----------
   await t('V0.14: passwords of at least 8 characters; an old PIN still signs in and asks for a password', async () => {
@@ -1460,7 +1465,7 @@ try {
     assert.equal((await fetch(`${B}/media/${ph.id}`, { headers: { authorization: 'Bearer ' + vaks } })).headers.get('content-disposition'), null, 'shown, not saved, without dl');
     assert.equal((await fetch(`${B}/media/${ph.id}?dl=1`, { headers: { authorization: 'Bearer ' + koto } })).status, 404, 'nobody else');
     // the voice-only person sees the photo in their messages with its words, so their phone can say "Jodi sent a photo. It says: The new sign"
-    const got = (await call('GET', `/chat/${meJ.id}`, { token: vaks })).body.find(m => m.media?.id === ph.id); assert.equal(got.media.kind, 'photo'); assert.equal(got.text, 'The new sign');
+    const got = (await call('GET', `/chat/${meJ.id}`, { token: vaks })).body.find(m => m.media?.id === ph.id); assert.equal(got.media.kind, 'photo'); assert.equal(got.text, '[Vakaviti] The new sign');
     // text size and voice: kept with the person, checked
     assert.equal((await call('GET', '/me', { token: ceo })).body.user.textSize, 'm', 'medium to start');
     assert.equal((await call('POST', '/me/prefs', { token: ceo, json: { textSize: 'l' } })).status, 200);
@@ -1592,6 +1597,139 @@ try {
     ac.abort();
     const g = await fetch(B.replace('/api', '') + '/app.js', { headers: { 'accept-encoding': 'gzip' } }); assert.equal(g.headers.get('content-encoding'), 'gzip', 'app files are compressed');
   });
+  await t('V0.22.1: Matanataki: no VAT anywhere, and the top line counts what is pending approval; other organisations unchanged', async () => {
+    const m = (await call('GET', '/me', { token: book })).body; assert.equal(m.noVat, true); assert.equal((await call('GET', '/me', { token: koto })).body.noVat, false);
+    for (const p of ['/vat', '/vat/sofar', '/vat/receipts', '/export/vat']) assert.equal((await call('GET', p, { token: book })).status, 404, p);
+    assert.equal((await call('GET', '/vat/sofar', { token: koto })).status, 200, 'the cafe keeps VAT');
+    assert.equal((await call('GET', '/vat/sofar?org=Naivuatolu%20Cafe', { token: ceo })).status, 200, 'and the admin can open the cafe\'s');
+    const csv = async (tok) => (await (await fetch(`${B}/export/receipts?scope=team&format=csv`, { headers: { authorization: 'Bearer ' + tok } })).text()).split('\r\n').slice(0, 6).join('\n');
+    assert.doesNotMatch(await csv(book), /VAT/); assert.match(await csv(koto), /VAT/);
+    const all = (await call('GET', '/entries', { token: book })).body, st = (await call('GET', '/daily/strip', { token: book })).body;
+    const real = new Set((await call('GET', '/users', { token: ceo })).body.filter(u => u.org === 'Matanataki Pte Ltd').map(u => u.id));
+    assert.equal(st.pending, all.filter(e => real.has(e.ownerId) && e.kind !== 'event' && e.state === 'submitted').length); assert.ok(st.pending > 0);
+    assert.equal((await call('GET', '/daily/strip', { token: koto })).body.pending, undefined);
+  });
+  await t('V0.22.1: nothing crosses between Matanataki and others: Rocks, settings, added roles, duplicate checks', async () => {
+    await call('PUT', '/rocks', { token: ceo, json: [{ title: 'Launch on 4 January' }] });
+    assert.ok(!(await call('GET', '/rocks', { token: koto })).body.some(r => /Launch/.test(r.title)));
+    await call('PUT', '/rocks', { token: koto, json: [{ title: 'New cafe menu' }] });
+    assert.deepEqual((await call('GET', '/rocks', { token: ceo })).body.map(r => r.title), ['Launch on 4 January']);
+    const s = JSON.stringify((await call('GET', '/me', { token: koto })).body.settings); assert.doesNotMatch(s, /Matanataki/i);
+    const mine = (await call('GET', '/me', { token: book })).body.settings; for (const k of ['vatByOrg', 'workTypesByOrg', 'sheets', 'dailyByOrg']) assert.ok(Object.keys(mine[k] || {}).every(o => /matanataki/i.test(o)), k);
+    await call('POST', '/roles', { token: ceo, json: { name: 'Platform lead', base: 'worker' } });
+    const v = (await call('GET', '/users', { token: ceo })).body.find(u => u.name === 'Vakasa Fuakilau');
+    assert.equal((await call('PATCH', `/users/${v.id}`, { token: ceo, json: { roleName: 'Platform lead' } })).status, 200);
+    assert.ok(!(await call('GET', '/roles', { token: koto })).body.some(r => r.name === 'Platform lead'));
+    assert.equal((await call('PATCH', '/roles/Platform%20lead', { token: koto, json: { base: 'manager' } })).status, 403);
+    // the very same receipt photo, one in each organisation: neither is told about the other's
+    const px = Buffer.from(Array.from({ length: 64 }, (_, i) => (i * 97 + (i >> 3) * 53) % 256)), img = await sharp(px, { raw: { width: 8, height: 8, channels: 1 } }).resize(320, 320, { kernel: 'nearest' }).jpeg().toBuffer(), send = async (tok, cid) => {
+      const fd = new FormData(); fd.append('image', new Blob([img], { type: 'image/jpeg' }), 'r.jpg'); fd.append('hint', JSON.stringify({ amount: 12, party: 'Same Shop', date: today, receipt_no: 'S-1' }));
+      const r = await call('POST', '/receipt', { token: tok, form: fd }); return (await call('POST', '/entries', { token: tok, json: { kind: 'reimbursement', clientId: cid, receiptId: r.body.receiptId, date: today, party: 'Same Shop', category: 'Other', paid_with: 'Personal cash', amount: 12, vat_charged: 'Y' } })).body; };
+    const a = await send(book, 'same-1'), b = await send(koto, 'same-2'), dup = (e) => e.verification.checks.some(c => /^dup/.test(c.id));
+    assert.ok(!dup(a) && !dup(b), JSON.stringify([a, b].map(e => e.verification.checks.filter(c => /^dup/.test(c.id))))); assert.ok(!a.verification.checks.some(c => /vat|tin/i.test(c.id))); assert.ok(b.verification.checks.some(c => /vat|tin/i.test(c.id)), 'the cafe still has its VAT checks');
+    assert.ok(dup(await send(book, 'same-3')), 'a real double claim inside Matanataki is still caught');
+  });
+  await t('V0.22.1: the admin removes a person from Matanataki: no sign-in, off every list, hours kept', async () => {
+    const add = await call('POST', '/users', { token: ceo, json: { name: 'Sybil Test', role: 'worker', profile: 'full', lang: 'en', org: 'Matanataki Pte Ltd', password: 'pass-sybil-1' } }), id = add.body.user.id;
+    const tok = (await call('POST', '/login', { json: { login: 'Sybil Test', password: 'pass-sybil-1' } })).body.token; await call('POST', '/clock', { token: tok, json: { kind: 'in' } });
+    assert.equal((await call('POST', `/users/${id}/remove`, { token: book, json: {} })).status, 403);
+    const cafeOne = (await call('GET', '/users', { token: ceo })).body.find(u => u.name === 'Mereani Vula'); assert.equal((await call('POST', `/users/${cafeOne.id}/remove`, { token: ceo, json: {} })).status, 404, 'Matanataki only');
+    assert.equal((await call('POST', `/users/${id}/remove`, { token: ceo, json: {} })).status, 200);
+    assert.equal((await call('GET', '/me', { token: tok })).status, 401); assert.equal((await call('POST', '/login', { json: { login: 'Sybil Test', password: 'pass-sybil-1' } })).status, 401);
+    assert.ok(!(await call('GET', '/users', { token: ceo })).body.some(u => u.id === id)); assert.ok(!(await call('GET', '/chat/threads', { token: ceo })).body.contacts.some(u => u.id === id));
+    const { DatabaseSync } = await import('node:sqlite'); const raw = new DatabaseSync(path.join(dir, 'mpl.sqlite')); assert.equal(raw.prepare('SELECT COUNT(*) n FROM clock_events WHERE user_id=?').get(id).n, 1); raw.close();
+  });
+  await t('V0.22.2: chat reaches each person in their own language, spoken or typed; the sender sees their own words; the cafe as before', async () => {
+    const say = async (tok, lang, words, th = 'team') => { const fd = new FormData(); fd.append('audio', new Blob([Buffer.alloc(2000, 1)], { type: 'audio/webm' }), 'c.webm'); fd.append('lang', lang); fd.append('mockTranscript', words); const x = await call('POST', '/chat/' + th, { token: tok, form: fd }); assert.equal(x.status, 200); return x.body; };
+    const see = async (tok, id, th = 'team') => (await call('GET', '/chat/' + th, { token: tok })).body.find(x => x.id === id);
+    const ids = Object.fromEntries(await Promise.all([['jodi', ceo], ['vaks', vaks], ['bea', book]].map(async ([k, tk]) => [k, (await call('GET', '/me', { token: tk })).body.user])));
+    assert.equal(ids.jodi.lang, 'en'); assert.equal(ids.vaks.lang, 'fj');
+    // Fijian to Jodi, who is set to English
+    const a = await say(vaks, 'fj', 'Sa yaco mai na lori', ids.jodi.id); assert.equal(a.text, 'Sa yaco mai na lori', 'the sender sees what they said'); assert.ok(!a.original);
+    assert.equal((await call('GET', '/chat/unread', { token: ceo })).body.find(x => x.id === a.id).text, '[English] Sa yaco mai na lori', 'also what is read aloud');
+    let j = await see(ceo, a.id, ids.vaks.id); assert.equal(j.text, '[English] Sa yaco mai na lori'); assert.equal(j.original, 'Sa yaco mai na lori'); assert.equal(j.translatedFrom, 'Vakaviti'); assert.ok(j.voiceId);
+    // someone whose usual language is English, speaking Vakaviti
+    const b = await say(book, 'fj', 'Au sa lako mai'); assert.equal((await see(ceo, b.id)).text, '[English] Au sa lako mai'); j = await see(vaks, b.id); assert.equal(j.text, 'Au sa lako mai', 'a Vakaviti reader gets the words themselves'); assert.ok(!j.original);
+    // typed English: English readers as it is, Vakaviti readers in Vakaviti
+    const c = (await call('POST', '/chat/team', { token: ceo, json: { text: 'Meeting at three' } })).body; j = await see(book, c.id); assert.equal(j.text, 'Meeting at three'); assert.ok(!j.original); j = await see(vaks, c.id); assert.equal(j.text, '[Vakaviti] Meeting at three'); assert.equal(j.translatedFrom, 'English');
+    // sent in English on purpose from voice only: English readers get the checked English, Vakaviti readers what was said
+    const d = (await call('POST', '/chat/team', { token: book, json: { text: 'The boat is late', original: 'Sa bera na waqa', fromLang: 'fj' } })).body; assert.equal((await see(ceo, d.id)).text, 'The boat is late'); assert.equal((await see(vaks, d.id)).text, 'Sa bera na waqa');
+    // deleting takes the translations too; the cafe is as before
+    await call('DELETE', `/chat/team/${b.id}`, { token: ceo }); assert.equal((await see(ceo, b.id)).text, '');
+    const { DatabaseSync } = await import('node:sqlite'), raw = new DatabaseSync(path.join(dir, 'mpl.sqlite')); assert.equal(raw.prepare('SELECT COUNT(*) n FROM chat_translations WHERE message_id=?').get(b.id).n, 0);
+    const e = await say(koto, 'fj', 'Sa yaco mai na lori'); assert.equal((await see(mere, e.id)).text, 'Sa yaco mai na lori'); assert.equal(raw.prepare('SELECT COUNT(*) n FROM chat_translations WHERE message_id=?').get(e.id).n, 0); raw.close();
+  });
+  await t('V0.22.1: To reimburse is the month to date, still owed, on Home, the Daily report and its PDF', async () => {
+    const owed = async () => (await call('GET', '/daily/strip', { token: ceo })).body.toReimburse, first = today.slice(0, 8) + '01', last = new Date(Date.parse(first) - 86400000).toISOString().slice(0, 10), was = await owed();
+    const add = async (cid, date) => (await call('POST', '/entries', { token: vaks, json: { kind: 'reimbursement', clientId: cid, date, party: 'Owed ' + cid, category: 'Other', paid_with: 'Personal cash', amount: 31.5 } })).body;
+    const a = await add('owe-1', first); assert.equal(await owed(), Math.round((was + 31.5) * 100) / 100, 'this month counts'); await add('owe-2', last); assert.equal(await owed(), Math.round((was + 31.5) * 100) / 100, 'last month does not');
+    const { DatabaseSync } = await import('node:sqlite'), raw = new DatabaseSync(path.join(dir, 'mpl.sqlite')); raw.prepare("UPDATE entries SET state='paid' WHERE id=?").run(a.id); raw.close(); assert.equal(await owed(), was, 'paid back: no longer owed');
+    const rep = (await call('GET', '/daily', { token: ceo })).body; assert.equal(rep.monthToDate.toReimburse, was, 'the Daily report says the same');
+    const pdf = Buffer.from((await call('GET', '/daily/export?format=pdf', { token: ceo })).body).toString('latin1'); assert.ok(pdf.includes('To reimburse month to date'), 'and its PDF');
+  });
+  await t('V0.22.1: Matanataki\'s admin: every list is Matanataki only; the cafe is reached from Users and the Daily report', async () => {
+    const users = (await call('GET', '/users', { token: ceo })).body, out = new Set(users.filter(u => !/matanataki/i.test(u.org)).map(u => u.id)), names = new Set(users.filter(u => out.has(u.id)).map(u => u.name)); assert.ok(out.size, 'Users still lists everyone');
+    await call('POST', '/entries', { token: mere, json: { kind: 'reimbursement', clientId: 'sep-1', date: today, party: 'Cafe only', category: 'Other', paid_with: 'Personal cash', amount: 9 } });
+    for (const p of ['/entries', '/review-queue']) assert.ok(!(await call('GET', p, { token: ceo })).body.some(e => out.has(e.ownerId)), p);
+    assert.ok(!(await call('GET', '/clock/team', { token: ceo })).body.people.some(x => out.has(x.id)));
+    assert.ok(!(await call('GET', '/time/requests?scope=team', { token: ceo })).body.some(x => out.has(x.userId)));
+    assert.ok(!(await call('GET', '/chat/threads', { token: ceo })).body.contacts.some(c => names.has(c.name)));
+    const csv = await (await fetch(`${B}/export/receipts?scope=team&format=csv`, { headers: { authorization: 'Bearer ' + ceo } })).text(); assert.ok(![...names].some(n => csv.includes(n)));
+    assert.equal((await call('GET', `/people/${[...out][0]}/records`, { token: ceo })).status, 200, 'the cafe stays manageable');
+    const m = '2026-03'; assert.equal((await call('POST', '/signoff', { token: ceo, json: { month: m, force: true } })).status, 200);
+    assert.equal((await call('POST', '/entries', { token: mere, json: { kind: 'reimbursement', clientId: 'sep-2', date: m + '-05', party: 'Cafe', category: 'Other', paid_with: 'Personal cash', amount: 9 } })).status, 200, 'Matanataki\'s sign-off does not close the cafe\'s month');
+    assert.equal((await call('POST', '/entries', { token: vaks, json: { kind: 'reimbursement', clientId: 'sep-3', date: m + '-05', party: 'Mat', category: 'Other', paid_with: 'Personal cash', amount: 9 } })).status, 409);
+  });
+  await t('V0.22.1: start from zero: everything of Matanataki\'s goes after a backup, only its people stay; other organisations untouched', async () => {
+    const { DatabaseSync } = await import('node:sqlite'), open = () => new DatabaseSync(path.join(dir, 'mpl.sqlite')), all = (await call('GET', '/users', { token: ceo })).body, jodi = all.find(u => u.name === 'Jodi Smith').id;
+    await call('POST', '/notes', { token: vaks, json: { text: 'Buy rope' } }); await call('POST', '/notes', { token: mere, json: { text: 'Buy milk' } });
+    await call('POST', '/chat/team', { token: vaks, json: { text: 'Matanataki hello' } }); await call('POST', '/chat/team', { token: mere, json: { text: 'Cafe hello' } }); await call('POST', `/chat/${jodi}`, { token: mere, json: { text: 'Cafe to admin' } });
+    let raw = open(); const n = (q) => raw.prepare(q).get().n, mat = "(SELECT id FROM users WHERE org LIKE '%matanataki%')", money = "kind IN ('reimbursement','petty_cash_out','petty_cash_in')";
+    const snap = () => ({ cafeMoney: n(`SELECT COUNT(*) n FROM entries WHERE ${money} AND owner_id NOT IN ${mat}`), cafeNotes: n(`SELECT COUNT(*) n FROM todos WHERE user_id NOT IN ${mat}`), cafeChat: n(`SELECT COUNT(*) n FROM chat_messages WHERE from_id NOT IN ${mat} AND (org LIKE '%Cafe%' OR to_id='${jodi}')`), events: n(`SELECT COUNT(*) n FROM entries WHERE kind='event' AND owner_id NOT IN ${mat}`), clock: n(`SELECT COUNT(*) n FROM clock_events WHERE user_id NOT IN ${mat}`), reports: n("SELECT COUNT(*) n FROM daily_logs WHERE org NOT LIKE '%matanataki%'"), voices: n(`SELECT COUNT(*) n FROM voice_notes WHERE owner_id NOT IN ${mat}`), rocks: raw.prepare("SELECT data FROM rocks WHERE workspace_id='default'").get().data, users: n('SELECT COUNT(*) n FROM users'), shots: n(`SELECT COUNT(*) n FROM receipts WHERE owner_id NOT IN ${mat}`) });
+    const before = snap(); raw.close(); assert.ok(before.cafeMoney && before.cafeNotes && before.cafeChat && before.clock && before.reports);
+    assert.equal((await call('POST', '/launch/clear', { token: book, json: { confirm: 'Matanataki' } })).status, 403); assert.equal((await call('POST', '/launch/clear', { token: ceo, json: { confirm: 'yes' } })).status, 400);
+    const L = (await call('GET', '/launch', { token: ceo })).body; assert.ok(L.receipts && L.chats && L.todos);
+    const r = await call('POST', '/launch/clear', { token: ceo, json: { confirm: 'Matanataki' } }); assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.receipts, L.receipts);
+    raw = open(); assert.deepEqual(snap(), before, 'everyone else, and every person, untouched');
+    for (const [tb, col] of [['entries', 'owner_id'], ['clock_events', 'user_id'], ['clock_notes', 'user_id'], ['time_requests', 'user_id'], ['memories', 'user_id']]) assert.equal(n(`SELECT COUNT(*) n FROM ${tb} WHERE ${col} IN ${mat}`), 0, tb);
+    for (const tb of ['daily_logs', 'signoffs']) assert.equal(n(`SELECT COUNT(*) n FROM ${tb} WHERE org LIKE '%matanataki%'`), 0, tb);
+    assert.equal(n(`SELECT COUNT(*) n FROM entries WHERE ${money} AND owner_id IN ${mat}`), 0); assert.equal(n(`SELECT COUNT(*) n FROM todos WHERE user_id IN ${mat}`), 0); assert.equal(n(`SELECT COUNT(*) n FROM notes WHERE user_id IN ${mat}`), 0); assert.equal(n("SELECT COUNT(*) n FROM chat_messages WHERE org LIKE '%matanataki%'"), 0);
+    const left = new Set(raw.prepare('SELECT id FROM receipts').all().map(x => x.id)); raw.close(); assert.ok(fs.readdirSync(path.join(dir, 'receipts')).filter(f => /\.jpg$/.test(f)).every(f => [...left].some(id => f.startsWith(id))), 'no photo left behind');
+    const bk = new DatabaseSync(r.body.backup); assert.ok(bk.prepare(`SELECT COUNT(*) n FROM entries WHERE ${money} AND owner_id IN ${mat}`).get().n === L.receipts, 'the backup has it all'); bk.close(); assert.ok(r.body.backup.startsWith(dir) && fs.readdirSync(path.join(path.dirname(r.body.backup), 'receipts')).length > 0, 'kept with the live data, photos too');
+    const z = (await call('GET', '/launch', { token: ceo })).body; assert.ok(z.doneAt); delete z.doneAt; delete z.orgs; assert.ok(Object.values(z).every(v => v === 0), JSON.stringify(z)); assert.deepEqual((await call('GET', '/rocks', { token: ceo })).body, []);
+    // once only: not again, not by putting the setting back, and nobody's receipts are cleared in one go any more
+    await call('PUT', '/settings', { token: ceo, json: { matanatakiStartedAt: null } });
+    assert.equal((await call('POST', '/launch/clear', { token: ceo, json: { confirm: 'Matanataki' } })).status, 409);
+    assert.equal((await call('POST', `/people/${jodi}/clear-receipts`, { token: ceo, json: { confirm: 'Jodi' } })).status, 403);
+    assert.equal((await call('POST', `/people/${all.find(u => u.name === 'Koto Naivalu').id}/clear-receipts`, { token: koto, json: { confirm: 'nope' } })).status, 400, 'the cafe is as before'); assert.equal((await call('GET', '/me', { token: vaks })).status, 200, 'people are still signed in'); assert.equal((await call('GET', '/daily/strip', { token: book })).body.pending, 0);
+    assert.equal((await call('GET', '/me', { token: ceo })).body.auditIntact, true);
+  });
+  await t('V0.22.1: after the start from zero, Matanataki archives and puts back; the cafe still deletes', async () => {
+    const mk = async (tok, cid, party) => { const img = await sharp({ create: { width: 200, height: 300, channels: 3, background: '#eee' } }).jpeg().toBuffer(), fd = new FormData(); fd.append('image', new Blob([img], { type: 'image/jpeg' }), 'r.jpg'); fd.append('hint', JSON.stringify({ amount: 5, party, date: today }));
+      const x = await call('POST', '/receipt', { token: tok, form: fd }); return (await call('POST', '/entries', { token: tok, json: { kind: 'reimbursement', clientId: cid, receiptId: x.body.receiptId, date: today, party, category: 'Other', paid_with: 'Personal cash', amount: 5 } })).body; };
+    const a = await mk(vaks, 'arc-1', 'Archive Shop'), c = await mk(mere, 'arc-2', 'Cafe Gone Shop'), photo = (e) => fs.existsSync(path.join(dir, 'receipts', e.receiptId + '.jpg'));
+    assert.equal((await call('DELETE', `/entries/${a.id}`, { token: vaks })).status, 200); assert.equal((await call('DELETE', `/entries/${c.id}`, { token: mere })).status, 200);
+    assert.ok(photo(a), 'photo kept'); assert.ok(!photo(c), 'the cafe deletes as before'); assert.ok(!(await call('GET', '/entries', { token: vaks })).body.some(e => e.id === a.id));
+    await call('POST', '/chat/team', { token: vaks, json: { text: 'Put me back' } }); const msg = (await call('GET', '/chat/team', { token: ceo })).body.find(x => x.text === '[English] Put me back'); await call('DELETE', `/chat/team/${msg.id}`, { token: ceo });
+    await call('POST', '/notes', { token: vaks, json: { text: 'Buy more rope' } }); const td = (await call('GET', '/todos', { token: vaks })).body.items[0]; await call('DELETE', `/todos/${td.id}`, { token: vaks });
+    const list = (await call('GET', '/archive', { token: ceo })).body; assert.deepEqual([...new Set(list.map(x => x.kind))].sort(), ['message', 'note', 'receipt']); assert.ok(!list.some(x => /Cafe/.test(x.label)));
+    for (const tok of [vaks, koto, mere, book]) assert.equal((await call('GET', '/archive', { token: tok })).status, 403);
+    for (const x of list) assert.equal((await call('POST', `/archive/${x.id}/restore`, { token: ceo })).status, 200);
+    assert.ok((await call('GET', '/entries', { token: vaks })).body.some(e => e.id === a.id && e.party === 'Archive Shop')); assert.ok((await call('GET', '/chat/team', { token: vaks })).body.some(x => x.text === 'Put me back') && (await call('GET', '/chat/team', { token: ceo })).body.some(x => x.text === '[English] Put me back')); assert.ok((await call('GET', '/todos', { token: vaks })).body.items.some(x => x.id === td.id));
+    assert.equal((await call('GET', '/archive', { token: ceo })).body.length, 0);
+  });
+  await t('V0.22.3: Matanataki in English only until languages are turned on: heard, read and saved in English, nothing translated; the cafe as before', async () => {
+    const was = (await call('GET', '/me', { token: vaks })).body; assert.equal(was.user.lang, 'fj'); assert.equal(was.englishOnly, false);
+    srv.kill(); await sleep(700); const { MATANATAKI_LANGUAGES, ...env2 } = env; srv = spawn('node', ['server.js'], { env: env2, stdio: 'ignore' });
+    for (let i = 0; i < 40; i++) { try { await fetch(B + '/health'); break; } catch { await sleep(200); } }
+    const me = (await call('GET', '/me', { token: vaks })).body; assert.equal(me.englishOnly, true); assert.equal(me.user.lang, 'en'); assert.equal((await call('GET', '/me', { token: koto })).body.englishOnly, false);
+    const say = async (tok, words) => { const fd = new FormData(); fd.append('audio', new Blob([Buffer.alloc(2000, 1)], { type: 'audio/webm' }), 'c.webm'); fd.append('lang', 'fj'); fd.append('mockTranscript', words); return (await call('POST', '/chat/team', { token: tok, form: fd })).body; };
+    const m = await say(vaks, 'The van is here'), got = (await call('GET', '/chat/team', { token: ceo })).body.find(x => x.id === m.id); assert.equal(got.text, 'The van is here'); assert.ok(!got.original);
+    const typed = (await call('POST', '/chat/team', { token: ceo, json: { text: 'Meeting at four' } })).body; assert.equal((await call('GET', '/chat/team', { token: vaks })).body.find(x => x.id === typed.id).text, 'Meeting at four');
+    const { DatabaseSync } = await import('node:sqlite'), raw = new DatabaseSync(path.join(dir, 'mpl.sqlite')); assert.equal(raw.prepare('SELECT lang FROM voice_notes WHERE id=?').get(m.voiceId).lang, 'en', 'the recogniser is told English');
+    assert.equal(raw.prepare('SELECT lang FROM voice_notes WHERE id=?').get((await say(koto, 'Bula')).voiceId).lang, 'fj', 'the cafe keeps its languages');
+    assert.equal((await call('POST', '/me/prefs', { token: vaks, json: { textSize: 'l' } })).status, 200); assert.equal(raw.prepare('SELECT lang FROM users WHERE id=?').get(me.user.id).lang, 'fj', 'her own language is kept for later'); raw.close();
+  });
   console.log(`\n${ok} API tests passed`);
 } catch (e) { console.error('\nFAILED:', e.message, process.env.DEBUG_STACK ? e.stack : ''); process.exitCode = 1; }
-finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); }
+finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(dir + '-backups', { recursive: true, force: true }); }

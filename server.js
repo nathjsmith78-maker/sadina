@@ -99,6 +99,8 @@ db.run("UPDATE users SET org=? WHERE workspace_id=? AND org=''", ORG0, WS0);
 db.run("UPDATE chat_messages SET org=(SELECT org FROM users WHERE users.id=chat_messages.from_id) WHERE to_id IS NULL AND org=''");
 db.run('UPDATE vat_lines SET workspace_id=? WHERE workspace_id=?', `${WS0}|${ORG0}`, WS0);
 db.run('UPDATE vat_imports SET workspace_id=? WHERE workspace_id=?', `${WS0}|${ORG0}`, WS0);
+// V0.22.1, once: the shared Rocks list belongs to the main organisation. When that is Matanataki, the list becomes Matanataki's own.
+if (isMat(ORG0) && !db.get('SELECT 1 FROM rocks WHERE workspace_id=?', `${WS0}|matanataki`)) { db.run('UPDATE rocks SET workspace_id=? WHERE workspace_id=?', `${WS0}|matanataki`, WS0); db.run("INSERT OR IGNORE INTO rocks(workspace_id,data) VALUES(?,'[]')", `${WS0}|matanataki`); }
 { const S0 = db.getSettings(WS0); if (!S0.calendarCategories.includes('To-do')) db.setSettings(WS0, { ...S0, calendarCategories: [...S0.calendarCategories, 'To-do'] }); }
 // V0.13 upgrade (review note 9): the role "CEO" is now called "C-suite". Same permissions; people who had it keep it under the new name.
 if (!db.get("SELECT 1 FROM roles WHERE workspace_id=? AND name='C-suite'", WS0)) db.run("UPDATE roles SET name='C-suite' WHERE workspace_id=? AND name='CEO'", WS0);
@@ -158,11 +160,14 @@ function clean(kind, a, today) {
 
 function reverify(ws, entry) {
   if (!MONEY.has(entry.kind)) return;
+  const mat = isMat(orgOf(entry.ownerId));   // V0.22.1: Matanataki keeps no VAT on a record, and its receipts are never compared with another organisation's
+  if (mat) { entry.vat_charged = null; entry.vat_amount = null; }
   const rc = entry.receiptId && db.getReceipt(ws, entry.receiptId);
   if (!rc) { entry.verification = noReceiptChecks(); return; }
   const S = db.getSettings(ws);
-  const others = db.listEntries(ws).filter(e => e.receiptId && e.id !== entry.id).map(e => ({ ...e, receipt: db.getReceipt(ws, e.receiptId) }));
-  entry.verification = verifyReceipt({ entry, extracted: rc.extracted, file: rc, others, settings: { vatRate: S.vatRate, maxAgeDays: S.maxAgeDays, today: todayStr() } });
+  const side = new Map(db.all('SELECT id, org FROM users WHERE workspace_id=?', ws).map(u => [u.id, isMat(u.org)]));
+  const others = db.listEntries(ws).filter(e => e.receiptId && e.id !== entry.id && !!side.get(e.ownerId) === mat).map(e => ({ ...e, receipt: db.getReceipt(ws, e.receiptId) }));
+  entry.verification = verifyReceipt({ entry, extracted: rc.extracted, file: rc, others, settings: { vatRate: S.vatRate, maxAgeDays: S.maxAgeDays, today: todayStr(), noVat: mat } });
 }
 function refreshFlags(ws, entry) {
   const settings = db.getSettings(ws);
@@ -175,15 +180,46 @@ const userName = (id) => db.get('SELECT name FROM users WHERE id=?', id)?.name |
 // V0.21.8: Chat too. Nobody sees or reaches anyone in another organisation: not in Chat, groups, contacts or spoken names. The one
 // exception is the admin, who runs the pilot: everyone can see and message the admin, and the admin sees everyone.
 const isAdmin = (u) => u.role === 'admin';
+// V0.22.1: Matanataki launch. These changes are for Matanataki only; every other organisation works as before. Nothing is shared between
+// Matanataki and anyone else: speech names, Rocks, custom roles, duplicate checks, settings. "Matanataki" and "Matanataki Pte Ltd" both count.
+function isMat(org) { return /matanataki/i.test(org || ''); }
+// V0.22.3: Matanataki starts in English only, because there is no speech model yet that knows Fijian and that a business may use.
+// MATANATAKI_LANGUAGES=1 in .env (or Railway's Variables) turns the 0.22.2 languages back on. Everyone's saved language is kept.
+function englishOnly(org) { return isMat(org) && process.env.MATANATAKI_LANGUAGES !== '1'; }
+const matPeople = (ws) => db.all('SELECT * FROM users WHERE workspace_id=?', ws).filter(u => isMat(u.org));
+// The settings hold a part per organisation. A person gets their own side's parts only (the admin gets them all).
+function settingsFor(req) {
+  const S = { ...db.getSettings(req.ws) }; if (isAdmin(req.user)) return S;
+  const mat = isMat(req.user.org);
+  for (const k of ['vatByOrg', 'workTypesByOrg', 'sheets', 'dailyByOrg']) if (S[k]) S[k] = Object.fromEntries(Object.entries(S[k]).filter(([org]) => isMat(org) === mat));
+  if (isMat(ORG0) !== mat) { delete S.vatFiled; delete S.organisation; }
+  if (!mat) delete S.matanatakiStartedAt;
+  return S;
+}
 const orgOf = (id) => db.get('SELECT org FROM users WHERE id=?', id)?.org || '';
 const sees = (viewer, other) => !!other && (isAdmin(viewer) || other.role === 'admin' || (other.org || '') === (viewer.org || ''));
-const seenPeople = (req, cols = 'id,name,first_name,last_name') => db.all(`SELECT ${cols},role AS role_,org AS org_ FROM users WHERE workspace_id=? AND active=1`, req.ws)
-  .filter(u => sees(req.user, { role: u.role_, org: u.org_ })).map(({ role_, org_, ...u }) => u);
+const seenPeople = (req, cols = 'id,name,first_name,last_name') =>  db.all(`SELECT ${cols},role AS role_,org AS org_ FROM users WHERE workspace_id=? AND active=1`, req.ws)
+  .filter(u => sees(req.user, { role: u.role_, org: u.org_ }) && (!matAdmin(req.user) || isMat(u.org_))).map(({ role_, org_, ...u }) => u);
 // V0.21.8: managers and C-suite run their own organisation the way the admin runs SaDina: switching people off, the assistant,
 // the audit log and the speech training set, for their own organisation only. Bookkeepers stay as they were.
 const orgBoss = (u) => isAdmin(u) || (['manager', 'ceo'].includes(u.role) && !!(u.org || ''));
 const inScope = (req, ownerId) => ownerId === req.user.id || (can.seeAll(req.user) && (isAdmin(req.user) || orgOf(ownerId) === (req.user.org || '')));
-const scopeIds = (req) => new Set(db.all('SELECT id, org FROM users WHERE workspace_id=?', req.ws).filter(u => isAdmin(req.user) || u.org === (req.user.org || '')).map(u => u.id));
+// V0.22.1: an admin who belongs to Matanataki sees Matanataki only in every list (Home, Receipts, hours, Chat, downloads). The other
+// organisations are reached on purpose: Settings > Users, and the organisation picker on the Daily report.
+const matAdmin = (u) => isAdmin(u) && isMat(u.org);
+const scopeIds = (req, wide) => new Set(db.all('SELECT id, org FROM users WHERE workspace_id=?', req.ws).filter(u => isAdmin(req.user) ? wide || !matAdmin(req.user) || isMat(u.org) : u.org === (req.user.org || '')).map(u => u.id));
+// ---- the archive: after Matanataki has started from zero, nothing of Matanataki's is deleted for good
+const archives = (ws, org) => isMat(org) && !!db.getSettings(ws).matanatakiStartedAt;
+const ARCHIVE_TABLES = new Set(['chat_translations', 'entries', 'chat_messages', 'chat_groups', 'chat_members', 'todos', 'daily_logs']);
+function keepCopy(ws, org, kind, label, rows, by) {   // rows: [[table, row], ...]
+  db.run('INSERT INTO archive(id,workspace_id,org,kind,label,rows,by_name,at) VALUES(?,?,?,?,?,?,?,?)', crypto.randomUUID(), ws, org, kind, String(label).slice(0, 160), JSON.stringify(rows), by, new Date().toISOString());
+}
+// Takes a record off the lists: archived for Matanataki, deleted for everyone else. True when it was archived.
+function dropEntry(ws, e, by) {
+  const org = orgOf(e.ownerId), keep = archives(ws, org);
+  if (keep) keepCopy(ws, org, e.kind === 'event' ? 'shift' : 'receipt', `${userName(e.ownerId)}: ${e.kind === 'event' ? [e.date, [e.start, e.end].filter(Boolean).join('–'), e.title || e.category] .filter(Boolean).join(' ') : [e.party || e.description, sayMoney(e.amount, curOf(e)), e.date].filter(Boolean).join(', ')}`, [['entries', db.get('SELECT * FROM entries WHERE id=?', e.id)]], by);
+  db.deleteEntry(ws, e.id); return keep;
+}
 const reviewers = (ws, org) => db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager') AND org=?", ws, org || '');
 const decorate = (e) => ({ ...e, ownerName: userName(e.ownerId) });
 // V0.21.2: managers and C-suite delete any receipt of anyone in their own organisation (their own too), approved or paid as well.
@@ -216,8 +252,13 @@ const monthLocked = (ws, ownerId, date) => {
 const MONTH_SHUT = (date) => `${new Date(String(date).slice(0, 7) + '-15T12:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' })} is signed off. Ask C-suite or the admin to reopen it first.`;
 const notLocked = (ws, ownerId, ...dates) => { for (const d of dates) if (monthLocked(ws, ownerId, d)) throw bad(409, MONTH_SHUT(d), { locked: String(d).slice(0, 7) }); };
 // V0.12: everyone's names (and the organisations) help the speech recogniser spell them right.
-const sttNames = (ws) => [...new Set([...db.all('SELECT name, org FROM users WHERE workspace_id=? AND active=1', ws).flatMap(u => [u.name, u.org]), 'SaDina', 'Matanataki', 'Naivuatolu'].filter(Boolean))];
+// V0.22.1: Matanataki's names go only with Matanataki's recordings, and nobody else's names do.
+const sttNames = (req) => { const all = isAdmin(req.user) && !matAdmin(req.user), mat = isMat(req.user.org);
+  return [...new Set([...db.all('SELECT name, org, role FROM users WHERE workspace_id=? AND active=1', req.ws).flatMap(u => all || isMat(u.org) === mat ? [u.name, u.org] : u.role === 'admin' ? [u.name] : []), 'SaDina', ...(all || mat ? ['Matanataki'] : []), ...(all || !mat ? ['Naivuatolu'] : [])].filter(Boolean))]; };
 const rolesOf = (ws) => db.all('SELECT name, base FROM roles WHERE workspace_id=? ORDER BY rowid', ws);
+// V0.22.1: a role somebody added is not shown across the Matanataki line, and cannot be changed from the other side of it
+const roleAcross = (req, name) => { if (isAdmin(req.user)) return { mine: true, theirs: false }; const mat = isMat(req.user.org), us = db.all("SELECT org FROM users WHERE workspace_id=? AND role<>'admin' AND lower(role_label)=lower(?)", req.ws, name); return { mine: us.some(u => isMat(u.org) === mat), theirs: us.some(u => isMat(u.org) !== mat) }; };
+const rolesFor = (req) => rolesOf(req.ws).filter(r => { if (DEFAULT_ROLES.some(([n]) => n.toLowerCase() === r.name.toLowerCase())) return true; const x = roleAcross(req, r.name); return x.mine || !x.theirs; });
 // V0.14: each organisation's logo, put at the top of its spreadsheets and PDFs. Kept as a JPEG on white (PDF needs that), at most 600 x 200.
 const logoKey = (org) => crypto.createHash('sha1').update(String(org || '')).digest('hex').slice(0, 16);
 function logoFor(org) {
@@ -317,21 +358,21 @@ app.get('/api/me', (req, res) => {
   const unread = db.get('SELECT COUNT(*) n FROM notifications WHERE user_id=? AND read_at IS NULL', req.user.id).n;
   const openTodos = db.get("SELECT COUNT(*) n FROM todos WHERE user_id=? AND status='open'", req.user.id).n, rv = req.user.notes_reviewed_at || '';
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
-  res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: db.getSettings(req.ws), providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
-    roleNames: rolesOf(req.ws), orgs: isAdmin(req.user) ? [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort() : [req.user.org].filter(Boolean),   // V0.21.8: only the admin sees the other organisations' names
+  res.json({ user: auth.publicUser(req.user), fileKey: auth.fileKey(req.token), backup: isAdmin(req.user) ? backupState() : undefined, settings: settingsFor(req), noVat: isMat(req.user.org), englishOnly: englishOnly(req.user.org), started: isMat(req.user.org) || isAdmin(req.user) ? db.getSettings(req.ws).matanatakiStartedAt || null : null, providers: describeProviders(), today: todayStr(), auditIntact: db.auditIntactQuick(req.ws), unread, langs: LANGS, roles: ROLES, profiles: PROFILES,
+    roleNames: rolesFor(req), orgs: isAdmin(req.user) ? [...new Set(db.all('SELECT org FROM users WHERE workspace_id=?', req.ws).map(u => u.org).filter(Boolean))].sort() : [req.user.org].filter(Boolean),   // V0.21.8: only the admin sees the other organisations' names
     fpic: fpicFor(req),
     notes: { open: openTodos, reviewDue: openTodos >= 15 || (openTodos >= 3 && rv < weekAgo && !!db.get("SELECT 1 FROM todos WHERE user_id=? AND status='open' AND created_at<?", req.user.id, weekAgo)) },
     version: VERSION, released: releaseOf(VERSION)?.date || null, level: levelOf(req.user), dailyType: dailyType(req.ws, req.user.org || ''), logo: logoFor(req.user.org) ? { v: logoFor(req.user.org).v } : null,
     perms: { editPeople: can.editPeople(req.user), overrideClock: can.overrideClock(req.user), personExport: can.personExport(req.user), admin: can.adminOnly(req.user), orgAdmin: orgBoss(req.user), markPaid: can.markPaid(req.user), signOff: can.signOff(req.user) } });
 });
 app.put('/api/settings', auth.require('manageUsers'), (req, res) => {
-  const s = { ...db.getSettings(req.ws), ...req.body }; db.setSettings(req.ws, s); db.audit(req.ws, 'settings', 'settings', Object.keys(req.body), req.user.name); res.json(s);
+  const { matanatakiStartedAt, ...body } = req.body || {}, s = { ...db.getSettings(req.ws), ...body }; db.setSettings(req.ws, s); db.audit(req.ws, 'settings', 'settings', Object.keys(req.body), req.user.name); res.json(s);
 });
 
 // ---- users
 // V1.1: each person picks how they use SaDina (voice only, text only, or voice and text) and their usual language.
 app.post('/api/me/prefs', wrap(async (req, res) => {
-  const profile = req.body.profile ?? req.user.profile, lang = req.body.lang ?? req.user.lang;
+  const profile = req.body.profile ?? req.user.profile, lang = req.user.savedLang ?? req.body.lang ?? req.user.lang;   // V0.22.3: English only leaves the saved language alone
   if (!PROFILES.includes(profile) || !LANGS[lang]) throw bad(400, 'Bad value');
   // V0.21.7: SaDina's voice and the text size go with the person (every phone they sign in on), not just this phone
   const voice = req.body.voice ?? req.user.voice ?? '', textSize = req.body.textSize ?? req.user.text_size ?? '';
@@ -389,8 +430,8 @@ app.get('/api/users/:id/photo', (req, res) => {
 });
 // V0.21.7: SaDina's six voices (public/voices.js) and the three text sizes
 const VOICE_KEYS = ['us_f', 'uk_f', 'us_m', 'uk_m', 'hi_f', 'hi_m'], VOICE_NAMES = { us_f: 'April', uk_f: 'Joanna', us_m: 'James', uk_m: 'David', hi_f: 'Priya', hi_m: 'Ravi' }, TEXT_SIZES = ['s', 'm', 'l'];
-app.get('/api/users', auth.require('review'), (req, res) => { const ids = scopeIds(req);
-  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV,voice,fpic_status,fpic_version,fpic_at AS fpicAt FROM users WHERE workspace_id=? ORDER BY org,first_name,last_name', req.ws)
+app.get('/api/users', auth.require('review'), (req, res) => { const ids = scopeIds(req, true);
+  res.json(db.all('SELECT id,name,first_name AS firstName,last_name AS lastName,email,phone,role,role_label,profile,lang,title,active,autonomy,org,speech_consent AS speechConsent,(pin_hash IS NOT NULL) AS hasPin,photo AS photoV,voice,fpic_status,fpic_version,fpic_at AS fpicAt FROM users WHERE workspace_id=? AND removed_at=\'\' ORDER BY org,first_name,last_name', req.ws)
     .filter(u => ids.has(u.id)).map(({ role_label, fpic_status, fpic_version, ...u }) => ({ ...u, roleLabel: roleLabelOf({ ...u, role_label }), fpic: fpicStatusOf({ ...u, fpic_status, fpic_version }) }))); });   // V0.21.8: fpic = agreed, declined, waiting (or admin)
 // V0.12: a role name picks the permission level it works like (Associate works like Worker, and so on).
 function roleFrom(ws, body, cur) {
@@ -455,6 +496,7 @@ app.post('/api/users/:id/invite', auth.require('editPeople'), wrap(async (req, r
 app.patch('/api/users/:id', auth.require('editPeople'), wrap(async (req, res) => {
   const u = db.get('SELECT * FROM users WHERE id=? AND workspace_id=?', req.params.id, req.ws);
   if (!u || !inScope(req, u.id)) throw bad(404, 'No such user');
+  if (u.removed_at) throw bad(404, 'No such user');   // V0.22.1
   // V0.14: managers edit users too. The admin alone edits admins, makes someone an admin, switches a user off and sets the assistant.
   if (!isAdmin(req.user)) {
     if (u.role === 'admin') throw bad(403, 'Only the admin can change an admin.');
@@ -495,12 +537,98 @@ app.patch('/api/users/:id', auth.require('editPeople'), wrap(async (req, res) =>
   db.audit(req.ws, 'user-update', u.id, { ...logged, ...(pin || password ? { password: 'reset' } : {}), ...(next.name !== u.name ? { renamedFrom: u.name } : {}) }, req.user.name); res.json({ ok: true });
 }));
 
+// ================= V0.22.1: Matanataki launch (4 January 2027) =================
+// Remove a person: they cannot sign in and are off every list. The hours they worked stay in past timesheets and reports, under their name.
+app.post('/api/users/:id/remove', auth.require('adminOnly'), wrap(async (req, res) => {
+  const u = db.get("SELECT * FROM users WHERE id=? AND workspace_id=? AND removed_at=''", req.params.id, req.ws);
+  if (!u || !isMat(u.org)) throw bad(404, 'No such person in Matanataki.');
+  if (isAdmin(u)) throw bad(409, 'An admin cannot be removed. Change their role first.');
+  const now = new Date().toISOString();
+  auth.endSessions(u.id, null);
+  db.run("UPDATE users SET active=0, autonomy=0, removed_at=?, email='', phone='', photo='', pin_hash=NULL, pin_salt=NULL WHERE id=?", now, u.id);
+  for (const tb of ['invites', 'push_subs', 'chat_members', 'memories', 'notifications']) db.run(`DELETE FROM ${tb} WHERE user_id=?`, u.id);
+  db.run("UPDATE time_requests SET status='declined', decided_by=?, decided_at=? WHERE user_id=? AND status='open'", req.user.name, now, u.id);
+  fs.rmSync(path.join(PHOTOS, `${path.basename(u.id)}.jpg`), { force: true });
+  db.audit(req.ws, 'user-remove', u.id, { name: u.name, org: u.org }, req.user.name); res.json({ ok: true });
+}));
+// Start from zero, for Matanataki only: receipts, chats, groups, notes, schedules, hours, daily reports, sign-offs and Rocks. Kept: people and
+// their sign-ins, setup (logo, report type, roles), reported problems, sign-in records and the audit log.
+// A chat with someone in another organisation is that organisation's too, so it stays.
+function launchList(ws) {
+  const people = matPeople(ws), ids = new Set(people.map(u => u.id)), admins = new Set(db.all("SELECT id FROM users WHERE workspace_id=? AND role='admin'", ws).map(u => u.id));
+  const every = db.listEntries(ws).filter(e => ids.has(e.ownerId)), entries = every.filter(e => KIND_NAME[e.kind]), events = every.filter(e => !KIND_NAME[e.kind]);
+  const memo = new Map(), groupMat = (g) => { if (!memo.has(g)) { const o = [...groupOrgs(g)], by = db.get('SELECT created_by FROM chat_groups WHERE id=?', g)?.created_by; memo.set(g, o.length ? o.every(isMat) : ids.has(by)); } return memo.get(g); };
+  const chats = db.all('SELECT id, from_id, to_id, group_id, org, voice_id, media_id FROM chat_messages WHERE workspace_id=?', ws).filter(m => m.group_id ? groupMat(m.group_id) : !m.to_id ? isMat(m.org)
+    : (ids.has(m.from_id) || ids.has(m.to_id)) && [m.from_id, m.to_id].every(x => ids.has(x) || admins.has(x)));
+  const notes = db.all('SELECT id, user_id, voice_id FROM notes WHERE workspace_id=?', ws).filter(n => ids.has(n.user_id)), todos = db.all('SELECT id, user_id, media_id FROM todos WHERE workspace_id=?', ws).filter(n => ids.has(n.user_id));
+  const own = (table) => db.all(`SELECT id, user_id FROM ${table} WHERE workspace_id=?`, ws).filter(r => ids.has(r.user_id));
+  const org = (table) => db.all(`SELECT id, org FROM ${table} WHERE workspace_id=?`, ws).filter(r => isMat(r.org));
+  return { people, ids, admins, entries, events, chats, notes, todos, groups: db.all('SELECT id FROM chat_groups WHERE workspace_id=?', ws).filter(g => groupMat(g.id)),
+    clock: own('clock_events'), clockNotes: own('clock_notes'), asks: own('time_requests'), logs: org('daily_logs'), signoffs: org('signoffs') };
+}
+const launchCounts = (L) => ({ receipts: L.entries.length, chats: L.chats.length, groups: L.groups.length, notes: L.notes.length, todos: L.todos.length, events: L.events.length, clock: L.clock.length, reports: L.logs.length });
+app.get('/api/launch', auth.require('adminOnly'), (req, res) => { const L = launchList(req.ws);
+  res.json({ doneAt: db.getSettings(req.ws).matanatakiStartedAt || null, orgs: [...new Set(L.people.map(u => u.org))].sort(), ...launchCounts(L) }); });
+app.post('/api/launch/clear', auth.require('adminOnly'), wrap(async (req, res) => {
+  if (String(req.body.confirm || '').trim().toLowerCase() !== 'matanataki') throw bad(400, 'Type Matanataki to confirm.');
+  if (db.getSettings(req.ws).matanatakiStartedAt) throw bad(409, 'Matanataki has already started from zero. It can only be done once.');
+  // A backup first. No backup, no clearing. Then a second copy next to the live data (on Railway: on the volume), because the backup
+  // folder there can be lost at the next deploy. The cleared photos and recordings are moved into it, not destroyed.
+  const b = runBackup(DATA, db.raw); if (b.error) throw bad(500, `Nothing was cleared, because the backup did not work: ${b.error}`);
+  const keepDir = path.join(DATA, `before-matanataki-launch-${new Date().toISOString().replace(/[:.]/g, '-')}`), keep = path.join(keepDir, 'mpl.sqlite'); fs.mkdirSync(keepDir, { recursive: true });
+  db.raw.exec(`VACUUM INTO '${keep.replace(/'/g, "''")}'`);
+  const ws = req.ws, L = launchList(ws), files = [], del = (table, list) => { for (const x of list) db.run(`DELETE FROM ${table} WHERE id=?`, x.id); };
+  db.raw.exec('BEGIN');
+  try {
+    for (const e of L.entries) db.audit(ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date, clear: true }, req.user.name);
+    del('entries', L.events); del('clock_events', L.clock); del('clock_notes', L.clockNotes); del('time_requests', L.asks); del('daily_logs', L.logs); del('signoffs', L.signoffs);
+    for (const g of L.groups) { db.run('DELETE FROM chat_members WHERE group_id=?', g.id); for (const tb of ['chat_reads', 'chat_prefs']) db.run(`DELETE FROM ${tb} WHERE thread=?`, 'g:' + g.id); } del('chat_groups', L.groups);
+    putRocks(rockKey(ws, 'Matanataki'), []);
+    for (const o of new Set(L.people.map(u => u.org))) for (const tb of ['vat_lines', 'vat_imports']) db.run(`DELETE FROM ${tb} WHERE workspace_id=?`, `${ws}|${o}`);
+    del('entries', L.entries); for (const m of L.chats) db.run('DELETE FROM chat_translations WHERE message_id=?', m.id); del('chat_messages', L.chats); del('notes', L.notes); del('todos', L.todos);
+    for (const id of L.ids) { db.run('DELETE FROM agent_sessions WHERE user_id=?', id); db.run('DELETE FROM memories WHERE user_id=?', id); if (!L.admins.has(id)) db.run('DELETE FROM notifications WHERE user_id=?', id); }
+    // photos and recordings go too, unless something that stays still uses them
+    const still = new Set(db.all('SELECT receipt_id FROM entries WHERE receipt_id IS NOT NULL').map(r => r.receipt_id)), shots = fs.readdirSync(RECEIPTS);
+    for (const r of db.all('SELECT id, owner_id FROM receipts WHERE workspace_id=?', ws)) if (L.ids.has(r.owner_id) && !still.has(r.id)) { db.run('DELETE FROM receipts WHERE id=?', r.id); for (const f of shots) if (f === r.id + '.jpg' || f.startsWith(r.id + '-')) files.push(path.join(RECEIPTS, f)); }
+    for (const id of new Set([...L.chats.map(m => m.voice_id), ...db.all('SELECT id, owner_id FROM voice_notes WHERE workspace_id=?', ws).filter(v => L.ids.has(v.owner_id)).map(v => v.id)].filter(Boolean))) {
+      if (['entries', 'clock_notes', 'chat_messages', 'notes', 'time_requests'].some(tb => db.get(`SELECT 1 FROM ${tb} WHERE voice_id=?`, id))) continue;
+      const v = db.get('SELECT file FROM voice_notes WHERE id=?', id); if (!v) continue; db.run('DELETE FROM voice_notes WHERE id=?', id); files.push(path.join(VOICE, path.basename(v.file))); }
+    for (const id of new Set([...L.chats, ...L.todos].map(m => m.media_id).filter(Boolean))) {
+      if (['chat_messages', 'todos'].some(tb => db.get(`SELECT 1 FROM ${tb} WHERE media_id=?`, id))) continue;
+      const v = db.get('SELECT file FROM media WHERE id=?', id); if (!v) continue; db.run('DELETE FROM media WHERE id=?', id); files.push(path.join(MEDIA, path.basename(v.file))); }
+    db.setSettings(ws, { ...db.getSettings(ws), matanatakiStartedAt: new Date().toISOString() });   // once only: from now on nobody can wipe Matanataki
+    db.audit(ws, 'launch-clear', 'matanataki', { ...launchCounts(L), backup: path.basename(keepDir) }, req.user.name);
+    db.raw.exec('COMMIT');
+  } catch (e) { db.raw.exec('ROLLBACK'); throw e; }
+  for (const f of files) try { const to = path.join(keepDir, path.basename(path.dirname(f))); fs.mkdirSync(to, { recursive: true }); fs.renameSync(f, path.join(to, path.basename(f))); } catch (e) { if (e.code !== 'ENOENT') console.error('launch clear:', e.message); }
+  res.json({ ok: true, ...launchCounts(L), backup: keep });
+}));
+
+// The archive: the admin, and Matanataki's managers and C-suite, see what was taken off and put it back. Chat items are for the admin only.
+const seesArchive = (u) => isMat(u.org) && orgBoss(u);
+app.get('/api/archive', wrap(async (req, res) => {
+  if (!seesArchive(req.user)) throw bad(403, 'Not allowed for your role');
+  res.json(db.all('SELECT id,org,kind,label,by_name AS by,at FROM archive WHERE workspace_id=? AND restored_at IS NULL ORDER BY at DESC', req.ws).filter(a => isAdmin(req.user) || (a.org === req.user.org && !['message', 'group'].includes(a.kind))).slice(0, 300));
+}));
+app.post('/api/archive/:id/restore', wrap(async (req, res) => {
+  const a = db.get('SELECT * FROM archive WHERE workspace_id=? AND id=? AND restored_at IS NULL', req.ws, req.params.id);
+  if (!seesArchive(req.user) || !a || !(isAdmin(req.user) || (a.org === req.user.org && !['message', 'group'].includes(a.kind)))) throw bad(404, 'Not found');
+  const rows = JSON.parse(a.rows).filter(([tb, r]) => ARCHIVE_TABLES.has(tb) && r);
+  for (const [tb, r] of rows) if (tb === 'entries' && r.kind !== 'event') notLocked(req.ws, r.owner_id, r.date);
+  db.raw.exec('BEGIN');
+  try {
+    for (const [tb, r] of rows) { const cols = Object.keys(r); db.run(`INSERT OR REPLACE INTO ${tb}(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`, ...Object.values(r)); }
+    db.run('UPDATE archive SET restored_at=? WHERE id=?', new Date().toISOString(), a.id); db.audit(req.ws, 'archive-restore', a.id, { kind: a.kind, label: a.label }, req.user.name); db.raw.exec('COMMIT');
+  } catch (e) { db.raw.exec('ROLLBACK'); throw e; }
+  res.json({ ok: true });
+}));
+
 // ================= capture =================
-const langOf = (req) => (LANGS[req.body.lang] ? req.body.lang : req.user.lang);
+const langOf = (req) => (englishOnly(req.user.org) ? 'en' : LANGS[req.body.lang] ? req.body.lang : req.user.lang);
 async function interpret(req, text, lang, extra) {
   const today = todayStr(), S = db.getSettings(req.ws);
   const ctx = { today, weekday: new Date(today + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' }), employee: req.user.name, langName: LANGS[lang],
-    expenseCategories: S.expenseCategories, calendarCategories: S.calendarCategories, rocks: JSON.parse(db.get('SELECT data FROM rocks WHERE workspace_id=?', req.ws)?.data || '[]') };
+    expenseCategories: S.expenseCategories, calendarCategories: S.calendarCategories, rocks: getRocks(rockKey(req.ws, req.user.org)) };
   const out = await parseNote(extra ? `${text}\n(${String(extra).slice(0, 400)})` : text, ctx);
   const actions = out.actions.filter(a => ['event', 'petty_cash_in', 'petty_cash_out', 'reimbursement', 'rock_update'].includes(a.kind)).map(a => {
     const c = a.kind === 'rock_update' ? { kind: 'rock_update', rock: a.rock ?? '', status: a.status || null, notes: a.notes || '' } : clean(a.kind, a, today);
@@ -574,7 +702,7 @@ app.post('/api/capture/voice', upload.single('audio'), wrap(async (req, res) => 
   if (!req.file) throw bad(400, 'No audio');
   const lang = langOf(req), id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
   fs.writeFileSync(path.join(VOICE, file), req.file.buffer);           // the original recording is kept so a bookkeeper can check a flagged record
-  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) });
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) });
   db.putVoice({ id, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: t.text, createdAt: new Date().toISOString() });
   db.audit(req.ws, 'voice-note', id, { bytes: req.file.size, lang }, req.user.name);
   if (!t.text) return res.json({ voiceId: id, transcript: '', actions: [], questions: ['I could not hear anything. Please try again.'] });
@@ -586,7 +714,7 @@ app.post('/api/capture/voice', upload.single('audio'), wrap(async (req, res) => 
 app.post('/api/transcribe', upload.single('audio'), wrap(async (req, res) => {
   if (!req.file) throw bad(400, 'No audio');
   const lang = langOf(req), preview = req.body.preview === '1';
-  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, lang, req.body.mockTranscript, { names: sttNames(req.ws), quick: preview });
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, lang, req.body.mockTranscript, { names: sttNames(req), quick: preview });
   if (preview || !t.text) return res.json({ text: t.text || '' });
   const id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
   fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
@@ -597,7 +725,7 @@ app.post('/api/transcribe', upload.single('audio'), wrap(async (req, res) => {
 const REPLY_HINT = { en: 'Yes, it is correct. No, it is not correct.', fj: 'Io, sa dina. Io, e donu. Sega. Yes, it is correct. No.', hif: 'Haan, sahi hai. Nahi. Yes, it is correct. No.', rtm: 'Yes, it is correct. No.' };
 app.post('/api/voice/reply', upload.single('audio'), wrap(async (req, res) => {
   if (!req.file) throw bad(400, 'No audio');                              // short yes/no answers are not stored
-  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws), prompt: REPLY_HINT[langOf(req)] || REPLY_HINT.en });
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req), prompt: REPLY_HINT[langOf(req)] || REPLY_HINT.en });
   res.json({ transcript: t.text, intent: replyIntent(t.text), lang: langIntent(t.text) });
 }));
 // V0.13.2: the same words in the same voice are made once and kept for a while (SaDina says the same prompts again and again).
@@ -656,7 +784,7 @@ app.post('/api/capture/fill', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text;
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text;
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
     db.audit(req.ws, 'voice-note', voiceId, { bytes: req.file.size, lang, via: 'fill' }, req.user.name);
   }
@@ -708,7 +836,7 @@ function createEntry(ws, user, body) {
   if (receiptId && db.getReceipt(ws, receiptId)?.ownerId !== user.id) throw bad(400, 'Unknown receipt');   // V0.18 (review 7): your own receipt only
   if (MONEY.has(kind) || kind === 'petty_cash_in') notLocked(ws, user.id, clean(kind, rest, todayStr()).date);   // V0.18 (review 6)
   const entry = { id: crypto.randomUUID(), workspaceId: ws, ownerId: user.id, clientId: cid, ...clean(kind, rest, todayStr()), receiptId: receiptId || null, voiceId: voiceId || null,
-    state: 'submitted', approval: null, createdAt: new Date().toISOString(), language: LANGS[rest.language] ? rest.language : user.lang };
+    state: 'submitted', approval: null, createdAt: new Date().toISOString(), language: englishOnly(user.org) ? 'en' : LANGS[rest.language] ? rest.language : user.lang };
   reverify(ws, entry); refreshFlags(ws, entry);
   db.insertEntry(entry);
   db.audit(ws, 'entry-create', entry.id, { kind, amount: entry.amount ?? null, flags: entry.flags.map(f => f.id), via: body.via || 'form' }, user.name);
@@ -735,8 +863,8 @@ app.patch('/api/entries/:id', wrap(async (req, res) => {
 const canDelete = (req, e) => e.ownerId === req.user.id || canManageDelete(req.user, e.ownerId);   // V0.21.2: and managers / C-suite in their organisation
 // V0.20.6 (review 0.20.5): the admin deletes any record, approved or paid, and in a month that is shut, to clean up (old tests).
 // Everyone else: only their own, and only while it is waiting. The receipt photo goes with it, unless another record uses it.
-function purgeEntry(ws, e) {
-  db.deleteEntry(ws, e.id);
+function purgeEntry(ws, e, by) {
+  if (dropEntry(ws, e, by)) return true;   // V0.22.1: archived, photo and all
   if (e.receiptId && !db.listEntries(ws).some(x => x.receiptId === e.receiptId)) {
     for (const f of fs.readdirSync(RECEIPTS)) if (f === e.receiptId + '.jpg' || f.startsWith(e.receiptId + '-')) fs.rmSync(path.join(RECEIPTS, f), { force: true });
     db.run('DELETE FROM receipts WHERE workspace_id=? AND id=?', ws, e.receiptId);
@@ -748,7 +876,7 @@ app.delete('/api/entries/:id', wrap(async (req, res) => {
   const admin = isAdmin(req.user), boss = canManageDelete(req.user, e.ownerId);
   if (e.state !== 'submitted' && !boss) throw bad(409, 'Approved records can only be deleted by a manager, C-suite or the admin');
   if (e.kind !== 'event' && !admin) notLocked(req.ws, e.ownerId, e.date);   // V0.18 (review 6)
-  db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date }, req.user.name); purgeEntry(req.ws, e);
+  db.audit(req.ws, 'entry-delete', e.id, { owner: userName(e.ownerId), kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date }, req.user.name); purgeEntry(req.ws, e, req.user.name);
   if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} deleted your ${e.party ? e.party + ' ' : ''}record from ${e.date}.`, 'review');
   res.json({ ok: true });
 }));
@@ -759,11 +887,12 @@ app.post('/api/people/:id/clear-receipts', wrap(async (req, res) => {
   const u = db.get('SELECT * FROM users WHERE workspace_id=? AND id=?', req.ws, String(req.params.id)); if (!u) throw bad(404, 'No such person');
   // V0.21.2: the admin, or a manager / C-suite for anyone in their organisation (themselves too: "Clear all my receipts")
   if (!canManageDelete(req.user, u.id)) throw bad(403, 'Only a manager, C-suite or the admin can clear receipts.');
+  if (isMat(u.org) && db.getSettings(req.ws).matanatakiStartedAt) throw bad(403, 'Matanataki\'s receipts can no longer be cleared all at once.');   // V0.22.1: after the one start from zero
   const first = String(u.name).split(' ')[0].toLowerCase();
   if (String(req.body.confirm || '').trim().toLowerCase() !== first) throw bad(400, `Type ${String(u.name).split(' ')[0]} to confirm.`);
   const all = db.listEntries(req.ws).filter(e => e.ownerId === u.id && (MONEY.has(e.kind) || e.kind === 'petty_cash_in'));
   const list = isAdmin(req.user) ? all : all.filter(e => !monthLocked(req.ws, u.id, e.date)), skipped = all.length - list.length;   // V0.21.2: a closed month stays, except for the admin
-  for (const e of list) { db.audit(req.ws, 'entry-delete', e.id, { owner: u.name, kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date, clear: true }, req.user.name); purgeEntry(req.ws, e); }
+  for (const e of list) { db.audit(req.ws, 'entry-delete', e.id, { owner: u.name, kind: e.kind, amount: e.amount ?? null, party: e.party || '', state: e.state, date: e.date, clear: true }, req.user.name); purgeEntry(req.ws, e, req.user.name); }
   db.audit(req.ws, 'receipts-clear', u.id, { name: u.name, records: list.length }, req.user.name);
   if (list.length && u.id !== req.user.id) db.notify(u.id, `${req.user.name} cleared your old receipts (${list.length}).`, 'review');
   res.json({ ok: true, deleted: list.length, skipped });
@@ -883,7 +1012,7 @@ app.post('/api/entries/:id/correct', upload.single('audio'), wrap(async (req, re
   const lang = langOf(req); let text = String(req.body.text || '').trim();
   if (req.file) {
     const voiceId = crypto.randomUUID(), file = `${voiceId}.${audioExt(req.file.mimetype)}`; fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text || '';
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
   if (!text) return res.json({ transcript: '', changes: {} });
@@ -920,21 +1049,22 @@ app.post('/api/notifications/read', (req, res) => {
   res.json({ ok: true });
 });
 
-// ---- rocks
+// ---- rocks. V0.22.1: Matanataki has its own list, apart from everyone else's
+const rockKey = (ws, org) => (isMat(org) ? `${ws}|matanataki` : ws);
 const getRocks = (ws) => JSON.parse(db.get('SELECT data FROM rocks WHERE workspace_id=?', ws)?.data || '[]');
 const putRocks = (ws, r) => db.run('INSERT INTO rocks(workspace_id,data) VALUES(?,?) ON CONFLICT(workspace_id) DO UPDATE SET data=excluded.data', ws, JSON.stringify(r));
-app.get('/api/rocks', (req, res) => res.json(getRocks(req.ws)));
+app.get('/api/rocks', (req, res) => res.json(getRocks(rockKey(req.ws, req.user.org))));
 app.put('/api/rocks', wrap(async (req, res) => {
   if (!can.review(req.user)) throw bad(403, 'Only a manager or the admin can set Rocks.');
   const r = (req.body || []).slice(0, 7).map(k => ({ title: k.title || '', owner: k.owner || req.user.name, due: k.due || '', status: k.status || 'Not started', notes: k.notes || '' }));
-  putRocks(req.ws, r); db.audit(req.ws, 'rocks', 'rocks', { n: r.length }, req.user.name); res.json(r);
+  putRocks(rockKey(req.ws, req.user.org), r); db.audit(req.ws, 'rocks', 'rocks', { n: r.length }, req.user.name); res.json(r);
 }));
 app.post('/api/rocks/update', wrap(async (req, res) => {
-  const rocks = getRocks(req.ws), { rock, status, notes } = req.body;
+  const rocks = getRocks(rockKey(req.ws, req.user.org)), { rock, status, notes } = req.body;
   const i = Number.isInteger(+rock) && +rock > 0 ? +rock - 1 : rocks.findIndex(r => r.title.toLowerCase().includes(String(rock).toLowerCase()));
   if (i < 0 || !rocks[i]) throw bad(404, 'Rock not found');
   if (status) rocks[i].status = status; if (notes) rocks[i].notes = notes;
-  putRocks(req.ws, rocks); db.audit(req.ws, 'rock-update', String(i + 1), { status, notes }, req.user.name); res.json(rocks[i]);
+  putRocks(rockKey(req.ws, req.user.org), rocks); db.audit(req.ws, 'rock-update', String(i + 1), { status, notes }, req.user.name); res.json(rocks[i]);
 }));
 
 // ---- month-end sign-off (CEO)
@@ -945,12 +1075,12 @@ app.post('/api/signoff', auth.require('signOff'), wrap(async (req, res) => {
   const open = money.filter(e => e.state === 'submitted'), unreviewed = money.filter(e => e.needsReview && !e.reviewed);
   if ((open.length || unreviewed.length) && !req.body.force) throw bad(409, `${open.length} record(s) not yet approved and ${unreviewed.length} flagged record(s) not yet reviewed.`, { open: open.length, unreviewed: unreviewed.length });
   const already = monthLocked(req.ws, req.user.id, month + '-01');   // V0.18: once is enough (the admin may still sign off for everyone)
-  if (already && (!isAdmin(req.user) || ['', '*'].includes(already.org))) throw bad(409, 'This month is already signed off. Reopen it first to sign it off again.', { signedOff: true });
+  if (already && (!isAdmin(req.user) || matAdmin(req.user) || ['', '*'].includes(already.org))) throw bad(409, 'This month is already signed off. Reopen it first to sign it off again.', { signedOff: true });
   // V0.18 (review 5): one total per currency; "total" is the Fiji dollar total (all of it, when everything is in Fiji dollars)
   const totals = byCurrency(money), summary = { month, records: money.length, total: totals.FJD || 0, totals, totalText: sayTotals(totals), notApproved: open.length, forced: !!req.body.force };
   const at = new Date().toISOString(), id = crypto.randomUUID();
   const hash = crypto.createHash('sha256').update(JSON.stringify([id, month, req.user.id, at, summary, money.map(e => [e.id, e.amount, e.state])])).digest('hex');
-  db.run('INSERT INTO signoffs(id,workspace_id,month,by_user,at,summary,hash,org) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, month, req.user.name, at, JSON.stringify(summary), hash, isAdmin(req.user) ? '*' : (req.user.org || ''));
+  db.run('INSERT INTO signoffs(id,workspace_id,month,by_user,at,summary,hash,org) VALUES(?,?,?,?,?,?,?,?)', id, req.ws, month, req.user.name, at, JSON.stringify(summary), hash, isAdmin(req.user) && !matAdmin(req.user) ? '*' : (req.user.org || ''));   // V0.22.1: Matanataki's admin closes the month for Matanataki only
   db.audit(req.ws, 'signoff', id, summary, req.user.name); res.json({ id, at, summary, hash });
 }));
 // V0.18 (review 6): reopen a signed-off month, with a reason. It then needs signing off again.
@@ -958,7 +1088,7 @@ app.post('/api/signoff/reopen', auth.require('signOff'), wrap(async (req, res) =
   const month = String(req.body.month || ''), reason = String(req.body.reason || '').trim().slice(0, 300);
   if (!/^\d{4}-\d{2}$/.test(month)) throw bad(400, 'Month must look like 2026-11');
   if (!reason) throw bad(400, 'Say why the month is being reopened.');
-  const rows = db.all("SELECT * FROM signoffs WHERE workspace_id=? AND month=? AND reopened_at IS NULL", req.ws, month).filter(s => isAdmin(req.user) || s.org === (req.user.org || '') || (s.org === '' ));
+  const rows = db.all("SELECT * FROM signoffs WHERE workspace_id=? AND month=? AND reopened_at IS NULL", req.ws, month).filter(s => (isAdmin(req.user) && !(matAdmin(req.user) && !['', '*'].includes(s.org) && !isMat(s.org))) || s.org === (req.user.org || '') || (s.org === '' ));
   if (!rows.length) throw bad(404, 'That month is not signed off.');
   // V0.21.8: a sign-off from before 0.18 ('') also closes the month for every organisation, so only the admin reopens it too
   if (!isAdmin(req.user) && rows.some(s => s.org === '*' || s.org === '')) throw bad(403, 'This month is signed off for every organisation, so only the admin can reopen it.');
@@ -988,10 +1118,11 @@ app.get('/api/export', wrap(async (req, res) => {
   if (!owner || !inScope(req, owner.id)) throw bad(404, 'No such user');
   const S = db.getSettings(req.ws), entries = db.listEntries(req.ws, { ownerId }), receipts = {};
   for (const e of entries) if (e.receiptId) receipts[e.receiptId] = db.getReceipt(req.ws, e.receiptId);
+  if (isMat(owner.org)) for (const r of Object.values(receipts)) if (r?.extracted) { r.extracted.vat_charged = null; r.extracted.vat_amount = null; }   // V0.22.1: no VAT
   const tmp = path.join(DATA, `export-${Date.now()}`); fs.mkdirSync(tmp, { recursive: true });
   const payload = path.join(tmp, 'payload.json'), out = path.join(tmp, 'out.xlsx');
-  const org = db.get('SELECT name FROM workspaces WHERE id=?', req.ws).name;
-  fs.writeFileSync(payload, JSON.stringify({ settings: { ...S, employee: owner.name, title: owner.title, organisation: org }, entries, rocks: getRocks(req.ws), receipts }));
+  const org0 = db.get('SELECT name FROM workspaces WHERE id=?', req.ws).name, org = isMat(org0) && !isMat(owner.org) ? owner.org : org0;   // V0.22.1: never Matanataki's name on someone else's file
+  fs.writeFileSync(payload, JSON.stringify({ settings: { ...S, employee: owner.name, title: owner.title, organisation: org }, entries, rocks: getRocks(rockKey(req.ws, owner.org)), receipts }));
   const args = ['-I', path.join(__dirname, 'export', 'export_xlsx.py'), path.join(__dirname, 'template', 'MPL_template.xlsx'), payload, out];
   let lastErr = null;
   for (const py of [process.env.PYTHON, 'python3', 'python', 'py'].filter(Boolean)) {   // Windows calls it "python" or "py"
@@ -1038,7 +1169,7 @@ async function agentTurn(req, text, extra = {}) {
   const lang = langOf(req), today = todayStr(), S = db.getSettings(req.ws);
   const ctx = { user: req.user, sessionId: s.id, state: s.state };
   const out = await runAgent({ model, tools: agentTools, level, ctx, messages: s.messages, audit: (a, d) => db.audit(req.ws, a, s.id, d, req.user.name),
-    system: SYSTEM({ name: req.user.name.split(' ')[0], org: S.organisation || process.env.ORGANISATION || 'the company', langName: LANGS[lang], today, weekday: new Date(today + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' }) }) });
+    system: SYSTEM({ name: req.user.name.split(' ')[0], org: isMat(req.user.org) === isMat(S.organisation || process.env.ORGANISATION) ? S.organisation || process.env.ORGANISATION || 'the company' : req.user.org || 'the company', langName: LANGS[lang], today, weekday: new Date(today + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' }) }) });
   db.run('INSERT INTO agent_usage(user_id,day,turns,steps) VALUES(?,?,1,?) ON CONFLICT(user_id,day) DO UPDATE SET turns=turns+1, steps=steps+excluded.steps', req.user.id, day, out.steps);
   db.audit(req.ws, 'agent-turn', s.id, { steps: out.steps, calls: out.calls, log: out.log }, req.user.name);
   const props = pending(s), q = s.state.question;
@@ -1059,7 +1190,7 @@ app.post('/api/agent/voice-turn', upload.single('audio'), wrap(async (req, res) 
   if (Number(req.user.autonomy || 0) < 1) throw bad(403, 'The assistant is switched off for you. Ask an administrator to turn it on.');
   const lang = langOf(req), id = crypto.randomUUID(), file = `${id}.${audioExt(req.file.mimetype)}`;
   fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) });
+  const t = await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) });
   db.putVoice({ id, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: t.text, createdAt: new Date().toISOString() });
   db.audit(req.ws, 'voice-note', id, { bytes: req.file.size, lang, via: 'agent' }, req.user.name);
   if (!t.text) return res.json({ sessionId: req.body.sessionId || null, say: 'I could not hear anything. Please try again.', question: null, proposals: [], transcript: '' });
@@ -1168,7 +1299,7 @@ app.post('/api/clock/note', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text;
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text;
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
   if (!text) throw bad(400, 'Say or type what you worked on.');
@@ -1183,7 +1314,7 @@ app.post('/api/clock/note', upload.single('audio'), wrap(async (req, res) => {
 app.post('/api/clock/note/:id/place', upload.single('audio'), wrap(async (req, res) => {
   const n = db.get('SELECT * FROM clock_notes WHERE id=? AND workspace_id=? AND user_id=?', String(req.params.id), req.ws, req.user.id); if (!n) throw bad(404, 'No such note');
   let text = String(req.body.text || '').trim();
-  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req) })).text || '';
   const place = (placeFromAnswer(text) || '').slice(0, 60);
   if (!place) return res.json({ ok: false, transcript: text, place: null });
   db.run('UPDATE clock_notes SET place=? WHERE id=?', place, n.id);
@@ -1262,10 +1393,28 @@ function setPrefs(uid, thread, ch) {
 // V0.20 (review 25): reactions like WhatsApp (one each: thumbs up, thumbs down, heart, laughing, smile), and a message a manager deleted
 const REACTIONS = ['👍', '👎', '❤️', '😂', '🙂'];
 const reactOut = (m, me) => { let r = {}; try { r = JSON.parse(m.reactions || '{}'); } catch {} return REACTIONS.filter(e => r[e]?.length).map(e => ({ e, n: r[e].length, mine: r[e].includes(me) })); };
-const chatOut = (m, me, names) => m.deleted_at
+// V0.22.2: Matanataki: each person gets a message in their own language (their usual language in SaDina), whatever it was sent in. The
+// sender sees the words they sent. The words that were sent are always one tap away for everyone else.
+function inMyLanguage(m, uid) {
+  if (m.from_id === uid || m.kind === 'system' || m.deleted_at) return m;
+  const who = db.get('SELECT lang, org FROM users WHERE id=?', uid), lang = who && englishOnly(who.org) ? 'en' : who?.lang;
+  const t = db.get('SELECT text FROM chat_translations WHERE message_id=? AND lang=?', m.id, lang || '');
+  if (t) return { ...m, text: t.text, original: m.original || m.text };
+  if (m.original && m.from_lang === lang) return { ...m, text: m.original, original: null };   // sent in English on purpose, but this person speaks what was said
+  return m;
+}
+const saveTranslations = (id, got) => { for (const [lang, text] of Object.entries(got)) db.run('INSERT OR REPLACE INTO chat_translations(message_id,lang,text) VALUES(?,?,?)', id, lang, text); };
+// The languages of the people a message goes to, other than the one it is in, each translated at the same time.
+function translateForReaders(req, thread, said, from, have = {}) {
+  const got = {}, want = !said || !isMat(req.user.org) || englishOnly(req.user.org) ? [] : [...new Set(chatAudience(req, thread).filter(id => id !== req.user.id).map(id => db.get('SELECT lang FROM users WHERE id=? AND active=1', id)?.lang))].filter(l => LANG_NAME[l] && l !== from && !have[l]);
+  const same = (x) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const all = Promise.all(want.map(l => translate(said, LANG_NAME[from] || 'the language it is in', LANG_NAME[l]).then(t => { t = String(t || '').trim().slice(0, 2000); if (t && same(t) !== same(said)) got[l] = t; }).catch(e => console.error('chat translation:', e.message))));
+  return { got, all, any: want.length > 0 };
+}
+const chatOut = (m0, me, names) => { const m = inMyLanguage(m0, me); return m.deleted_at
   ? { id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: '', deleted: true, deletedBy: m.deleted_by || 'a manager', at: m.at, mine: m.from_id === me, reactions: [] }
   : ({ id: m.id, fromId: m.from_id, fromName: names[m.from_id] || 'Someone', text: m.text, voiceId: m.voice_id, at: m.at, mine: m.from_id === me, reactions: reactOut(m, me), ...(m.media_id ? { media: mediaOut(m.media_id) } : {}),
-  ...(m.kind ? { kind: m.kind } : {}), ...(m.original ? { original: m.original, translatedFrom: LANG_NAME[m.from_lang] || m.from_lang || '' } : {}) });
+  ...(m.kind ? { kind: m.kind } : {}), ...(m.original ? { original: m.original, translatedFrom: LANG_NAME[m.from_lang] || m.from_lang || '' } : {}) }); };
 // V0.13 (review notes 17 and 20): like WhatsApp, a one-to-one message I sent shows "read" once the other person has opened it.
 const withRead = (out, thread) => { if (thread === 'team' || isGroup(thread)) return out; const seen = lastRead(thread, out.find(m => m.mine)?.fromId || ''); return out.map(m => m.mine ? { ...m, read: !!seen && m.at <= seen } : m); };
 const chatNames = (ws) => Object.fromEntries(db.all('SELECT id,name FROM users WHERE workspace_id=?', ws).map(u => [u.id, u.name]));
@@ -1298,9 +1447,10 @@ const chatAudience = (req, thread) => thread === 'team' ? db.all("SELECT id FROM
   : isGroup(thread) ? db.all('SELECT user_id AS id FROM chat_members WHERE group_id=?', gid(thread)).map(u => u.id) : [req.user.id, thread];
 // the thread as the other person sees it: a one-to-one chat is named after the other person
 const liveChat = (req, thread) => { for (const u of chatAudience(req, thread)) pushLive([u], 'chat', { thread: thread === 'team' || isGroup(thread) ? thread : u === req.user.id ? thread : req.user.id }); };
-function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '', mediaId = null }) {
+function postChat(req, thread, { text, voiceId = null, original = null, fromLang = null, kind = '', mediaId = null, translations = null }) {
   const m = { id: crypto.randomUUID(), from_id: req.user.id, to_id: thread === 'team' || isGroup(thread) ? null : thread, group_id: isGroup(thread) ? gid(thread) : null, text: String(text).slice(0, 2000), voice_id: voiceId, at: new Date().toISOString(), original, from_lang: fromLang, kind, media_id: mediaId };
   db.run('INSERT INTO chat_messages(id,workspace_id,from_id,to_id,text,voice_id,at,org,group_id,original,from_lang,kind,media_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', m.id, req.ws, m.from_id, m.to_id, m.text, m.voice_id, m.at, thread === 'team' ? req.user.org || '' : '', m.group_id, original, fromLang, kind, mediaId);
+  if (translations) saveTranslations(m.id, translations);
   markRead(req.user.id, thread, m.at);
   if (prefsOf(req.user.id, thread).deleted) setPrefs(req.user.id, thread, { deleted: 0 });
   setImmediate(() => liveChat(req, thread));
@@ -1333,11 +1483,11 @@ function chatAlert(req, thread, m) {
     if (thread === 'team') { to = db.all('SELECT id FROM users WHERE workspace_id=? AND active=1 AND org=?', req.ws, req.user.org || '').map(u => u.id); title = `${req.user.name} · ${req.user.org || 'Team'} group`; theirThread = 'team'; }
     else if (isGroup(thread)) { const g = db.get('SELECT name FROM chat_groups WHERE id=?', gid(thread)); to = groupMembers(gid(thread)).map(u => u.id); title = `${req.user.name} · ${g?.name || 'Group'}`; theirThread = thread; }
     else { to = [thread]; title = req.user.name; theirThread = req.user.id; }
-    const md = m.media_id ? mediaOut(m.media_id) : null, text = m.voice_id ? `🎤 ${m.text || 'Voice message'}` : md ? `${md.kind === 'video' ? '🎥 Video' : '📷 Photo'}${m.text ? ': ' + m.text : ''}` : m.text, body = text.length > 140 ? text.slice(0, 139) + '…' : text;
+    const md = m.media_id ? mediaOut(m.media_id) : null, bodyFor = (m) => { const text = m.voice_id ? `🎤 ${m.text || 'Voice message'}` : md ? `${md.kind === 'video' ? '🎥 Video' : '📷 Photo'}${m.text ? ': ' + m.text : ''}` : m.text, body = text.length > 140 ? text.slice(0, 139) + '…' : text; return body; };
     for (const uid of new Set(to)) {
       if (uid === req.user.id) continue;
       const p = prefsOf(uid, theirThread); if (p.muted || p.archived) continue;
-      sendPush(req.ws, uid, { title, body, thread: theirThread, tag: 'chat-' + theirThread, url: '/?chat=' + encodeURIComponent(theirThread) });
+      sendPush(req.ws, uid, { title, body: bodyFor(inMyLanguage(m, uid)), thread: theirThread, tag: 'chat-' + theirThread, url: '/?chat=' + encodeURIComponent(theirThread) });
     }
   } catch (e) { console.error('chat alert:', e.message); }
 }
@@ -1373,10 +1523,10 @@ app.get('/api/chat/threads', (req, res) => {
   const team = { id: 'team', name: `${req.user.org || 'Team'} group`, last: last('team'), unread: count('team') };
   const all = [team, ...[...groups, ...people].sort((a, b) => (b.last?.at || b.at || '').localeCompare(a.last?.at || a.at || '') || a.name.localeCompare(b.name))]
     .map(t => { const p = P[t.id] || NO_PREFS; return { ...t, pinned: !!p.pinned, muted: !!p.muted, archived: !!p.archived, markedUnread: !!p.marked, deleted: !!p.deleted && !t.last }; })
-    .filter(t => !t.deleted);
+    .filter(t => !t.deleted && !(matAdmin(req.user) && !t.last && !t.group && t.id !== 'team' && !isMat(t.org)));   // V0.22.1: someone elsewhere shows only if they wrote to the admin
   const threads = [...all.filter(t => t.pinned && !t.archived), ...all.filter(t => !t.pinned && !t.archived)];
   res.json({ unread: unread.filter(m => !m.quiet).length, org: req.user.org || '', threads, archived: all.filter(t => t.archived),
-    contacts: people.map(({ last, unread, ...p }) => p) });   // everyone, for New chat, even a chat I deleted or archived
+    contacts: people.filter(p => !matAdmin(req.user) || isMat(p.org)).map(({ last, unread, ...p }) => p) });   // everyone, for New chat, even a chat I deleted or archived
 });
 app.get('/api/chat/unread', (req, res) => { const names = chatNames(req.ws); res.json(chatUnread(req).filter(m => !m.quiet).map(m => ({ ...chatOut(m, req.user.id, names), thread: m.thread }))); });
 app.post('/api/chat/read', (req, res) => {
@@ -1452,14 +1602,17 @@ app.post('/api/chat/groups/:id/leave', wrap(async (req, res) => {
 app.get('/api/chat/groups-all', wrap(async (req, res) => {
   if (req.user.role !== 'admin') throw bad(403, 'Only the admin can see every group.');
   res.json(db.all('SELECT * FROM chat_groups WHERE workspace_id=? ORDER BY created_at DESC', req.ws).map(g => ({ id: 'g:' + g.id, name: g.name, createdBy: userName(g.created_by), createdAt: g.created_at,
-    members: groupMembers(g.id).map(x => x.name), messages: db.get("SELECT COUNT(*) n FROM chat_messages WHERE group_id=? AND COALESCE(kind,'')<>'system'", g.id)?.n || 0 })));
+    archives: [...groupOrgs(g.id)].every(isMat) && archives(req.ws, orgOf(g.created_by)), members: groupMembers(g.id).map(x => x.name), messages: db.get("SELECT COUNT(*) n FROM chat_messages WHERE group_id=? AND COALESCE(kind,'')<>'system'", g.id)?.n || 0 })));
 }));
 app.delete('/api/chat/groups/:id', wrap(async (req, res) => {
   if (req.user.role !== 'admin') throw bad(403, 'Only the admin can delete a group.');
   const g = db.get('SELECT * FROM chat_groups WHERE workspace_id=? AND id=?', req.ws, String(req.params.id).replace(/^g:/, '')); if (!g) throw bad(404, 'No such group');
   const members = groupMembers(g.id), msgs = db.all('SELECT id, voice_id FROM chat_messages WHERE group_id=?', g.id);
-  for (const m of msgs) if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
-  for (const r of db.all('SELECT media_id FROM chat_messages WHERE group_id=? AND media_id IS NOT NULL', g.id)) dropMedia(r.media_id);   // V0.21.4: its photos and videos go too
+  const o = [...groupOrgs(g.id)], keep = (o.length ? o.every(isMat) : isMat(orgOf(g.created_by))) && archives(req.ws, o[0] || orgOf(g.created_by));   // V0.22.1
+  if (keep) keepCopy(req.ws, o[0] || orgOf(g.created_by), 'group', `${g.name} (${msgs.length} messages)`, [['chat_groups', g], ...['chat_members', 'chat_messages'].flatMap(tb => db.all(`SELECT * FROM ${tb} WHERE group_id=?`, g.id).map(r => [tb, r])), ...db.all('SELECT * FROM chat_translations WHERE message_id IN (SELECT id FROM chat_messages WHERE group_id=?)', g.id).map(t => ['chat_translations', t])], req.user.name);
+  if (!keep) for (const m of msgs) if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
+  if (!keep) for (const r of db.all('SELECT media_id FROM chat_messages WHERE group_id=? AND media_id IS NOT NULL', g.id)) dropMedia(r.media_id);   // V0.21.4: its photos and videos go too
+  db.run('DELETE FROM chat_translations WHERE message_id IN (SELECT id FROM chat_messages WHERE group_id=?)', g.id);
   db.run('DELETE FROM chat_messages WHERE group_id=?', g.id); db.run('DELETE FROM chat_members WHERE group_id=?', g.id);
   db.run('DELETE FROM chat_reads WHERE thread=?', 'g:' + g.id); db.run('DELETE FROM chat_groups WHERE id=?', g.id);
   for (const u of members) if (u.id !== req.user.id) db.notify(u.id, `${req.user.name} deleted the group "${g.name}".`, 'chat');
@@ -1491,7 +1644,7 @@ function matchPeople(text, people) {
 }
 app.post('/api/chat/match', upload.single('audio'), wrap(async (req, res) => {
   let text = String(req.body.text || '').trim();
-  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req) })).text || '';
   // the person themself is in the list too ("me and Jodi", or their own name), so their name is not mistaken for someone else's; they are then left out
   const people = seenPeople(req), m = matchPeople(text, people);   // V0.21.8: own organisation (and the admin) only
   res.json({ transcript: text, people: m.people.filter(p => p.id !== req.user.id), unclear: m.unclear });
@@ -1507,7 +1660,7 @@ function fixNames(text, people) {
 }
 app.post('/api/names/fix', upload.single('audio'), wrap(async (req, res) => {
   let text = String(req.body.text || '').trim();
-  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+  if (req.file) text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype }, langOf(req), req.body.mockTranscript, { names: sttNames(req) })).text || '';
   text = text.replace(/^(?:it'?s|it is|call it|the group is|the group'?s|group is|called|name it)\s+/i, '').replace(/[.!?]+$/, '').trim();
   const fixed = fixNames(text, seenPeople(req));
   res.json({ heard: text, text: fixed ? fixed.charAt(0).toUpperCase() + fixed.slice(1) : '' });
@@ -1519,7 +1672,7 @@ app.post('/api/schedule/say', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text || '';
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
   if (!text) return res.json({ transcript: '', voiceId, groups: [], found: false });
@@ -1579,7 +1732,7 @@ app.post('/api/shifts/copy', wrap(async (req, res) => {
   let added = 0, replaced = 0; const touched = new Set();
   for (const off of offs) for (const e of source) {
     const day = isoAddDays(e.date, off);
-    if (!touched.has(day)) { touched.add(day); for (const old of mine.filter(x => x.date === day)) { db.deleteEntry(req.ws, old.id); replaced++; } }
+    if (!touched.has(day)) { touched.add(day); for (const old of mine.filter(x => x.date === day)) { dropEntry(req.ws, old, req.user.name); replaced++; } }
     const c = createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: day, start: e.start, end: e.end, break_start: e.break_start, break_min: e.break_min, title: e.title || 'Shift', category: 'Shift', via: 'copy' });
     if (u.id !== req.user.id) { const s2 = db.getEntry(req.ws, c.id); s2.confirmed = { by: req.user.name, at: new Date().toISOString() }; db.saveEntry(s2); }
     added++;
@@ -1599,7 +1752,7 @@ app.post('/api/schedule/save', wrap(async (req, res) => {
   // V0.17.3: one day changed from its pencil replaces that day only, even a day already gone
   const oneDay = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') && groups.length === 1 && groups[0].days.length === 1 && groups[0].days[0] === req.body.day ? req.body.day : null;
   const old = oneDay ? shiftsOn(req.ws, req.user.id, oneDay) : shiftsInRange(req.ws, req.user.id, groups);
-  for (const e of old) db.deleteEntry(req.ws, e.id);
+  for (const e of old) dropEntry(req.ws, e, req.user.name);
   let added = 0;
   for (const g of groups) for (const d of g.days) { createEntry(req.ws, req.user, { kind: 'event', clientId: crypto.randomUUID(), date: d, start: g.start, end: g.end, break_start: g.breakStart, break_min: g.breakMin, title: 'Shift', category: 'Shift', voiceId, via: oneDay ? 'schedule-day' : 'schedule' }); added++; }
   // V0.17.3: a new schedule waits (⏳) until a manager confirms it (✓); the managers are told
@@ -1639,9 +1792,12 @@ app.delete('/api/chat/:thread/:id', wrap(async (req, res) => {
   if (!can.review(req.user)) throw bad(403, 'Only managers can delete messages.');
   const m = chatMsg(req);
   if (m.deleted_at) return res.json({ ok: true });
+  const mOrg = m.group_id || m.to_id ? [m.from_id, ...(m.to_id ? [m.to_id] : [])].map(orgOf) : [m.org], keep = mOrg.every(isMat) && archives(req.ws, mOrg[0]);   // V0.22.1
+  if (keep) keepCopy(req.ws, mOrg[0], 'message', `${userName(m.from_id)}: ${m.text || (m.media_id ? 'Photo or video' : 'Voice message')}`, [['chat_messages', db.get('SELECT * FROM chat_messages WHERE id=?', m.id)], ...db.all('SELECT * FROM chat_translations WHERE message_id=?', m.id).map(t => ['chat_translations', t])], req.user.name);
+  db.run('DELETE FROM chat_translations WHERE message_id=?', m.id);
   db.run("UPDATE chat_messages SET text='', original=NULL, voice_id=NULL, reactions='{}', deleted_by=?, deleted_at=?, media_id=NULL WHERE id=?", req.user.name, new Date().toISOString(), m.id);
-  if (m.media_id) dropMedia(m.media_id);   // V0.21.4: the photo or video goes too
-  if (m.voice_id) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
+  if (m.media_id && !keep) dropMedia(m.media_id);   // V0.21.4: the photo or video goes too
+  if (m.voice_id && !keep) try { const v = db.get('SELECT * FROM voice_notes WHERE id=?', m.voice_id); if (v?.file) fs.rmSync(path.join(VOICE, path.basename(v.file)), { force: true }); } catch {}
   db.audit(req.ws, 'chat-delete', m.id, { thread: req.params.thread, from: userName(m.from_id), at: m.at }, req.user.name);
   res.json({ ok: true });
 }));
@@ -1662,7 +1818,7 @@ app.post('/api/chat/:thread', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text || '';
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
     if (!text) text = '(voice message)';
   }
@@ -1672,7 +1828,13 @@ app.post('/api/chat/:thread', upload.single('audio'), wrap(async (req, res) => {
   if (!text && !mediaId) throw bad(400, 'Type or say a message.');
   // V0.14: a translated message keeps what was said (original) and the language it was said in
   const original = req.body.original ? String(req.body.original).slice(0, 2000) : null, fromLang = original && LANGS[req.body.fromLang] ? String(req.body.fromLang) : null;
-  const m = postChat(req, thread, { text, voiceId, original, fromLang, mediaId });
+  // V0.22.2: Matanataki: everyone gets it in their own language. It waits up to 8 seconds for that; a slower translation is put in when it
+  // comes, and if translation is not working the message still goes, in the words that were sent.
+  const mat = isMat(req.user.org), spokenIn = req.file ? langOf(req) : langOf(req), from = original ? fromLang : LANG_NAME[spokenIn] ? spokenIn : null;
+  const tr = translateForReaders(req, thread, text === '(voice message)' ? '' : original || text, from, original ? { en: text } : {});
+  let late = false; if (tr.any) await Promise.race([tr.all, new Promise(ok => setTimeout(() => { late = true; ok(); }, Number(process.env.CHAT_TRANSLATE_WAIT) || 8000).unref?.())]);
+  const m = postChat(req, thread, { text, voiceId, original, fromLang: mat ? from : fromLang, mediaId, translations: { ...tr.got } });
+  if (late) tr.all.then(() => { if (db.get('SELECT 1 FROM chat_messages WHERE id=? AND deleted_at IS NULL', m.id)) { saveTranslations(m.id, tr.got); liveChat(req, thread); } }).catch(() => {});
   res.json(chatOut(m, req.user.id, chatNames(req.ws)));
 }));
 
@@ -1740,7 +1902,7 @@ function estimatedUsage(ws, users, from, until) {
 }
 function metricsFor(ws, daysBack) {
   const today = todayStr(), firstDay = isoAddDays(today, -(daysBack - 1)), from = new Date(firstDay + 'T00:00:00').toISOString(), nowIso = new Date().toISOString();
-  const users = db.all('SELECT id, name, org, role, active FROM users WHERE workspace_id=?', ws);
+  const users = db.all("SELECT id, name, org, role, active FROM users WHERE workspace_id=? AND removed_at=''", ws);
   const real = db.all('SELECT * FROM usage_sessions WHERE workspace_id=? AND last_seen_at>=?', ws, from);
   const realLogins = db.all('SELECT * FROM logins WHERE workspace_id=? AND at>=? ORDER BY at DESC', ws, from);
   // tracking began with the first check-in or sign-in this version recorded; before that, the estimate
@@ -1824,7 +1986,7 @@ app.post('/api/todos/:id/media', wrap(async (req, res) => {
   const t = myTodo(req); if (t.user_id !== req.user.id) throw bad(403, 'Only the person whose note it is adds a photo.');
   const mid = req.body.mediaId ? String(req.body.mediaId) : null;
   if (mid && !db.get('SELECT 1 FROM media WHERE id=? AND workspace_id=? AND owner_id=?', mid, req.ws, req.user.id)) throw bad(400, 'That photo or video was not found. Try again.');
-  if (t.media_id && t.media_id !== mid) dropMedia(t.media_id);
+  if (t.media_id && t.media_id !== mid && !archives(req.ws, orgOf(t.user_id))) dropMedia(t.media_id);
   db.run('UPDATE todos SET media_id=?, updated_at=? WHERE id=?', mid, new Date().toISOString(), t.id);
   res.json(todoOut(db.get('SELECT * FROM todos WHERE id=?', t.id)));
 }));
@@ -1849,6 +2011,9 @@ function csvRows(text) {   // small CSV reader: quotes, commas, new lines inside
   return rows;
 }
 // V0.12: each organisation has its own VAT replay (its own Xero export and filed returns).
+// V0.22.1: Matanataki has no VAT: no screen, no sums, no report. The admin still reaches VAT for the other organisations.
+const NO_VAT = 'Matanataki does not use VAT in SaDina.';
+app.use(['/api/vat', '/api/export/vat'], (req, res, next) => (isMat(req.user.org) && !(isAdmin(req.user) && req.path === '/sofar') ? res.status(404).json({ error: NO_VAT }) : next()));
 const vatKey = (req) => `${req.ws}|${req.user.org || ''}`;
 const vatLines = (key) => db.all('SELECT day, dir, tax, net, gross, ref FROM vat_lines WHERE workspace_id=? ORDER BY day', key);
 const vatCfg = (req) => { const S = db.getSettings(req.ws), o = (S.vatByOrg || {})[req.user.org || ''] || {}; return { period: o.period || S.vatPeriod || 'quarterly', filed: o.filed || ((req.user.org || '') === ORG0 ? S.vatFiled || {} : {}) }; };
@@ -1928,7 +2093,7 @@ app.post('/api/time/parse', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text || '';
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
   if (!text) throw bad(400, req.file ? 'I could not hear anything. Please try again.' : 'Say or type the day and the times, for example "Saturday 8 to 4".');
@@ -2003,7 +2168,7 @@ app.post('/api/shifts/confirm', auth.require('review'), wrap(async (req, res) =>
   res.json({ confirmed: all.length });
 }));
 app.delete('/api/shifts/:id', wrap(async (req, res) => {
-  const e = shiftFor(req); db.deleteEntry(req.ws, e.id);
+  const e = shiftFor(req); dropEntry(req.ws, e, req.user.name);
   db.audit(req.ws, 'shift-remove', e.id, { for: userName(e.ownerId), date: e.date, start: e.start, end: e.end }, req.user.name);
   if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} removed your shift on ${e.date} (${e.start}–${e.end}).`, 'clock');
   res.json({ ok: true });
@@ -2020,7 +2185,8 @@ function fileHoursRequest(req, day, start, end, note, voiceId, tell = true) {
   if (tell) tellManagers(req, `${req.user.name} asked for their hours on ${day} to be ${start}–${end}${note ? ': ' + note : ''}. Check it in Schedules and timesheets.`);
   return db.get('SELECT * FROM time_requests WHERE id=?', id);
 }
-const tellManagers = (req, msg) => { for (const m of db.all("SELECT id FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager','ceo','admin') AND (org=? OR role='admin') AND id<>?", req.ws, req.user.org || '', req.user.id)) db.notify(m.id, msg, 'clock'); };
+const tellManagers = (req, msg) => { const theirs = !isMat(req.user.org) && !!db.get("SELECT 1 FROM users WHERE workspace_id=? AND active=1 AND role IN ('manager','ceo') AND org=? AND id<>?", req.ws, req.user.org || '', req.user.id);   // V0.22.1: they have a manager, so Matanataki's admin is not told
+  for (const m of db.all("SELECT id, role, org FROM users WHERE workspace_id=? AND active=1 AND role IN ('bookkeeper','manager','ceo','admin') AND (org=? OR role='admin') AND id<>?", req.ws, req.user.org || '', req.user.id)) if (!(theirs && matAdmin(m))) db.notify(m.id, msg, 'clock'); };
 app.post('/api/time/requests', wrap(async (req, res) => {
   const day = String(req.body.day || ''), start = String(req.body.start || ''), end = String(req.body.end || ''), note = String(req.body.note || '').trim().slice(0, 300);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) throw bad(400, 'Give the day, when you started and when you finished.');
@@ -2110,7 +2276,7 @@ app.post('/api/time/requests/approve', auth.require('overrideClock'), wrap(async
 
 // ================= V0.12: roles =================
 const BUILT_IN = new Set(DEFAULT_ROLES.slice(0, 5).map(([n]) => n.toLowerCase()));
-app.get('/api/roles', (req, res) => res.json(rolesOf(req.ws).map(r => ({ ...r, builtIn: BUILT_IN.has(r.name.toLowerCase()), people: db.get("SELECT COUNT(*) n FROM users WHERE workspace_id=? AND (lower(role_label)=lower(?) OR (role_label='' AND role=? AND ?))", req.ws, r.name, r.base, BUILT_IN.has(r.name.toLowerCase()) ? 1 : 0).n }))));
+app.get('/api/roles', (req, res) => res.json(rolesFor(req).map(r => ({ ...r, builtIn: BUILT_IN.has(r.name.toLowerCase()), people: db.all("SELECT org FROM users WHERE workspace_id=? AND removed_at='' AND (lower(role_label)=lower(?) OR (role_label='' AND role=? AND ?))", req.ws, r.name, r.base, BUILT_IN.has(r.name.toLowerCase()) ? 1 : 0).filter(u => isAdmin(req.user) || isMat(u.org) === isMat(req.user.org)).length }))));
 app.post('/api/roles', auth.require('editPeople'), wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().replace(/\s+/g, ' '), base = String(req.body.base || 'worker');
   if (!name || name.length > 40) throw bad(400, 'Give the role a name.');
@@ -2122,6 +2288,7 @@ app.post('/api/roles', auth.require('editPeople'), wrap(async (req, res) => {
 app.patch('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res) => {
   const r = db.get('SELECT * FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, req.params.name); if (!r) throw bad(404, 'No such role');
   if (BUILT_IN.has(r.name.toLowerCase())) throw bad(409, 'The five main roles cannot be changed.');
+  if (roleAcross(req, r.name).theirs) throw bad(403, 'Only the admin can change this role.');   // V0.22.1
   const name = String(req.body.name ?? r.name).trim().replace(/\s+/g, ' '), base = String(req.body.base ?? r.base);
   if (!name || !['worker', 'bookkeeper', 'manager', 'ceo'].includes(base)) throw bad(400, 'Bad value');
   if (name.toLowerCase() !== r.name.toLowerCase() && db.get('SELECT 1 FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, name)) throw bad(409, 'That role already exists.');
@@ -2132,7 +2299,8 @@ app.patch('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res) 
 app.delete('/api/roles/:name', auth.require('editPeople'), wrap(async (req, res) => {
   const r = db.get('SELECT * FROM roles WHERE workspace_id=? AND lower(name)=lower(?)', req.ws, req.params.name); if (!r) throw bad(404, 'No such role');
   if (BUILT_IN.has(r.name.toLowerCase())) throw bad(409, 'The five main roles cannot be removed.');
-  if (db.get('SELECT 1 FROM users WHERE workspace_id=? AND lower(role_label)=lower(?)', req.ws, r.name)) throw bad(409, 'Someone still has this role. Change their role first.');
+  if (roleAcross(req, r.name).theirs) throw bad(403, 'Only the admin can change this role.');   // V0.22.1
+  if (db.get('SELECT 1 FROM users WHERE workspace_id=? AND removed_at=\'\' AND lower(role_label)=lower(?)', req.ws, r.name)) throw bad(409, 'Someone still has this role. Change their role first.');
   db.run('DELETE FROM roles WHERE workspace_id=? AND name=?', req.ws, r.name); db.audit(req.ws, 'role-remove', r.name, {}, req.user.name); res.json({ ok: true });
 }));
 
@@ -2165,7 +2333,7 @@ app.post('/api/notes', upload.single('audio'), wrap(async (req, res) => {
   if (req.file) {
     const lang = langOf(req); voiceId = crypto.randomUUID(); const file = `${voiceId}.${audioExt(req.file.mimetype)}`;
     fs.writeFileSync(path.join(VOICE, file), req.file.buffer);
-    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req.ws) })).text || '';
+    text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text || '';
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
   if (!text) throw bad(400, req.file ? 'I could not hear anything. Please try again.' : 'Say or type a note first.');
@@ -2183,7 +2351,8 @@ const DONE_KEEP_DAYS = 30;
 function tidyDone(ws) {
   const old = db.all("SELECT id, user_id, text FROM todos WHERE workspace_id=? AND status='done' AND updated_at<?", ws, new Date(Date.now() - DONE_KEEP_DAYS * 86400000).toISOString());
   if (!old.length) return 0;
-  for (const t of old) { db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); }
+  for (const t of old) { const org = orgOf(t.user_id); if (archives(ws, org)) keepCopy(ws, org, 'note', `${userName(t.user_id)}: ${t.text}`, [['todos', db.get('SELECT * FROM todos WHERE id=?', t.id)]], 'SaDina');
+    db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); }
   db.audit(ws, 'todo-tidy', null, { deleted: old.length, days: DONE_KEEP_DAYS }, 'SaDina');
   return old.length;
 }
@@ -2215,7 +2384,8 @@ app.delete('/api/todos/:id', wrap(async (req, res) => {
   const t = myTodo(req), own = t.user_id === req.user.id;
   if (!own && !can.review(req.user)) throw bad(403, 'Only a manager can delete someone else\'s notes.');
   if (!own && t.status === 'open') throw bad(403, `Only ${userName(t.user_id)} can delete a note that is not done yet.`);
-  db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); if (t.media_id) dropMedia(t.media_id);
+  const tOrg = orgOf(t.user_id), keep = archives(req.ws, tOrg); if (keep) keepCopy(req.ws, tOrg, 'note', `${userName(t.user_id)}: ${t.text}`, [['todos', db.get('SELECT * FROM todos WHERE id=?', t.id)]], req.user.name);   // V0.22.1
+  db.run('UPDATE todos SET group_id=NULL WHERE group_id=?', t.id); db.run('DELETE FROM todos WHERE id=?', t.id); if (t.media_id && !keep) dropMedia(t.media_id);
   db.audit(req.ws, 'todo-delete', t.id, { for: userName(t.user_id), text: t.text.slice(0, 120), status: t.status }, req.user.name);
   res.json({ ok: true });
 }));
@@ -2277,11 +2447,12 @@ function timesheetSheet(ws, people, from, to, many) {
 const KIND_NAME = { reimbursement: 'Reimbursement (my money)', petty_cash_out: 'Petty cash paid out', petty_cash_in: 'Petty cash in' };
 // V0.13.1: receipts and to-dos follow the months picked on Downloads and shares too (from/to; without them, everything).
 function receiptsSheet(ws, people, many, from = '', to = '') {
+  const noVat = people.length > 0 && people.every(u => isMat(u.org));   // V0.22.1: Matanataki's sheet has no VAT column
   const rows = [];
   for (const u of people) for (const e of db.listEntries(ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (!from || e.date >= from) && (!to || e.date <= to)).sort((a, b) => a.date.localeCompare(b.date)))
     rows.push([...(many ? [u.name] : []), e.date, KIND_NAME[e.kind], e.party || '', e.description || '', e.category || '', e.kind === 'reimbursement' ? e.paid_with || '' : '', e.kind === 'petty_cash_in' ? e.amount : null, e.kind !== 'petty_cash_in' ? e.amount : null, e.currency || 'FJD',
-      e.vat_amount ?? null, e.receipt_no || '', e.receiptId ? 'Yes' : 'No', e.state === 'paid' ? `Paid ${e.paidOn || ''}` : e.state === 'approved' ? 'Approved' : e.needsReview && !e.reviewed ? 'To check' : 'Submitted', e.approval ? e.approval.by : '']);
-  return { name: 'Receipts', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Type', 22), C('Paid to', 22), C('What', 30), C('Category', 18), C('Paid with', 16), C('Cash in', 11, 'money'), C('Spent', 11, 'money'), C('Currency', 9), C('VAT', 10, 'money'), C('Receipt #', 12), C('Photo', 7), C('Status', 14), C('Approved by', 16)], rows, total: ['Cash in', 'Spent', 'VAT'] };
+      ...(noVat ? [] : [isMat(u.org) ? null : e.vat_amount ?? null]), e.receipt_no || '', e.receiptId ? 'Yes' : 'No', e.state === 'paid' ? `Paid ${e.paidOn || ''}` : e.state === 'approved' ? 'Approved' : e.needsReview && !e.reviewed ? 'To check' : 'Submitted', e.approval ? e.approval.by : '']);
+  return { name: 'Receipts', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Type', 22), C('Paid to', 22), C('What', 30), C('Category', 18), C('Paid with', 16), C('Cash in', 11, 'money'), C('Spent', 11, 'money'), C('Currency', 9), ...(noVat ? [] : [C('VAT', 10, 'money')]), C('Receipt #', 12), C('Photo', 7), C('Status', 14), C('Approved by', 16)], rows, total: ['Cash in', 'Spent', ...(noVat ? [] : ['VAT'])] };
 }
 function todoSheet(ws, people, many, from = '', to = '') {   // with dates: what was added in them, plus anything still open
   const rows = []; let n = 0;
@@ -2395,6 +2566,7 @@ app.get('/api/export/todos', wrap(async (req, res) => {
 // V0.13.2: the VAT estimate from the receipts themselves (no Xero needed): the VAT on each receipt where it was read or typed,
 // otherwise worked out from the total when the receipt says VAT was charged (total × rate ÷ (1 + rate)). Always an estimate.
 function vatRows(req, people, from, to) {
+  people = people.filter(u => !isMat(u.org));   // V0.22.1
   const rate = Number(db.getSettings(req.ws).vatRate) || 0.125, rows = [];
   for (const u of people) for (const e of db.listEntries(req.ws, { ownerId: u.id }).filter(e => ['reimbursement', 'petty_cash_out'].includes(e.kind) && (e.currency || 'FJD') === 'FJD' && (!from || e.date >= from) && (!to || e.date <= to)).sort((a, b) => a.date.localeCompare(b.date))) {
     const given = e.vat_amount != null && e.vat_amount !== '' ? Number(e.vat_amount) : null, est = given == null && e.vat_charged === 'Y' && e.amount ? Math.round(e.amount * rate / (1 + rate) * 100) / 100 : null;
@@ -2517,6 +2689,7 @@ app.delete('/api/daily/comment/:id', wrap(async (req, res) => {
   const r = db.get("SELECT * FROM daily_logs WHERE workspace_id=? AND id=? AND kind='comment'", req.ws, req.params.id), d = r ? JSON.parse(r.data) : null;
   const mine = d && d.userId === req.user.id, boss = r && (isAdmin(req.user) || (can.review(req.user) && r.org === (req.user.org || '')));
   if (!r || (!mine && !boss)) throw bad(404, 'Not found');
+  if (archives(req.ws, r.org)) keepCopy(req.ws, r.org, 'report', `Comment by ${r.by_user}, ${r.day}: ${d.text}`, [['daily_logs', r]], req.user.name);
   db.run('DELETE FROM daily_logs WHERE id=?', r.id); db.audit(req.ws, 'daily-comment-remove', r.id, { day: r.day, org: r.org, by: r.by_user, text: d.text }, req.user.name); res.json({ ok: true });
 }));
 // The General Monthly Report: the manager, C-suite or the admin.
@@ -2563,7 +2736,7 @@ async function generalExport(req, res) {
       { label: 'Staff hours', value: hm(g.hours), note: `${g.staff} ${g.staff === 1 ? 'person' : 'people'}` }, { label: 'Comments', value: g.comments, note: 'from staff' }] },
     { key: 'g-approval', type: 'lines', title: 'Spent today (FJ$)', lines: [{ label: 'Approved', value: g.approved, t: 'money' }, { label: 'Waiting for approval', value: g.waiting, t: 'money' }, { label: 'Spent today', value: g.spent, t: 'money', style: 'total' }] },
     ...(r.atWork ? [{ key: 'g-atwork', type: 'boxes', title: `At work now: ${r.atWork.people.length} · ${hm(r.atWork.hoursToday)} worked so far today`, empty: 'Nobody is at work right now.', boxes: r.atWork.people.map(p => ({ head: p.name, tag: hm(p.hours), text: `On since ${p.since}${p.onBreak ? ' · on a break' : ''}` })) }] : []),
-    ...(r.monthToDate ? [{ key: 'g-mtd', type: 'lines', title: 'Month to date (FJ$)', lines: [{ label: 'Spent month to date', value: r.monthToDate.spent, t: 'money', style: 'total' }] }] : []),
+    ...(r.monthToDate ? [{ key: 'g-mtd', type: 'lines', title: 'Month to date (FJ$)', lines: [{ label: 'Spent month to date', value: r.monthToDate.spent, t: 'money', style: 'total' }, ...(isMat(org) ? [{ label: 'To reimburse month to date (still owed)', value: r.monthToDate.toReimburse, t: 'money', style: 'key' }] : [])] }] : []),
     ...(r.sentIn.length ? [{ key: 'g-sentin', type: 'boxes', title: 'Sent in this day, dated another day', boxes: r.sentIn.map(p => ({ head: `${p.date} · $${p.amount.toFixed(2)}`, text: `${p.paidTo || p.what || ''} · ${p.methodLabel}${p.stateLabel ? ' · ' + p.stateLabel : ''}` })) }] : []),
     { key: 'g-staff', type: 'boxes', title: 'Who worked', empty: 'Nobody clocked in.', boxes: r.staff.map(p => ({ head: `${p.name}${p.role ? ' · ' + p.role : ''}`, tag: `${hm(p.hours)}`, good: p.status === 'Finished' ? true : null, text: `${p.times || 'no times'}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''} · ${p.status}`, foot: p.work })) },
     { key: 'g-paid', type: 'lines', title: 'Payments made (FJ$)', lines: [...r.paidBy.map(([k, l]) => ({ label: l, value: r.totals.byMethod[k] || 0, t: 'money' })), { label: 'Total spent', value: r.totals.total, t: 'money', style: 'total' }] },
@@ -2618,6 +2791,7 @@ app.patch('/api/daily/log/:id', auth.require('review'), wrap(async (req, res) =>
 }));
 app.delete('/api/daily/log/:id', auth.require('review'), wrap(async (req, res) => {
   const r = ownLog(req); if (r.kind === 'signoff') throw bad(400, 'A sign-off cannot be removed.');
+  if (archives(req.ws, r.org)) keepCopy(req.ws, r.org, 'report', `Daily report ${r.day}: ${r.kind}`, [['daily_logs', db.get('SELECT * FROM daily_logs WHERE id=?', r.id)]], req.user.name);
   db.run('DELETE FROM daily_logs WHERE id=?', r.id); db.audit(req.ws, 'daily-remove', r.id, { kind: r.kind, day: r.day, data: JSON.parse(r.data) }, req.user.name); res.json({ ok: true });
 }));
 // "Say or type": rows to check, nothing saved. The quick reader always runs; the AI adds what it understood.
@@ -2688,15 +2862,18 @@ app.get('/api/daily/export', auth.require('review'), wrap(async (req, res) => {
 }));
 // VAT so far: today, this week and month to date, from the takings on the daily reports and the VAT on receipts.
 app.get('/api/vat/sofar', auth.require('review'), (req, res) => {
+  if (isMat(dOrg(req))) return res.status(404).json({ error: NO_VAT });   // V0.22.1
   const org = dOrg(req), today = todayStr(), mon = new Date(today + 'T00:00:00Z'); mon.setUTCDate(mon.getUTCDate() - ((mon.getUTCDay() + 6) % 7));
   const from = [today.slice(0, 8) + '01', mon.toISOString().slice(0, 10)].sort()[0];   // the earlier of the 1st and Monday
   const takingsByDay = {}; for (const r of logRows(req.ws, org, from, today, 'cashup')) takingsByDay[r.day] = PAY_METHODS.reduce((n, [k]) => n + (Number(r.data[k]) || 0), 0);
   const rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
   res.json({ org, today, hasReplay: !!db.get('SELECT 1 FROM vat_lines WHERE workspace_id=? LIMIT 1', vatKey(req)), ...vatSoFar({ today, rate, setup: dailySetup(req.ws, org), takingsByDay, receipts: orgReceipts(req.ws, org, from, today) }) });
 });
+// V0.22.1: every receipt still waiting for a yes, whatever its date (Matanataki's top line)
+const pendingCount = (ws, org) => db.get("SELECT COUNT(*) n FROM entries e JOIN users u ON u.id=e.owner_id WHERE e.workspace_id=? AND u.org=? AND e.state='submitted' AND e.kind IN ('reimbursement','petty_cash_out','petty_cash_in')", ws, org).n;
 // The money strip at the top of a manager's Home: today's takings, costs, the difference and VAT so far today.
 app.get('/api/daily/strip', auth.require('review'), (req, res) => {
-  if (dailyType(req.ws, dOrg(req)) === 'general') { const r = generalReport(req.ws, dOrg(req), todayStr()), g = r.glance; return res.json({ type: 'general', spent: g.spent, approved: g.approved, waiting: g.waiting, month: r.monthToDate?.spent || 0, toReimburse: g.toReimburse, pettyOut: g.pettyOut, working: g.working, staff: g.staff, comments: g.comments, sentIn: r.sentIn.length }); }
+  if (dailyType(req.ws, dOrg(req)) === 'general') { const r = generalReport(req.ws, dOrg(req), todayStr()), g = r.glance; return res.json({ type: 'general', spent: g.spent, approved: g.approved, waiting: g.waiting, month: r.monthToDate?.spent || 0, toReimburse: g.toReimburse, pettyOut: g.pettyOut, working: g.working, staff: g.staff, comments: g.comments, sentIn: r.sentIn.length, ...(isMat(dOrg(req)) ? { toReimburse: r.monthToDate?.toReimburse || 0, pending: pendingCount(req.ws, dOrg(req)) } : {}) }); }
   const org = dOrg(req), r = dailyReport(req.ws, org, todayStr()), rate = Number(db.getSettings(req.ws).vatRate) || 0.125;
   const v = vatSoFar({ today: todayStr(), rate, setup: dailySetup(req.ws, org), takingsByDay: { [todayStr()]: r.totalTakings }, receipts: orgReceipts(req.ws, org, todayStr(), todayStr()) }).periods[0];
   res.json({ takings: r.glance.takings, costs: r.glance.expenditure, net: r.glance.net, vat: v.net, hasTakings: !!r.cash, staffIn: r.attendance.filter(a => /Still in|On time|Late/.test(a.status) && !a.left).length });
@@ -2720,7 +2897,7 @@ app.get('/api/people/:id/records', auth.require('review'), wrap(async (req, res)
   // waiting for a decision always shows, and others show by their date or by the day they were sent in.
   const sentIn = (e) => (e.createdAt ? localDay(e.createdAt) : '');
   const receipts = db.listEntries(req.ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (e.state === 'submitted' || (e.date >= from && e.date <= to) || (sentIn(e) >= from && sentIn(e) <= to))).sort((a, b) => b.date.localeCompare(a.date)).map(decorateFor(req))
-    .map(e => ({ id: e.id, date: e.date, kind: e.kind, kindName: KIND_NAME[e.kind], party: e.party || '', description: e.description || '', category: e.category || '', amount: e.amount, currency: e.currency || 'FJD', vat: e.vat_amount ?? null, receiptId: e.receiptId || null, pages: e.receiptId ? (db.getReceipt(req.ws, e.receiptId)?.pages || 1) : 0, state: e.state, toCheck: !!(e.needsReview && !e.reviewed), approvedBy: e.approval?.by || '', flags: (e.flags || []).map(f => f.msg || f.text || f.id).filter(Boolean), query: e.query || null, canApprove: e.state === 'submitted' && (e.ownerId !== req.user.id || ['ceo', 'admin'].includes(req.user.role)) }));
+    .map(e => ({ id: e.id, date: e.date, kind: e.kind, kindName: KIND_NAME[e.kind], party: e.party || '', description: e.description || '', category: e.category || '', amount: e.amount, currency: e.currency || 'FJD', vat: isMat(u.org) ? null : e.vat_amount ?? null, receiptId: e.receiptId || null, pages: e.receiptId ? (db.getReceipt(req.ws, e.receiptId)?.pages || 1) : 0, state: e.state, toCheck: !!(e.needsReview && !e.reviewed), approvedBy: e.approval?.by || '', flags: (e.flags || []).map(f => f.msg || f.text || f.id).filter(Boolean), query: e.query || null, canApprove: e.state === 'submitted' && (e.ownerId !== req.user.id || ['ceo', 'admin'].includes(req.user.role)) }));
   const now = clockSummary(req.ws, u.id, today);
   const r2 = (n) => Math.round(n * 100) / 100;
   db.audit(req.ws, 'person-view', u.id, { month }, req.user.name);
