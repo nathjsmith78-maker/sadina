@@ -65,7 +65,7 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
   // V3: any of the three languages. The big language button switches and says the new language out loud.
   const LKEY = 'sadina_lang_' + me.id, LCODE = { en: 'EN', fj: 'FJ', hif: 'HI', rtm: 'RT', all: 'ALL' }, LSAY = { en: 'English', fj: 'Vosa Vakaviti', hif: 'Hindi', rtm: 'Fäeag Rotuạm', all: 'All four languages' };   // V1.1: four languages and All
   let lastSaved = null;
-  let lang = LCODE[localStorage.getItem(LKEY)] ? localStorage.getItem(LKEY) : LCODE[me.lang] ? me.lang : 'en'; let busy = false, queue = [], current = null, pendingReceipt = null, audioEl = null, sessionId = null, bucket = null;
+  let lang = cfg.noVat && LCODE[me.lang] ? me.lang : LCODE[localStorage.getItem(LKEY)] ? localStorage.getItem(LKEY) : LCODE[me.lang] ? me.lang : 'en'; let busy = false, queue = [], current = null, pendingReceipt = null, audioEl = null, sessionId = null, bucket = null;
   const agentOn = (me.autonomy || 0) >= 1;   // the assistant is off unless an administrator turns it on for this person
   const q = (s) => root.querySelector(s);
   const mockT = () => (cfg.providers.stt.provider === 'mock' ? window.__mockTranscript : undefined);

@@ -717,3 +717,10 @@ table.ts tr.waiting td{background:#fff7dc}
 td.tsacts{white-space:nowrap}
 .askrow{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
 .askrow .row{gap:6px;flex:0 0 auto}
+
+/* V0.22.1: Matanataki's top line: the figures stay level when a label takes two lines */
+.mstrip.mat{align-items:stretch}
+.mstrip.mat>span{display:flex;flex-direction:column;justify-content:space-between;align-items:center}
+
+/* V0.22.2: what the chat mic listens for */
+.clang{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 6px}.clang small{color:var(--mute);font-size:calc(12px*var(--fs,1))}.clang .lchip{font:inherit;font-weight:600;font-size:calc(13px*var(--fs,1));padding:3px 9px;min-height:32px;flex:0 0 auto;width:auto}

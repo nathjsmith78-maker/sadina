@@ -30,12 +30,12 @@ const can = { seeAll: () => BOSS.includes(me.role), review: () => BOSS.includes(
 // V3: everyone can speak any of the three languages. The one picked on Capture is remembered on this phone.
 // V0.19 (review 20): the languages in one row along the bottom of the screen. Tap one: it lights up and SaDina says its name in it.
 const LANG_SAY = { en: 'English', fj: 'Vosa Vakaviti', hif: 'Hindi', rtm: 'Fäeag Rotuạm', all: 'All four languages' };
-const langBar = () => `<div class="langbar" role="radiogroup" aria-label="${isText() ? 'Writing in' : 'Speaking'}"><small>${isText() ? 'Writing in' : 'Speaking'}</small><div>${Object.entries(LANG_SHORT).map(([k, l]) => `<button class="lchip ${curLang() === k ? 'on' : ''}" role="radio" aria-checked="${curLang() === k}" data-lang="${k}">${k === 'all' ? 'All' : l}</button>`).join('')}</div></div>`;
+const langBar = () => cfg?.englishOnly ? '' : `<div class="langbar" role="radiogroup" aria-label="${isText() ? 'Writing in' : 'Speaking'}"><small>${isText() ? 'Writing in' : 'Speaking'}</small><div>${Object.entries(LANG_SHORT).map(([k, l]) => `<button class="lchip ${curLang() === k ? 'on' : ''}" role="radio" aria-checked="${curLang() === k}" data-lang="${k}">${k === 'all' ? 'All' : l}</button>`).join('')}</div></div>`;
 const pickLang = (k, again) => { localStorage.setItem('sadina_lang_' + me.id, k); again(); if (!isText()) sayIt(LANG_SAY[k], { lang: k === 'all' ? 'en' : k, token: token(), server: !!cfg?.providers?.tts?.configured }).catch(() => {}); toast(`${isText() ? 'Writing' : 'Speaking'} ${LANG_SHORT[k]}`); };
 const LANG_SHORT = { en: 'English', fj: 'Vakaviti', hif: 'Hindi', rtm: 'Rotuman', all: 'All four' };   // V1.1: Hindi back, Rotuman added, and "All four"
 const DICTATE = { en: 'en-GB', fj: 'en-GB', hif: 'hi-IN', rtm: 'en-GB', all: 'en-GB' };
 const isText = () => me?.profile === 'text';   // V1.1: typing only, no mic
-const curLang = () => { const l = localStorage.getItem('sadina_lang_' + me.id); return LANG_SHORT[l] ? l : LANG_SHORT[me.lang] ? me.lang : 'en'; };
+const curLang = () => { if (cfg?.englishOnly) return 'en'; const l = localStorage.getItem('sadina_lang_' + me.id); return LANG_SHORT[l] ? l : LANG_SHORT[me.lang] ? me.lang : 'en'; };
 
 // V0.21.2: for Report a problem: the last screen before Settings, and the last error the app hit
 let lastScreen = 'home', lastProblem = '';
@@ -182,7 +182,7 @@ function setChatBadge(n) { const b = document.querySelector('#nav [data-tab=chat
 async function renderHome() {
   let c = null, chat = null, strip = null, team = []; try { [c, chat, strip, team] = await Promise.all([api('/clock'), api('/chat/threads'), can.review() ? api('/daily/strip').catch(() => null) : null, can.review() ? api('/users').catch(() => []) : []]); } catch {}
   // V0.15.1: a manager sees their own organisation; V0.15.2: the admin sees everyone, grouped by organisation
-  team = (team || []).filter(u => u.active && u.id !== me.id && (can.admin() || (u.org || '') === (me.org || '')));
+  team = (team || []).filter(u => u.active && u.id !== me.id && ((can.admin() && (!cfg.noVat || /matanataki/i.test(u.org || ''))) || (u.org || '') === (me.org || '')));   // V0.22.1: Matanataki's admin sees Matanataki on Home
   const teamOrgs = [...new Set(team.map(u => u.org || 'No organisation'))].sort((a, b) => (b === (me.org || '')) - (a === (me.org || '')) || a.localeCompare(b));
   if (tab !== 'home') return;
   const t = c ? { none: 'Not clocked in', in: `In since ${c.events.filter(e => e.kind === 'in' || e.kind === 'break_end').pop()?.local}`, break: 'On break', out: `Finished at ${c.lastOut}` }[c.state] : '';
@@ -194,20 +194,20 @@ async function renderHome() {
   const wasVoice = localStorage.getItem('sadina_wasvoice_' + me.id) === '1';
   $('#view').innerHTML = `<div class="home home3 ${mgr ? 'home5' : ''}"><div class="hello">Bula ${esc(me.name.split(' ')[0])}!</div>
     ${wasVoice ? `<button class="tovoice" id="home-tovoice"><span class="hcoin">${micCoin()}</span><b>Back to voice only</b></button>` : ''}
-    ${mgr && strip?.type === 'general' ? `<button class="mstrip" data-go="daily"><span><small>Spent today</small><b>${$$(strip.spent)}</b></span><span><small>Month to date</small><b>${$$(strip.month)}</b></span>
-      <span class="${strip.toReimburse > 0 ? 'neg' : ''}"><small>To reimburse</small><b>${$$(strip.toReimburse)}</b></span><span><small>Working now</small><b>${strip.working} of ${strip.staff}</b></span></button>` : ''}
+    ${mgr && strip?.type === 'general' ? `<button class="mstrip ${strip.pending != null ? 'mat' : ''}" data-go="daily"><span><small>Spent today</small><b>${$$(strip.spent)}</b></span><span><small>${strip.pending != null ? 'Spent month to date' : 'Month to date'}</small><b>${$$(strip.month)}</b></span>
+      <span class="${strip.toReimburse > 0 ? 'neg' : ''}"><small>To reimburse</small><b>${$$(strip.toReimburse)}</b></span>${strip.pending != null ? `<span data-go="receipts"><small>Pending approval</small><b>${strip.pending}</b></span>` /* V0.22.1: Matanataki */ : `<span><small>Working now</small><b>${strip.working} of ${strip.staff}</b></span>`}</button>` : ''}
     ${mgr && strip && strip.type !== 'general' ? `<button class="mstrip" data-go="daily"><span><small>Sales today</small><b>${strip.hasTakings ? $$(strip.takings) : '–'}</b></span><span><small>Costs</small><b>${$$(strip.costs)}</b></span>
       <span class="${strip.net < 0 ? 'neg' : ''}"><small>Difference</small><b>${strip.hasTakings ? $$(strip.net) : '–'}</b></span><span><small>VAT today</small><b>${$$(strip.vat)}</b></span></button>` : ''}
-    ${mgr && team.length ? `<div class="teamrow" aria-label="Your team"><small>${can.admin() ? 'Everyone' : 'Your team'}: tap someone to see their timesheets, schedule, receipts and notes</small><div class="tavs">${teamOrgs.flatMap(o => team.filter(u => (u.org || 'No organisation') === o)).map(u => `<button class="tav" data-person="${esc(u.id)}">${avatar(u)}<span>${esc(u.firstName || u.name.split(' ')[0])}</span>${teamOrgs.length > 1 ? `<i class="torg">${esc((u.org || 'No organisation').replace(/\s+(Pte|Ltd|Limited|Co-?operative|Community).*$/i, ''))}</i>` : ''}</button>`).join('')}</div></div>` : ''}
+    ${mgr && team.length ? `<div class="teamrow" aria-label="Your team">${cfg.noVat ? '' : `<small>${can.admin() ? 'Everyone' : 'Your team'}: tap someone to see their timesheets, schedule, receipts and notes</small>`}<div class="tavs">${teamOrgs.flatMap(o => team.filter(u => (u.org || 'No organisation') === o)).map(u => `<button class="tav" data-person="${esc(u.id)}">${avatar(u)}<span>${esc(u.firstName || u.name.split(' ')[0])}</span>${teamOrgs.length > 1 || (cfg.noVat && can.admin()) ? `<i class="torg">${esc((u.org || 'No organisation').replace(/\s+(Pte|Ltd|Limited|Co-?operative|Community).*$/i, ''))}</i>` : ''}</button>`).join('')}</div></div>` : ''}
     ${tile('notes', noteCoin(), 'Notes', me.notes?.open ? `${me.notes.open} to do` : '', 0)}
     ${tile('time', clockCoin(), 'Schedule &amp; timesheets', esc(t), 0)}
     ${tile('receipts', receiptCoin(), 'Receipts', '', waiting('receipts'))}
-    ${mgr && strip?.type === 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
-    ${mgr && strip?.type !== 'general' ? tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0) + tile('daily', reportCoin(), 'Daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
+    ${mgr && strip?.type === 'general' ? (cfg.noVat ? '' : tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0)) + tile('daily', reportCoin(), 'Daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
+    ${mgr && strip?.type !== 'general' ? (cfg.noVat ? '' : tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0)) + tile('daily', reportCoin(), 'Daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
     ${!mgr && me.dailyType === 'general' ? tile('daily', reportCoin(), 'Today\'s report', 'Add a comment for the manager', 0) : ''}</div>`;
   setChatBadge(chat?.unread || 0);
   $('#home-tovoice')?.addEventListener('click', toVoiceOnly);
-  document.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+  document.querySelectorAll('[data-go]').forEach(b => b.onclick = (e) => { e.stopPropagation(); go(b.dataset.go); });
   document.querySelectorAll('[data-person]').forEach(b => b.onclick = () => openPerson(b.dataset.person));
 }
 // The note box on Receipts. V0.13 (review notes 12 and 16): the same three buttons as Notes (mic, keyboard, sand dollar), and its own words.
@@ -377,8 +377,8 @@ async function drawTodos() {
   el.querySelectorAll('[data-clear]').forEach(b => b.onclick = () => patch(b.dataset.clear, { status: 'cleared' }, 'Cleared'));
   el.querySelectorAll('[data-undo]').forEach(b => b.onclick = () => patch(b.dataset.undo, { status: 'open' }));
   // V0.20.4: a done note deleted for good
-  el.querySelectorAll('[data-tdel]').forEach(b => b.onclick = async () => { const i = done.find(x => x.id === b.dataset.tdel); if (!i || !confirm(`Delete "${i.text}" for good?`)) return;
-    try { await api('/todos/' + i.id, { method: 'DELETE' }); toast('Deleted'); } catch (e) { toast(e.message); } drawTodos(); });
+  el.querySelectorAll('[data-tdel]').forEach(b => b.onclick = async () => { const i = done.find(x => x.id === b.dataset.tdel); if (!i || !confirm(aw(`Delete "${i.text}" for good?`))) return;
+    try { await api('/todos/' + i.id, { method: 'DELETE' }); toast(aw('Deleted')); } catch (e) { toast(e.message); } drawTodos(); });
   el.querySelectorAll('[data-week]').forEach(b => b.onclick = () => { schedFor = schedFor === b.dataset.week ? null : b.dataset.week; drawTodos(); });
   el.querySelectorAll('[data-tf]').forEach(b => b.onclick = () => { todoFilter = b.dataset.tf; drawTodos(); });
   el.querySelectorAll('[data-simadd]').forEach(b => b.onclick = () => { const i = simAsk.find(x => x.id === b.dataset.simadd); simAsk = simAsk.filter(x => x !== i); patch(i.id, { groupId: i.similar.id }, 'Added to “' + i.similar.text + '”'); });
@@ -945,7 +945,7 @@ async function renderThread() {
     ${info ? `<div class="gbar"><div class="gmem">${info.members.map(m => `<span class="gm" title="${esc(m.name)}">${avatar(m, 'av sm')}<span>${esc(m.id === me.id ? 'You' : m.name.split(' ')[0])}</span></span>`).join('')}</div>
       <div class="row"><button class="btn alt sm" id="g-add">＋ Add people</button><button class="btn alt sm" id="g-ren">✎ Rename</button><button class="btn alt sm" id="g-leave">Leave</button>${me.role === 'admin' ? '<button class="btn bad sm" id="g-del">Delete group</button>' : ''}</div></div>` : ''}
     <div class="msgs" id="msgs"></div>
-    <div class="chatbar two"><textarea id="c-text" rows="2" placeholder="${isText() ? 'Type a message' : 'Type, or talk'}"></textarea>
+    <div class="chatbar two">${cfg.noVat && !cfg.englishOnly && !isText() ? `<div class="clang" role="radiogroup" aria-label="I am speaking"><small>I am speaking</small>${Object.entries(LANG_SHORT).filter(([k]) => k !== 'all' || curLang() === 'all').map(([k, l]) => `<button class="lchip ${curLang() === k ? 'on' : ''}" role="radio" aria-checked="${curLang() === k}" data-cl="${k}">${l}</button>`).join('')}</div>` : ''}<textarea id="c-text" rows="2" placeholder="${isText() ? 'Type a message' : 'Type, or talk'}"></textarea>
       <div class="cbtns"><label class="cattach" aria-label="Send a photo or video">📷<span>Photo or video</span><input type="file" id="c-file" accept="image/*,video/*" hidden></label><span class="cgap"></span>
       ${isText() ? '' : `<button class="bigbtn mic small" id="c-mic" aria-label="Talk"><span class="disc">${micCoin()}</span></button>`}
       <button class="bigbtn sun small" id="c-kb" aria-label="Type"><span class="disc">${keyboardCoin()}</span></button>
@@ -970,18 +970,19 @@ async function renderThread() {
       // V0.20 (review 25): a deleted message, and reactions under each message; tap a message for the reactions (and Delete, for managers)
       if (m.deleted) return `${sep}<div class="msg ${m.mine ? 'mine' : ''} gone"><span>🚫 Message deleted by ${esc(m.deletedBy)}</span></div>`;
       const reacts = (m.reactions || []).length ? `<div class="mreacts ${m.mine ? 'mine' : ''}">${m.reactions.map(x => `<button class="rx ${x.mine ? 'on' : ''}" data-rx="${esc(m.id)}" data-e="${x.e}">${x.e}${x.n > 1 ? ' ' + x.n : ''}</button>`).join('')}</div>` : '';
-      const acts = msgOpen === m.id ? `<div class="mact ${m.mine ? 'mine' : ''}">${['👍', '👎', '❤️', '😂', '🙂'].map(e => `<button data-rx="${esc(m.id)}" data-e="${e}" aria-label="React ${e}">${e}</button>`).join('')}${m.media && m.media.kind !== 'gone' && !m.deleted ? `<button class="msavebtn" data-msave="${esc(m.media.id)}" data-mk="${m.media.kind}">⬇ Save ${m.media.kind === 'video' ? 'video' : 'photo'}</button>` : ''}${can.review() ? `<button class="mdel" data-mdel="${esc(m.id)}">🗑 Delete</button>` : ''}</div>` : '';
-      return `${sep}<div class="msg ${m.mine ? 'mine' : ''}" data-msg="${esc(m.id)}">${m.mine || !many ? '' : `<b class="mfrom">${esc(m.fromName)}</b>`}${m.voiceId ? `<button class="mplay" data-v="${esc(m.voiceId)}" aria-label="Play">▶</button>` : ''}${m.media ? mediaHtml(m.media) : ''}${m.text ? `<span>${esc(m.text)}</span>` : ''}${m.original ? `<details class="mtr"><summary>Translated from ${esc(m.translatedFrom || 'another language')}${/Vakaviti|Rotuman/.test(m.translatedFrom || '') ? ', may not be exact' : ''}</summary>${esc(m.original)}</details>` : ''}<span class="mtime">${esc(new Date(m.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}${m.mine && !many ? `<span class="ticks ${m.read ? 'read' : ''}" aria-label="${m.read ? 'Read' : 'Sent'}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></div>${reacts}${acts}`; }).join('')
+      const acts = msgOpen === m.id ? `<div class="mact ${m.mine ? 'mine' : ''}">${['👍', '👎', '❤️', '😂', '🙂'].map(e => `<button data-rx="${esc(m.id)}" data-e="${e}" aria-label="React ${e}">${e}</button>`).join('')}${m.media && m.media.kind !== 'gone' && !m.deleted ? `<button class="msavebtn" data-msave="${esc(m.media.id)}" data-mk="${m.media.kind}">⬇ Save ${m.media.kind === 'video' ? 'video' : 'photo'}</button>` : ''}${can.review() ? `<button class="mdel" data-mdel="${esc(m.id)}">🗑 ${aw('Delete')}</button>` : ''}</div>` : '';
+      return `${sep}<div class="msg ${m.mine ? 'mine' : ''}" data-msg="${esc(m.id)}">${m.mine || !many ? '' : `<b class="mfrom">${esc(m.fromName)}</b>`}${m.voiceId ? `<button class="mplay" data-v="${esc(m.voiceId)}" aria-label="Play">▶</button>` : ''}${m.media ? mediaHtml(m.media) : ''}${m.text ? `<span>${esc(m.text)}</span>` : ''}${m.original ? `<details class="mtr"><summary>Translated from ${esc(m.translatedFrom || 'another language')}${/Vakaviti|Rotuman/.test(m.translatedFrom || '') || ['fj', 'rtm'].includes(me.lang) ? ', may not be exact' : ''}</summary>${esc(m.original)}</details>` : ''}<span class="mtime">${esc(new Date(m.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }))}${m.mine && !many ? `<span class="ticks ${m.read ? 'read' : ''}" aria-label="${m.read ? 'Read' : 'Sent'}">${m.read ? '✓✓' : '✓'}</span>` : ''}</span></div>${reacts}${acts}`; }).join('')
       : `<p class="mute" style="text-align:center">No messages yet. Say bula!</p>`;
     document.querySelectorAll('.mplay').forEach(b => b.onclick = (e) => { e.stopPropagation(); playVoice(b.dataset.v, b); });
     wireMedia($('#msgs'));
     // V0.20 (review 25): tap a message for 👍 👎 ❤️ 😂 🙂 (and Delete, for managers); tap a reaction under a message to add or take off yours
     document.querySelectorAll('[data-msg]').forEach(b => b.onclick = (e) => { if (e.target.closest('details,a,button')) return; msgOpen = msgOpen === b.dataset.msg ? null : b.dataset.msg; seen = ''; keepScroll = true; load(); });
     document.querySelectorAll('[data-rx]').forEach(b => b.onclick = async () => { try { await api(`/chat/${encodeURIComponent(th.id)}/${encodeURIComponent(b.dataset.rx)}/react`, { method: 'POST', json: { emoji: b.dataset.e } }); msgOpen = null; seen = ''; keepScroll = true; load(); } catch (e) { toast(e.message); } });
-    document.querySelectorAll('[data-mdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this message for everyone? It shows as "Message deleted by ' + me.name + '".')) return; try { await api(`/chat/${encodeURIComponent(th.id)}/${encodeURIComponent(b.dataset.mdel)}`, { method: 'DELETE' }); msgOpen = null; seen = ''; keepScroll = true; load(); toast('Deleted'); } catch (e) { toast(e.message); } });
+    document.querySelectorAll('[data-mdel]').forEach(b => b.onclick = async () => { if (!confirm(aw('Delete this message for everyone? It shows as "Message deleted by ' + me.name + '".'))) return; try { await api(`/chat/${encodeURIComponent(th.id)}/${encodeURIComponent(b.dataset.mdel)}`, { method: 'DELETE' }); msgOpen = null; seen = ''; keepScroll = true; load(); toast(aw('Deleted')); } catch (e) { toast(e.message); } });
     const el = $('#msgs'); if (!keepScroll) { el.scrollTop = el.scrollHeight; window.scrollTo(0, document.body.scrollHeight); } keepScroll = false;
   };
   const send = async (body) => { try { await api('/chat/' + encodeURIComponent(th.id), { method: 'POST', ...body }); seen = ''; await load(); } catch (e) { toast(e.message); } };
+  document.querySelectorAll('[data-cl]').forEach(b => b.onclick = () => { localStorage.setItem('sadina_lang_' + me.id, b.dataset.cl); document.querySelectorAll('[data-cl]').forEach(x => { const on = x === b; x.classList.toggle('on', on); x.setAttribute('aria-checked', on); }); });   // V0.22.2: what the mic listens for
   $('#c-kb').onclick = () => { $('#c-text').focus(); };   // V0.20 (review 27): the keyboard button opens the keyboard
   // V0.21.4: the box grows with what you type (up to about half the screen)
   const grow = () => { const t = $('#c-text'); if (!t) return; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight + 4, innerHeight * 0.45) + 'px'; };
@@ -1154,7 +1155,7 @@ function receiptDetails(x, pages) {
     ['Paid by', [x.payment_method, x.card_last4 ? 'card ending ' + x.card_last4 : ''].filter(Boolean).join(', ')], ['Cash given', x.amount_tendered != null ? money(x.amount_tendered) : ''], ['Change', x.change_given != null ? money(x.change_given) : ''],
     ['TIN', x.tin], ['Photos read', pages > 1 ? `${pages} photos` : '']].filter(([, v]) => v);
   const rows = items.map(i => `<tr><td>${i.qty && i.qty !== 1 ? esc(i.qty) + ' × ' : ''}${esc(i.description)}</td><td class="n">${money(i.amount)}</td></tr>`).join('');
-  const tot = [['Subtotal', x.subtotal], ['Discount', x.discount], [`VAT${x.vat_rate_percent ? ' ' + x.vat_rate_percent + '%' : ''}`, x.vat_amount]].filter(([, v]) => v != null).map(([k, v]) => `<tr><td class="mute">${k}</td><td class="n">${money(v)}</td></tr>`).join('');
+  const tot = [['Subtotal', x.subtotal], ['Discount', x.discount], ...(cfg.noVat ? [] : [[`VAT${x.vat_rate_percent ? ' ' + x.vat_rate_percent + '%' : ''}`, x.vat_amount]])].filter(([, v]) => v != null).map(([k, v]) => `<tr><td class="mute">${k}</td><td class="n">${money(v)}</td></tr>`).join('');
   return `<details class="rd"><summary>Receipt details${items.length ? ` · ${items.length} item${items.length > 1 ? 's' : ''}` : ''}</summary>
     <div class="kv">${kv.map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join('')}</div>
     ${rows || tot ? `<table>${rows}${tot}<tr class="tot"><td>Total</td><td class="n">${money(x.total)}</td></tr></table>` : ''}</details>`;
@@ -1185,9 +1186,9 @@ function renderDrafts() {
       <div class="row">${field(d, 'done', 'Done?', 'text', ['Y', 'N'])}${field(d, 'actual_start', 'Actual start', 'time')}${field(d, 'actual_end', 'Actual end', 'time')}</div>`;
     else if (d.kind === 'rock_update') body = `${field(d, 'rock', 'Rock (number or words from title)')}${field(d, 'status', 'Status', 'text', STATUSES)}${field(d, 'notes', 'Notes')}`;
     else if (d.kind === 'petty_cash_in') body = `<div class="row">${field(d, 'date', 'Date', 'date')}${field(d, 'amount', 'Cash in ($)', 'number')}</div>${field(d, 'party', 'Received from')}${field(d, 'description', 'Description')}`;
-    else body = `<div class="row">${field(d, 'date', 'Date', 'date', null, need)}${field(d, 'amount', 'Total incl VAT', 'number', null, need)}${field({ ...d, currency: d.currency || 'FJD' }, 'currency', 'Currency', 'text', ['FJD', 'NZD', 'AUD', 'USD'])}</div>${field(d, 'party', 'Paid to', 'text', null, need)}${field(d, 'description', 'Description', 'text', null, need)}
+    else body = `<div class="row">${field(d, 'date', 'Date', 'date', null, need)}${field(d, 'amount', cfg.noVat ? 'Total' : 'Total incl VAT', 'number', null, need)}${field({ ...d, currency: d.currency || 'FJD' }, 'currency', 'Currency', 'text', ['FJD', 'NZD', 'AUD', 'USD'])}</div>${field(d, 'party', 'Paid to', 'text', null, need)}${field(d, 'description', 'Description', 'text', null, need)}
       <div class="row">${field(d, 'category', 'Category', 'text', me.cats, need)}${d.kind === 'reimbursement' ? field(d, 'paid_with', 'Paid with', 'text', PAID_WITH, need) : ''}</div>
-      <div class="row">${field(d, 'receipt_no', 'Receipt #')}${field(d, 'vat_charged', 'VAT charged?', 'text', ['Y', 'N'])}${field(d, 'vat_amount', 'VAT ($)', 'number')}</div>`;
+      <div class="row">${field(d, 'receipt_no', 'Receipt #')}${cfg.noVat ? '' : field(d, 'vat_charged', 'VAT charged?', 'text', ['Y', 'N']) + field(d, 'vat_amount', 'VAT ($)', 'number')}</div>`;
     const pages = d._pages || 1;
     const thumbs = d.receiptId ? `<div class="thumbs">${[...Array(pages)].map((_, i) => `<img class="thumb" alt="Receipt photo ${i + 1}" src="/api/receipts/${d.receiptId}/image${tokenQ()}&n=${i + 1}">`).join('')}</div>` : '';
     const rcpt = m ? `<div style="margin-top:8px">${thumbs}${(d._notes || []).map(n => `<div class="note">${esc(n)}</div>`).join('')}
@@ -1238,7 +1239,7 @@ async function saveDraft(d) {
 }
 
 // ---------- ledger ----------
-const OVERRIDE_REASONS = ['Checked against paper receipt', 'Small difference, accepted', 'Photo unclear, paper receipt seen', 'VAT checked by hand'];
+const OVERRIDE_REASONS = ['Checked against paper receipt', 'Small difference, accepted', 'Photo unclear, paper receipt seen', 'VAT checked by hand'], overrideReasons = () => OVERRIDE_REASONS.filter(r => !cfg.noVat || !/VAT/.test(r));
 let ledgerKind = 'reimbursement', open = null, approving = null, editing = null;
 const receiptCache = {};
 async function loadReceipt(id) { if (!id) return null; if (!(id in receiptCache)) { try { receiptCache[id] = await api('/receipts/' + id); } catch { receiptCache[id] = null; } } return receiptCache[id]; }
@@ -1271,9 +1272,9 @@ function editForm(e) {
   const d = { ...e }, isMoney = e.kind === 'reimbursement' || e.kind === 'petty_cash_out';
   if (!isMoney) return '';
   return `<div class="card" style="background:#fffdfa" data-edit="${e.id}"><b>Fix details</b>
-    <div class="row">${field(d, 'date', 'Date', 'date')}${field(d, 'amount', 'Total incl VAT', 'number')}${field({ ...d, currency: d.currency || 'FJD' }, 'currency', 'Currency', 'text', ['FJD', 'NZD', 'AUD', 'USD'])}</div>${field(d, 'party', 'Paid to')}${field(d, 'description', 'Description')}
+    <div class="row">${field(d, 'date', 'Date', 'date')}${field(d, 'amount', cfg.noVat ? 'Total' : 'Total incl VAT', 'number')}${field({ ...d, currency: d.currency || 'FJD' }, 'currency', 'Currency', 'text', ['FJD', 'NZD', 'AUD', 'USD'])}</div>${field(d, 'party', 'Paid to')}${field(d, 'description', 'Description')}
     <div class="row">${field(d, 'category', 'Category', 'text', me.cats)}${e.kind === 'reimbursement' ? field(d, 'paid_with', 'Paid with', 'text', PAID_WITH) : ''}</div>
-    <div class="row">${field(d, 'receipt_no', 'Receipt #')}${field(d, 'vat_charged', 'VAT charged?', 'text', ['Y', 'N'])}${field(d, 'vat_amount', 'VAT ($)', 'number')}</div>
+    <div class="row">${field(d, 'receipt_no', 'Receipt #')}${cfg.noVat ? '' : field(d, 'vat_charged', 'VAT charged?', 'text', ['Y', 'N']) + field(d, 'vat_amount', 'VAT ($)', 'number')}</div>
     <div class="row" style="margin-top:10px"><button class="btn sm" data-editsave="${e.id}">Save changes</button><button class="btn alt sm" data-editcancel>Cancel</button></div></div>`;
 }
 function detail(e) {
@@ -1285,7 +1286,7 @@ function detail(e) {
   const confirmApprove = approving === e.id ? `<div class="flagbox"><h3>Before you approve</h3>${(e.flags || []).length ? `<div>You are confirming you checked:</div>${(e.flags || []).map(f => `<div class="f">• ${esc(f.msg)}</div>`).join('')}` : ''}
     ${failed ? `<label class="switch"><input type="checkbox" id="ap-ovr" aria-label="Override and accept"> Override and accept</label>
       <div class="mute">A receipt check failed. Turn this on to accept it anyway, and pick a reason. The reason is kept in the audit log.</div>
-      <div class="chips" id="ap-reasons">${OVERRIDE_REASONS.map(r => `<button class="chip" data-reason="${esc(r)}">${esc(r)}</button>`).join('')}</div>
+      <div class="chips" id="ap-reasons">${overrideReasons().map(r => `<button class="chip" data-reason="${esc(r)}">${esc(r)}</button>`).join('')}</div>
       <input id="ap-why" placeholder="Or type a reason" style="margin-top:6px">` : `<label>Note (optional)</label><input id="ap-note" placeholder="Checked against the paper receipt">`}
     <div class="row" style="margin-top:10px"><button class="btn ok sm" data-approveok="${e.id}">${failed ? '✓ Override and approve' : '✓ Check and approve'}</button><button class="btn alt sm" data-approvecancel>Cancel</button></div></div>` : '';
   // V0.16: a manager sent it back (resubmit) or asked a question (explain)
@@ -1295,7 +1296,7 @@ function detail(e) {
   return `<div style="margin-top:8px;border-top:1px solid var(--line);padding-top:8px">${qbox}
     ${e.description ? `<div>${esc(e.description)}</div>` : ''}${e.notes ? `<div class="mute">${esc(e.notes)}</div>` : ''}
     ${flagBox(e)}${e.reviewed ? `<div class="mute">✓ Checked by ${esc(e.reviewed.by)}${e.reviewed.note ? ': ' + esc(e.reviewed.note) : ''}</div>` : ''}
-    ${isMoney ? `<div class="mute">Receipt # ${esc(e.receipt_no || '–')} · VAT ${esc(e.vat_charged || '?')}${e.vat_amount != null ? ' ' + money(e.vat_amount) : ''} · ${e.kind === 'reimbursement' ? esc(e.paid_with || 'Paid with: missing') : 'petty cash'}</div>${checksHtml(e.verification)}
+    ${isMoney ? `<div class="mute">Receipt # ${esc(e.receipt_no || '–')}${cfg.noVat ? '' : ` · VAT ${esc(e.vat_charged || '?')}${e.vat_amount != null ? ' ' + money(e.vat_amount) : ''}`} · ${e.kind === 'reimbursement' ? esc(e.paid_with || 'Paid with: missing') : 'petty cash'}</div>${checksHtml(e.verification)}
       ${e.receiptId ? `<div class="thumbs">${[...Array(pages)].map((_, i) => `<img class="thumb" alt="Receipt photo ${i + 1}" src="/api/receipts/${e.receiptId}/image${tokenQ()}&n=${i + 1}">`).join('')}</div>${receiptDetails(rc?.extracted, pages)}` : ''}` : ''}
     ${e.voiceId ? `<div><audio controls preload="none" src="/api/voice/${e.voiceId}/audio${tokenQ()}" style="width:100%;margin-top:6px"></audio></div>` : ''}
     ${editing === e.id ? editForm(e) : ''}${confirmApprove}
@@ -1305,7 +1306,7 @@ function detail(e) {
       ${isMoney && can.approve() && e.state === 'approved' ? `<button class="btn alt sm" data-unapprove="${e.id}">Unapprove</button>` : ''}
       ${e.kind === 'reimbursement' && can.markPaid() && e.state === 'approved' ? `<button class="btn sm" data-paid="${e.id}">Mark paid</button>` : ''}
       ${can.review() && e.needsReview && !e.reviewed && approving !== e.id ? `<button class="btn alt sm" data-review="${e.id}">Mark checked</button>` : ''}
-      ${mine && e.state === 'submitted' ? `<button class="btn bad sm" data-del="${e.id}">Delete</button>` : ''}</div></div>`;
+      ${mine && e.state === 'submitted' ? `<button class="btn bad sm" data-del="${e.id}">${aw('Delete')}</button>` : ''}</div></div>`;
 }
 function wireActions(redraw) {
   const on = (sel, fn) => document.querySelectorAll(sel).forEach(b => b.onclick = async (ev) => { ev.stopPropagation(); try { await fn(b); } catch (e) { toast(e.message); } redraw(); });
@@ -1341,7 +1342,7 @@ function wireActions(redraw) {
   on('[data-unapprove]', (b) => api(`/entries/${b.dataset.unapprove}/unapprove`, { method: 'POST', json: {} }));
   on('[data-paid]', (b) => api(`/entries/${b.dataset.paid}/paid`, { method: 'POST', json: {} }));
   on('[data-review]', (b) => { const note = prompt('Note (optional)', '') ?? ''; return api(`/entries/${b.dataset.review}/review`, { method: 'POST', json: { note } }); });
-  on('[data-del]', (b) => confirm('Delete this entry?') && api('/entries/' + b.dataset.del, { method: 'DELETE' }));
+  on('[data-del]', (b) => confirm(aw('Delete this entry?')) && api('/entries/' + b.dataset.del, { method: 'DELETE' }));
 }
 
 // ---------- V0.12: the money part of the Receipts page ----------
@@ -1351,8 +1352,8 @@ let ledgerWho = null;   // V0.21.1: managers start on their team's receipts, eve
 async function drawMoney() {
   const el = $('#lower'); if (!el) return;
   // V0.13.2: the VAT card only loads when its small VAT button is open
-  let [all, q, v] = await Promise.all([api('/entries'), can.review() ? api('/review-queue') : [], can.approve() && vatOpen ? api('/vat' + (vatAsOf ? '?asOf=' + vatAsOf : '')).catch(() => null) : null]).catch(e => { toast(e.message); return [[], [], null]; });
-  let vr = null; if (can.approve() && vatOpen) { const f = filesState(); vr = await api(`/vat/receipts?from=${f.from}&to=${f.to}`).catch(() => null); }
+  let [all, q, v] = await Promise.all([api('/entries'), can.review() ? api('/review-queue') : [], can.approve() && !cfg.noVat && vatOpen ? api('/vat' + (vatAsOf ? '?asOf=' + vatAsOf : '')).catch(() => null) : null]).catch(e => { toast(e.message); return [[], [], null]; });
+  let vr = null; if (can.approve() && !cfg.noVat && vatOpen) { const f = filesState(); vr = await api(`/vat/receipts?from=${f.from}&to=${f.to}`).catch(() => null); }
   if (tab !== 'receipts') return;
   q = q.filter(e => e.kind !== 'event');   // V0.13: Receipts checks money records only (shifts are checked on Schedules and timesheets)
   await Promise.all([...q, ...all.filter(e => e.id === open)].filter(e => e.receiptId).map(e => loadReceipt(e.receiptId)));
@@ -1367,7 +1368,7 @@ async function drawMoney() {
   // V0.13 (review note 14): swipe left on a receipt that can still be deleted to show a red Delete button.
   const card = (e, extra = '') => { const inner = `<div class="item"><div><b>${esc(e.party || e.description || 'Record')}</b><span class="mute">${esc(e.date)} · ${esc(e.category || (e.kind === 'petty_cash_in' ? 'cash in' : ''))}${e.ownerId !== me.id ? ' · ' + esc(e.ownerName) : ''}</span></div>
     <div style="text-align:right"><b>${money(e.amount, e.currency)}</b>${e.kind === 'petty_cash_in' ? '' : pill(e)}</div></div>${open === e.id ? detail(e) : ''}${extra}`;
-    return e.canDelete ? `<div class="card swipe" data-id="${e.id}" data-party="${esc(e.party || e.description || 'this')}"><button class="swipe-del" data-sdel="${e.id}">Delete</button><div class="swipe-body">${inner}</div></div>` : `<div class="card" data-id="${e.id}">${inner}</div>`; };
+    return e.canDelete ? `<div class="card swipe" data-id="${e.id}" data-party="${esc(e.party || e.description || 'this')}"><button class="swipe-del" data-sdel="${e.id}">${aw('Delete')}</button><div class="swipe-body">${inner}</div></div>` : `<div class="card" data-id="${e.id}">${inner}</div>`; };
   // V0.13 (review note 15): the number to check is an orange dot with the number in white, so it is hard to miss.
   el.innerHTML = `${can.review() ? `<h2 class="sect">To check ${q.length ? `<span class="obadge" aria-label="${q.length} to check">${q.length}</span>` : ''}</h2>${q.length && q.some(e => e.canDelete) ? '<div class="mute swipehint">Swipe left on a receipt to delete it.</div>' : ''}${q.map(e => card(e, e.transcript && open === e.id ? `<div class="mute" style="margin-top:6px">They said: “${esc(e.transcript)}”</div>` : '')).join('') || '<div class="card mute">Nothing to check. ✓</div>'}` : ''}
     <h2 class="sect">Expenditure ledger</h2>
@@ -1376,16 +1377,16 @@ async function drawMoney() {
     <div class="mute" style="margin:2px 2px 4px">This month${mineOnly ? ', mine' : `, ${esc(me.org || 'team')}`}</div>
     <div class="sum"><div><b>${mSpent}</b><span class="mute">${ledgerKind === 'petty' ? 'paid out' : 'spent'}</span></div><div><b>${mApproved}</b><span class="mute">approved</span></div><div><b>${mWaiting}</b><span class="mute">waiting</span></div></div>
     <div class="mute" style="margin:6px 2px 8px">All time: ${total} ${ledgerKind === 'petty' ? 'paid out' : 'claimed'}${bal != null ? ` · float balance ${money(bal)}` : ''} · ${spent.filter(e => e.needsReview && !e.reviewed).length} to check</div>
-    ${mineOnly && (me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && me.org)) ? `<div style="text-align:right;margin:-2px 0 8px"><button class="btn bad sm" id="lg-clearmine">🗑 Clear all my receipts</button></div>` : ''}
+    ${mineOnly && !(cfg.noVat && cfg.started) && (me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && me.org)) ? `<div style="text-align:right;margin:-2px 0 8px"><button class="btn bad sm" id="lg-clearmine">🗑 Clear all my receipts</button></div>` : ''}
     ${list.map(e => card(e)).join('') || '<p class="mute">Nothing yet.</p>'}
     <div class="row" style="justify-content:center;gap:10px">${pageShare('rx-me', 'Receipts')}${can.review() ? pageShare('rx-team', esc(me.org || 'Team')) : ''}</div>
-    ${can.approve() ? `<button class="btn alt sm pshare" id="vat-toggle" aria-expanded="${vatOpen}">VAT ${vatOpen ? '▴' : '▾'}</button>${vatOpen ? simpleVat(vr, v) : ''}` : ''}`;
+    ${can.approve() && !cfg.noVat ? `<button class="btn alt sm pshare" id="vat-toggle" aria-expanded="${vatOpen}">VAT ${vatOpen ? '▴' : '▾'}</button>${vatOpen ? simpleVat(vr, v) : ''}` : ''}`;
   el.querySelectorAll('[data-lk]').forEach(b => b.onclick = () => { ledgerKind = b.dataset.lk; drawMoney(); });
   el.querySelectorAll('[data-lw]').forEach(b => b.onclick = () => { ledgerWho = b.dataset.lw; drawMoney(); });
   el.querySelectorAll('.card[data-id] .item').forEach(it => it.onclick = () => { const c = it.closest('.card'); if (c.classList.contains('opened') || Date.now() - (c._swiped || 0) < 500) return closeSwipes(el); const id = c.dataset.id; open = open === id ? null : id; approving = null; editing = null; drawMoney(); });
   wireSwipe(el, async (id, party) => {
-    const st = list.find(x => x.id === id)?.state; if (!confirm(`Delete the ${party} receipt${st && st !== 'submitted' ? `, which is ${st === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`)) return closeSwipes(el);
-    try { await api('/entries/' + id, { method: 'DELETE' }); toast('Deleted'); if (open === id) open = null; } catch (e) { toast(e.message); }
+    const st = list.find(x => x.id === id)?.state; if (!confirm(aw(`Delete the ${party} receipt${st && st !== 'submitted' ? `, which is ${st === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`))) return closeSwipes(el);
+    try { await api('/entries/' + id, { method: 'DELETE' }); toast(aw('Deleted')); if (open === id) open = null; } catch (e) { toast(e.message); }
     drawMoney();
   });
   // V0.21.2: a clean slate for my own receipts (the admin, managers and C-suite). Type your first name to confirm.
@@ -1491,7 +1492,7 @@ function peopleCard(users, roles) {
     <label>Mobile (for the invite by text message)</label><input name="phone" type="tel" inputmode="tel" value="${esc(u.phone || '')}" placeholder="+679 912 3456"><label>Organisation</label>${orgField('name="org"', u.org || '')}
     <label>Title</label><input name="title" value="${esc(u.title || '')}" placeholder="Operations Associate">
     <div class="row"><div><label>Role</label>${fixedRole(u) ? `<input value="${esc(u.roleLabel)}" readonly title="Only the admin can change this role">` : sel('roleName', rolesFor(u), u.roleLabel)}</div><div><label>Profile</label>${sel('profile', profiles, u.profile === 'text' ? 'full' : u.profile)}</div></div>
-    <label>Usual language</label>${sel('lang', langs, u.lang)}
+    <label>Usual language${/matanataki/i.test(u.org || '') ? (cfg.englishOnly ? ' (Matanataki is in English for now)' : ' (chat messages reach them in this)') : ''}</label>${sel('lang', langs, u.lang)}
     <label>SaDina's voice${u.profile === 'voice' ? ' (reads their messages and read-backs to them)' : ''}</label>${sel('voice', [['', 'Chosen on their phone'], ...Object.entries(VOICES).map(([k, x]) => [k, x.label])], u.voice || '')}
     ${pwOk(u) ? `<label>New password (leave empty to keep)</label><input name="pin" type="text" autocomplete="off" autocapitalize="off" placeholder="At least 8 characters">` : `<div class="mute" style="margin-top:8px">To give a manager a new password, tap Send invite: the link goes to their own email or phone.</div>`}
     ${boss && u.id !== me.id ? `<label class="switch go" style="font-weight:600"><input type="checkbox" name="active" ${u.active ? 'checked' : ''} style="accent-color:var(--ok)"> Can sign in</label>` : ''}
@@ -1499,7 +1500,7 @@ function peopleCard(users, roles) {
   return `<div class="card org"><b>Users</b>${orgList}
     ${orgs.map(o => `<h3>${esc(o)}</h3>${users.filter(u => orgName(u) === o).map(u => `<div class="person"><div class="top"><div class="pwho">${avatar(u)}<div><b>${esc(u.firstName)} ${esc(u.lastName)}</b>${u.id !== me.id && (admin || (u.org || '') === (me.org || '')) ? ` <button class="linkbtn" data-person="${esc(u.id)}">Records ›</button>` : ''}${u.active ? '' : ' <span class="pill none">off</span>'}${consent(u)}<div class="mute">${esc(u.roleLabel)}${u.title ? ' · ' + esc(u.title) : ''} · ${u.profile === 'voice' ? 'voice only' : 'voice and text'}</div>${u.email || u.phone ? `<div class="mute">${esc([u.email, u.phone].filter(Boolean).join(' · '))}</div>` : ''}</div></div></div>
       ${mayEdit(u) && u.profile === 'voice' ? `<button class="btn sm" data-toboth="${u.id}" style="margin:4px 0">Switch ${esc(u.firstName || u.name)} to voice and text</button>` : ''}
-      ${mayEdit(u) ? `<div class="acts"><button class="btn alt sm" data-pedit="${u.id}">✎ Edit</button><button class="btn alt sm" data-invite="${u.id}">Send invite</button><button class="btn alt sm" data-signout="${u.id}">Sign out everywhere</button>
+      ${mayEdit(u) ? `<div class="acts"><button class="btn alt sm" data-pedit="${u.id}">✎ Edit</button><button class="btn alt sm" data-invite="${u.id}">Send invite</button><button class="btn alt sm" data-signout="${u.id}">Sign out everywhere</button>${admin && u.id !== me.id && u.role !== 'admin' && /matanataki/i.test(u.org || '') ? `<button class="btn bad sm" style="color:#fff" data-uremove="${u.id}">Remove</button>` : ''}
       ${boss ? `<label class="switch go" style="margin:0 0 0 auto"><input type="checkbox" data-auto="${u.id}" ${(u.autonomy || 0) >= 1 ? 'checked' : ''} aria-label="Assistant for ${esc(u.firstName || u.name)}"><span>Assistant</span></label>` : ''}</div>` : ''}
       ${editPerson === u.id ? form(u) : ''}
 </div>`).join('')}`).join('')}
@@ -1548,6 +1549,15 @@ async function sheetStyleCard(org) {
   draw();
 }
 // V0.18 (review 8): the admin sees when the data was last copied, and where
+// V0.22.1: after Matanataki has started from zero, its records are archived, never deleted. The words on the screen say so.
+const archOn = () => !!(cfg.noVat && cfg.started);
+const aw = (s, on = archOn()) => on ? s.replace(/ The photo goes too\./, '').replace(/ This cannot be undone\./, ' It goes to the archive, and can be put back.').replace(/ for good/g, '').replace(/ It is gone for them too\./, ' It can be put back.').replace(/Deleted/g, 'Archived').replace(/Delete/g, 'Archive') : s;
+async function archiveCard() {
+  const box = $('#arch-list'); let list; try { list = await api('/archive'); } catch (e) { return toast(e.message); }
+  const K = { receipt: 'Receipt', shift: 'Schedule', message: 'Message', group: 'Group chat', note: 'Note', report: 'Daily report' };
+  box.innerHTML = list.map(a => `<div class="item" style="cursor:default"><span><b>${esc(K[a.kind] || a.kind)}</b><br>${esc(a.label)}<br><span class="mute">${esc(a.by)} · ${esc(dname(a.at.slice(0, 10)))}</span></span><button class="btn alt sm" data-arest="${esc(a.id)}">Put back</button></div>`).join('') || '<p class="mute">Nothing is archived.</p>';
+  box.querySelectorAll('[data-arest]').forEach(b => b.onclick = async () => { try { await api(`/archive/${b.dataset.arest}/restore`, { method: 'POST', json: {} }); toast('Put back'); } catch (e) { toast(e.message); } archiveCard(); });
+}
 function backupCard(b) {
   const when = b.at ? new Date(b.at).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : 'never';
   return `<div class="card"><b>Backup</b>
@@ -1555,7 +1565,9 @@ function backupCard(b) {
     <div class="mute">Copies go to ${esc(b.dest)}. SaDina makes one by itself every day while it runs.</div>
     <div class="${b.encrypted ? 'mute' : 'warnbox'}" style="margin-top:6px">${b.encrypted ? `🔒 Encrypted (key ${esc(b.keyId || 'set')}). Nobody can open these copies without the key, so keep it in a password manager.` : '🔓 Not encrypted. Anyone who gets the backup folder can read it. Ask for help to run npm run backup-key and set BACKUP_KEY.'}</div>
     ${b.sameDisk ? '<div class="mute">This folder is on the same Mac, so it does not help if the Mac is lost. Ask for help to point BACKUP_DIR at an external drive or iCloud Drive.</div>' : ''}
-    <button class="btn alt" id="bk-now" style="width:100%;margin-top:8px">Back up now</button></div>`;
+    <button class="btn alt" id="bk-now" style="width:100%;margin-top:8px">Back up now</button></div>
+    <div class="card"><b>Matanataki launch</b><div class="mute" style="margin-top:6px">${cfg.started ? `✓ Matanataki started from zero on ${esc(new Date(cfg.started).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }))}. This cannot be done again.` : 'Starts Matanataki from zero. This can be done only once. Only the people and the setup stay. Other organisations are not touched. A backup is made first.'}</div>
+    ${cfg.started ? '' : `<button class="btn bad" id="launch-clear" style="color:#fff;width:100%;margin-top:8px">Start Matanataki from zero</button>`}</div>`;
 }
 // ---------- V0.21.2: Report a problem (everyone) and Problems (the admin) ----------
 const SCREEN_NAME = { home: 'Home', chat: 'Chat', receipts: 'Receipts', time: 'Schedule & timesheets', daily: 'Daily Report', gmonth: 'Monthly Report', vat: 'VAT', notes: 'Notes', files: 'Shares', account: 'Account', person: 'Person', people: 'Users' };
@@ -1821,7 +1833,7 @@ async function renderMore() {
     <div class="stack" style="margin-top:10px">${me.profile === 'voice' ? `<button class="btn" id="tovoice">${micCoin()} Back to voice only</button><button class="btn alt" id="toboth">Switch to voice and text</button>` : `<button class="btn alt" id="tovoice">${micCoin()} Switch to voice only</button>`}<button class="btn alt" id="howto">Profile and language</button>
       ${me.perms?.editPeople ? `<button class="btn alt" id="users">👥 Users</button>` : ''}
       <button class="btn alt" id="out">Sign out</button></div></div>
-  ${me.role === 'admin' ? `<div class="card"><b>📊 Metrics</b><div class="mute">Who uses SaDina, how often and for how long, from which country and device, and failed sign-ins. Only you see this.</div><button class="btn alt" id="m-open" style="width:100%;margin-top:8px">Open metrics</button></div>` : ''}<div id="wt-card"></div>${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
+  ${archOn() && can.orgAdmin() ? `<div class="card"><b>Archive</b><div class="mute">Receipts, notes, shifts and report lines that were taken off${me.role === 'admin' ? ', and chat messages and groups' : ''}. Nothing is deleted for good.</div><button class="btn alt" id="arch-open" style="width:100%;margin-top:8px">Show the archive</button><div id="arch-list"></div></div>` : ''}${me.role === 'admin' ? `<div class="card"><b>📊 Metrics</b><div class="mute">Who uses SaDina, how often and for how long, from which country and device, and failed sign-ins. Only you see this.</div><button class="btn alt" id="m-open" style="width:100%;margin-top:8px">Open metrics</button></div>` : ''}<div id="wt-card"></div>${problemCards()}${assistantCard}${cfg.backup ? backupCard(cfg.backup) : ''}${me.role === 'admin' ? `<div class="card"><b>Group chats</b><div class="mute">Every group, including ones you are not in. Delete removes it for everyone.</div><div id="gc-box"><button class="btn alt" id="gc-open" style="width:100%;margin-top:8px">Show the group chats</button></div></div>` : ''}${me.role === 'admin' || me.role === 'ceo' ? `<div class="card"><b>Daily report and spreadsheets</b><div class="mute">The type of daily report (Hospitality or General), and the spreadsheets' colours, columns and daily report parts, for ${me.role === 'admin' ? 'each organisation' : esc(me.org || 'your organisation')}.</div><div id="ss-box"><button class="btn alt" id="ss-open" style="width:100%;margin-top:8px">Set up the daily report and spreadsheets</button></div></div>` : ''}`;
   $('#ss-open')?.addEventListener('click', () => sheetStyleCard());
   wireProblems(); drawWorkTypesCard();
   $('#m-open')?.addEventListener('click', () => go('metrics'));
@@ -1831,6 +1843,11 @@ async function renderMore() {
     box.querySelectorAll('[data-gdel]').forEach(b => b.onclick = async () => { if (!confirm(`Delete the group "${b.dataset.gname}" for everyone? All its messages and recordings are removed. This cannot be undone.`)) return;
       try { await api('/chat/groups/' + encodeURIComponent(b.dataset.gdel), { method: 'DELETE' }); toast('Group deleted'); groupsCard(); } catch (e) { toast(e.message); } }); };
   $('#gc-open')?.addEventListener('click', groupsCard);
+  $('#arch-open')?.addEventListener('click', archiveCard);
+  $('#launch-clear')?.addEventListener('click', async () => { try {
+    const x = await api('/launch'), typed = prompt(`This deletes, for ${x.orgs.join(' and ')}:\n\n${x.receipts} receipts and petty cash records (approved and paid too)\n${x.chats} chat messages and ${x.groups} groups\n${x.notes} notes and ${x.todos} to-dos\n${x.clock} clock times and ${x.events} schedule entries\n${x.reports} daily report entries, and all Rocks\n\nThis can be done ONLY ONCE. If you need the hours for pay, download them first. People stay. A backup is made first.\n\nType Matanataki to confirm.`);
+    if (typed == null) return;
+    const r = await withBusy('Backing up, then clearing', () => api('/launch/clear', { method: 'POST', json: { confirm: typed } })); cfg.started = new Date().toISOString(); toast('Matanataki now starts from zero'); renderMore(); } catch (e) { toast(e.message); } });
   $('#bk-now')?.addEventListener('click', async () => { try { const r = await withBusy('Making a backup', () => api('/backup', { method: 'POST', json: {} })); cfg.backup = r.backup; toast('Backup done'); renderMore(); } catch (e) { toast(e.message); } });
   // V0.13.2: tap a voice to choose it and hear it
   wireTextSize($('#view'));
@@ -1895,6 +1912,8 @@ async function renderUsers() {
     $('#u-link').scrollIntoView({ block: 'center', behavior: 'smooth' });
   };
   document.querySelectorAll('[data-invite]').forEach(b => b.onclick = async () => { const u = users.find(x => x.id === b.dataset.invite); try { showInvite(u?.firstName || u?.name || 'them', await withBusy('Sending the invite', () => api(`/users/${b.dataset.invite}/invite`, { method: 'POST', json: {} }))); } catch (e) { toast(e.message); } });
+  // V0.22.1: the admin removes someone from Matanataki
+  document.querySelectorAll('[data-uremove]').forEach(b => b.onclick = async () => { const u = users.find(x => x.id === b.dataset.uremove), n = `${u.firstName} ${u.lastName}`.trim(); if (!confirm(`Remove ${n} from SaDina?\n\nThey cannot sign in and come off every list. Hours they worked stay in past reports until you start from zero. You cannot undo this in the app.`)) return; try { await api(`/users/${u.id}/remove`, { method: 'POST', json: {} }); toast(`${n} removed`); } catch (e) { toast(e.message); } redraw(); });
   document.querySelectorAll('[data-signout]').forEach(b => b.onclick = async () => { const u = users.find(x => x.id === b.dataset.signout); if (!confirm(`Sign ${u?.firstName || u?.name || 'them'} out on every phone? They sign in again with their password or a new invite.`)) return; try { const r = await api(`/users/${b.dataset.signout}/signout`, { method: 'POST', json: {} }); toast(r.sessions ? `Signed out on ${r.sessions} phone${r.sessions === 1 ? '' : 's'}` : 'They were not signed in anywhere'); } catch (e) { toast(e.message); } });
   document.querySelectorAll('[data-toboth]').forEach(b => b.onclick = async () => { try { await api('/users/' + b.dataset.toboth, { method: 'PATCH', json: { profile: 'full' } }); toast('Switched to voice and text. It shows next time their phone opens SaDina.'); redraw(); } catch (e) { toast(e.message); } });
   $('#u-add')?.addEventListener('click', async () => {
@@ -2067,8 +2086,9 @@ async function renderPerson() {
   // Receipts: each with its photo (tap for full size) and its own Approve, Resubmit and Ask buttons
   const status = (e) => e.state === 'paid' ? 'Paid' : e.state === 'approved' ? `Approved${e.approvedBy ? ' by ' + esc(e.approvedBy) : ''}` : e.query?.open ? (e.query.why === 'explain' ? 'Asked to explain' : 'Sent back to resubmit') : e.query?.answer ? 'Answered: check again' : e.toCheck ? 'To check' : 'To approve';
   // V0.20.6: the admin has a bin on every receipt (approved and paid too), and "Clear all" for a clean slate
+  const pArch = !!cfg.started && /matanataki/i.test(P.org || '');   // V0.22.1: this person's records are archived, not deleted
   const adminDel = me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && !!me.org && (P.org || '') === me.org);   // V0.21.2: managers and C-suite in their organisation
-  const rc = (adminDel ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn bad sm" id="rc-clear">🗑 Clear all of ${esc(P.name.split(' ')[0])}'s receipts</button></div>` : '') + r.receipts.map(e => { const open = personOpenRc === e.id;
+  const rc = (adminDel && !pArch ? `<div class="row" style="justify-content:flex-end;margin-bottom:8px"><button class="btn bad sm" id="rc-clear">🗑 Clear all of ${esc(P.name.split(' ')[0])}'s receipts</button></div>` : '') + r.receipts.map(e => { const open = personOpenRc === e.id;
     return `<div class="rcard ${e.state === 'submitted' ? 'wait' : ''}"><div class="rtop">${adminDel ? `<button class="sact bin rcbin" data-rcdel="${esc(e.id)}" aria-label="Delete this record">${BIN_SVG}</button>` : ''}${e.receiptId ? `<button class="rphoto" data-zoom="${esc(e.receiptId)}" data-pages="${e.pages || 1}" aria-label="See the receipt full size"><img alt="Receipt" src="/api/receipts/${e.receiptId}/image${tokenQ()}"><span>🔍</span></button>` : '<div class="rphoto none">No photo</div>'}
       <div style="flex:1;min-width:0"><b class="ramt">${e.kind === 'petty_cash_in' ? '+' : ''}${money(e.amount, e.currency)}</b>${e.currency && e.currency !== 'FJD' ? ` <span class="curtag">${esc(e.currency)}</span>` : ''} ${esc(e.party)}<div class="mute">${esc(dname(e.date))} · ${esc(e.kindName)}${e.category ? ' · ' + esc(e.category) : ''}${e.vat != null ? ` · VAT ${$$(e.vat)}` : ''}</div>${e.description ? `<div class="mute">${esc(e.description)}</div>` : ''}
         <div class="st ${e.state === 'submitted' ? 'bad' : 'okc'}">${status(e)}</div>
@@ -2093,14 +2113,14 @@ async function renderPerson() {
   document.querySelectorAll('[data-tsday]').forEach(b => b.onclick = () => { personOpenRc = personOpenRc === 'ts:' + b.dataset.tsday ? null : 'ts:' + b.dataset.tsday; renderPerson(); });
   // V0.20.3: the pencil opens that day to change it; the bin takes the shift off (they are told)
   document.querySelectorAll('[data-rcdel]').forEach(b => b.onclick = async () => { const e = r.receipts.find(x => x.id === b.dataset.rcdel); if (!e) return;
-    if (!confirm(`Delete ${money(e.amount, e.currency)} ${e.party || ''} (${dname(e.date)})${e.state !== 'submitted' ? `, which is ${e.state === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`)) return;
-    try { await api('/entries/' + encodeURIComponent(e.id), { method: 'DELETE' }); toast('Deleted'); } catch (err) { toast(err.message); } renderPerson(); });
+    if (!confirm(aw(`Delete ${money(e.amount, e.currency)} ${e.party || ''} (${dname(e.date)})${e.state !== 'submitted' ? `, which is ${e.state === 'paid' ? 'paid' : 'approved'}` : ''}? The photo goes too. This cannot be undone.`, pArch))) return;
+    try { await api('/entries/' + encodeURIComponent(e.id), { method: 'DELETE' }); toast(aw('Deleted', pArch)); } catch (err) { toast(err.message); } renderPerson(); });
   $('#rc-clear')?.addEventListener('click', async () => { const first = P.name.split(' ')[0];
     const typed = prompt(`This deletes ALL of ${P.name}'s receipts, reimbursements and petty cash, from every month, approved and paid too, with their photos. It cannot be undone.\n\nType ${first} to confirm.`);
     if (typed == null) return;
     try { const x = await api(`/people/${encodeURIComponent(P.id)}/clear-receipts`, { method: 'POST', json: { confirm: typed } }); toast(`Deleted ${x.deleted} record${x.deleted === 1 ? '' : 's'}`); } catch (err) { toast(err.message); } renderPerson(); });
-  document.querySelectorAll('[data-ptdel]').forEach(b => b.onclick = async () => { if (!confirm('Delete this done note for good? It is gone for them too.')) return;
-    try { await api('/todos/' + encodeURIComponent(b.dataset.ptdel), { method: 'DELETE' }); toast('Deleted'); } catch (e) { toast(e.message); } renderPerson(); });
+  document.querySelectorAll('[data-ptdel]').forEach(b => b.onclick = async () => { if (!confirm(aw('Delete this done note for good? It is gone for them too.', pArch))) return;
+    try { await api('/todos/' + encodeURIComponent(b.dataset.ptdel), { method: 'DELETE' }); toast(aw('Deleted', pArch)); } catch (e) { toast(e.message); } renderPerson(); });
   document.querySelectorAll('[data-pshift]').forEach(b => b.onclick = (ev) => { ev.stopPropagation(); const e = r.schedule.find(x => x.id === b.dataset.pshift); if (e) { personOpenRc = 'sd:' + e.date; renderPerson(); } });
   document.querySelectorAll('[data-pshiftdel]').forEach(b => b.onclick = async (ev) => { ev.stopPropagation(); const e = r.schedule.find(x => x.id === b.dataset.pshiftdel); if (!e || !confirm(`Take ${P.name.split(' ')[0]}'s shift off on ${dname(e.date)}, ${e.start}–${e.end}? They are told.`)) return;
     try { await api('/shifts/' + e.id, { method: 'DELETE' }); toast('Shift taken off'); } catch (err) { toast(err.message); } renderPerson(); });
@@ -2164,7 +2184,7 @@ async function renderVatSoFar() {
       <div class="mute">${p.daysWithTakings} day${p.daysWithTakings === 1 ? '' : 's'} with takings entered${p.receiptsWithoutVat ? ` · ${p.receiptsWithoutVat} receipt${p.receiptsWithoutVat === 1 ? '' : 's'} with no VAT shown` : ''}</div></div>`).join('')}
     <div class="card mute">Sales come from the takings on the Daily report; purchases from receipts. This is an estimate to watch day by day. The VAT return is worked out from your accounts (Xero).</div>
     <button class="btn alt" id="v-more" style="width:100%">VAT on receipts and the Xero replay</button>`;
-  $('#v-more').onclick = () => { vatOpen = true; go('receipts'); };
+  if (cfg.noVat) $('#v-more').remove(); else $('#v-more').onclick = () => { vatOpen = true; go('receipts'); };
 }
 // ---------- V0.15: the Daily report (managers): costs against takings, day by day. From Nathan's Naivuatolu Cafe draft (v2). ----------
 let dailyDay = null, dailyOrg = null, dailyDraft = null, dailyText = '';
@@ -2183,6 +2203,7 @@ async function renderDaily() {
   $('#view').innerHTML = backBar('Daily Report') + `
     ${r.orgs ? `<select id="d-org" style="margin-bottom:8px">${r.orgs.map(o => `<option ${o === r.org ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>` : ''}
     <div class="dnav"><button class="btn alt sm" id="d-prev" aria-label="Day before">‹</button><input type="date" id="d-day" value="${esc(r.day)}" max="${esc(r.today)}"><button class="btn alt sm" id="d-next" aria-label="Day after" ${today ? 'disabled' : ''}>›</button>${today ? '' : '<button class="btn alt sm" id="d-today">Today</button>'}</div>
+    ${cfg.noVat && can.admin() && !/matanataki/i.test(r.org || '') ? `<button class="btn alt sm" id="d-vat" style="margin-bottom:8px">VAT for ${esc(r.org)}</button>` : ''}
     <div class="mute" style="margin:0 2px 8px">${esc(S.cafeName || r.org)}${S.managerName ? ` · ${esc(S.managerName)}${S.managerTitle ? ', ' + esc(S.managerTitle) : ''}` : ''}${r.opened ? ` · open ${esc(r.opened)}–${esc(r.closed || '…')}` : ''}${r.weather ? ` · ${esc(r.weather)}` : ''}</div>
     ${r.warnings.map(w => `<div class="dwarn">⚠ ${esc(w)}</div>`).join('')}
     <div class="card glance"><b>Day at a glance</b><div class="ggrid">
@@ -2245,6 +2266,7 @@ async function renderDaily() {
   $('#d-prev').onclick = () => go2(shift(-1)); $('#d-next').onclick = () => go2(shift(1)); $('#d-today')?.addEventListener('click', () => go2(r.today));
   $('#d-day').onchange = (e) => e.target.value && go2(e.target.value);
   $('#d-org')?.addEventListener('change', (e) => { dailyOrg = e.target.value; dailyDraft = null; reload(); });
+  $('#d-vat')?.addEventListener('click', () => { dailyOrg = r.org; go('vat'); });   // V0.22.1: the admin's way to another organisation's VAT
   $('#d-text').oninput = (e) => { dailyText = e.target.value; };
   $('#d-read').onclick = async () => { const text = $('#d-text').value.trim(); if (!text) return toast('Say or type what happened'); try { dailyDraft = await withBusy('Reading it', () => api('/daily/parse', { method: 'POST', json: body({ text }) })); if (!draftCount(dailyDraft)) toast('I could not find anything to fill in. Try the forms below.'); reload(); } catch (e) { toast(e.message); } };
   $('#d-mic')?.addEventListener('click', dailyMic);
@@ -2368,7 +2390,7 @@ async function renderGeneral(r) {
       <span>Staff hours (${g.staff} ${g.staff === 1 ? 'person' : 'people'})</span><b>${hmOf(g.hours)}</b><span>Comments</span><b>${g.comments}</b></div></div>
     ${r.atWork ? `<div class="card"><b>At work now</b> <span class="mute">${r.atWork.people.length ? `${r.atWork.people.length} ${r.atWork.people.length === 1 ? 'person' : 'people'} at work · ${hmOf(r.atWork.hoursToday)} worked so far today` : 'Nobody is at work right now'}</span>
       ${r.atWork.people.map(p => `<div class="drow"><div><b>${esc(p.name)}</b>${p.role ? ` <span class="mute">${esc(p.role)}</span>` : ''}<div class="mute">On since ${esc(p.since)}${p.onBreak ? ' · <b>on a break</b>' : ''}</div></div><div class="dright"><b>${hmOf(p.hours)}</b><span class="mute">worked</span></div></div>`).join('')}</div>` : ''}
-    ${r.monthToDate ? `<div class="card glance"><div class="ggrid"><span><b>Spent month to date</b> <span class="mute">${esc(dname(r.monthToDate.from))} to ${esc(dname(r.day))}</span></span><b>${money2(r.monthToDate.spent)}</b></div></div>` : ''}
+    ${r.monthToDate ? `<div class="card glance"><div class="ggrid"><span><b>Spent month to date</b> <span class="mute">${esc(dname(r.monthToDate.from))} to ${esc(dname(r.day))}</span></span><b>${money2(r.monthToDate.spent)}</b>${/matanataki/i.test(r.org || '') ? `<span><b>To reimburse month to date</b> <span class="mute">still owed</span></span><b>${money2(r.monthToDate.toReimburse)}</b>` : ''}</div></div>` : ''}
     ${r.sentIn?.length ? `<div class="card"><b>Sent in ${today ? 'today' : 'this day'}, dated another day</b><div class="mute">These count on the date on the receipt. If a date is wrong, open the receipt and fix it.</div>
       ${r.sentIn.map(p => `<div class="drow"><div><b>${money2(p.amount)}</b> ${esc(p.paidTo || p.what || '')}<div class="mute">${esc(dname(p.date))} · ${esc([p.methodLabel, p.stateLabel].filter(Boolean).join(' · '))}</div></div><button class="btn alt sm" data-gday="${esc(p.date)}">Open day</button></div>`).join('')}</div>` : ''}
     <div class="card"><b>Comments</b><div class="mute">From the team. Each shows who wrote it and when. Staff add theirs from Home.</div>
@@ -2620,7 +2642,7 @@ function showWelcome(start = 0) {   // V0.13.1: Settings, Profile and language o
     { pic: seacoin({ cls: '' }), line: `Bula ${esc(me.name.split(' ')[0])}! SaDina keeps your work records for you.`, sub: 'Your hours, receipts and notes, all in one place.' },
     { pic: `<div class="w3">${chatCoin({ cls: '' })}${noteCoin({ cls: '' })}${clockCoin({ cls: '' })}${receiptCoin({ cls: '' })}</div>`, line: 'What you can do', sub: '<b>Team chat</b>: message anyone.<br><b>Notes</b>: say it, SaDina makes your to-do list.<br><b>Schedule</b>: clock in and out.<br><b>Receipts</b>: snap a photo.' },
     { pic: '', line: 'How do you like to use SaDina?', sub: '', choose: 'profile' },
-    { pic: '', line: 'Which language?', sub: 'You can change it any time.', choose: 'lang' },
+    ...(cfg.englishOnly ? [] : [{ pic: '', line: 'Which language?', sub: 'You can change it any time.', choose: 'lang' }]),
   ];
   let i = start, profile = me.profile === 'text' ? 'full' : me.profile, lang = LANG_SHORT[me.lang] ? me.lang : 'en';
   const bg = document.createElement('div'); bg.className = 'welcome';
