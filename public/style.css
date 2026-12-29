@@ -724,3 +724,9 @@ td.tsacts{white-space:nowrap}
 
 /* V0.22.2: what the chat mic listens for */
 .clang{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:0 0 6px}.clang small{color:var(--mute);font-size:calc(12px*var(--fs,1))}.clang .lchip{font:inherit;font-weight:600;font-size:calc(13px*var(--fs,1));padding:3px 9px;min-height:32px;flex:0 0 auto;width:auto}
+
+/* V0.22.4: names on the log-in page with their ✕, and the work planned on a shift */
+.pchip{display:inline-flex;align-items:stretch;max-width:100%}.pchip .chip{border-right:0;border-radius:99px 0 0 99px;padding-right:8px;overflow-wrap:anywhere;text-align:left}
+.pchipx{border:2px solid var(--brand);border-left:0;border-radius:0 99px 99px 0;background:#fff;color:#7E392F;font:inherit;font-weight:700;font-size:calc(15px*var(--fs,1));min-width:40px;min-height:40px;padding:0 12px 0 8px;cursor:pointer}
+.splan{display:block;font-weight:400;overflow-wrap:anywhere;white-space:normal}.wplan{background:#fffdf3;border:1px solid var(--line);border-radius:12px;padding:10px;margin-top:8px;font-weight:700;overflow-wrap:anywhere}
+.shplan{display:block;margin-top:8px}.shplan textarea{width:100%;margin-top:4px}

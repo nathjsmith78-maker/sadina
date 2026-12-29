@@ -1,7 +1,7 @@
 // App shell cache. API calls always go to the network.
 // V0.22 (speed, as in 0.21.9): the app's files come from the phone straight away, and are refreshed in the background.
 // Change C with each release, so every phone takes the new files.
-const C='sadina-0-22-3',F=['/','/app.js','/voice.js','/voices.js','/logo.js','/style.css','/manifest.json','/icon.svg','/fonts/baloo-2-latin-400-normal.woff2','/fonts/baloo-2-latin-600-normal.woff2','/fonts/baloo-2-latin-700-normal.woff2','/fonts/baloo-2-latin-800-normal.woff2'];
+const C='sadina-0-22-4',F=['/','/app.js','/voice.js','/voices.js','/logo.js','/style.css','/manifest.json','/icon.svg','/fonts/baloo-2-latin-400-normal.woff2','/fonts/baloo-2-latin-600-normal.woff2','/fonts/baloo-2-latin-700-normal.woff2','/fonts/baloo-2-latin-800-normal.woff2'];
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(F)))});
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==self.location.origin||u.pathname.startsWith('/api/')||u.pathname.startsWith('/export/'))return;

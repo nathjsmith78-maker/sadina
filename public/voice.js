@@ -19,7 +19,7 @@ const PROMPTS = {
     toBoth: 'Switch to voice and text? You will see words and buttons again.',
     sendIt: 'Send it?', sentTo: 'Sent to', notSent: 'Okay, not sent.', listInstead: 'Put it on your list instead?', addedList: 'Added to your list.',
     who: 'There is more than one person with that name. Please say the full name.', read: 'Read.', delivered: 'Sent, not read yet.', shared: 'Opening the share menu.',
-    workAsk: 'Tell me about your shift.', workSaved: 'Saved with your timesheet.', whereWork: 'Where were you working?', placeSaved: 'Thank you. Saved.',
+    workAsk: 'Tell me about your shift.', planAsk: 'You were down to work on', planDid: 'Is that what you did?', planFor: 'working on', workSaved: 'Saved with your timesheet.', whereWork: 'Where were you working?', placeSaved: 'Thank you. Saved.',
     noMsgs: 'No new messages. Tap the microphone to talk to the whole team.', reply: 'Tap the microphone to reply.', sent: 'Sent.', says: 'says', sentPhoto: 'sent a photo', sentVideo: 'sent a video', youSentPhoto: 'You sent a photo', youSentVideo: 'You sent a video', withWords: 'It says:', newMsg: 'New message.',
     groupName: 'What is the group called? Tap the microphone and say the name.', groupWho: 'Who is in the group? Tap the microphone and say their names.',
     groupNoOne: 'I could not find those names. Please say them again.', groupOk: 'Is that right?', groupMade: 'The group is made.', notMade: 'Okay, no group.',
@@ -218,7 +218,7 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
     body += `<div class="vnav"><button class="vsmall coin big" id="v-prev" aria-label="${schedSpan === 'week' ? 'Last week' : 'Last month'}">${ARROW(-1)}</button><button class="vsmall coin big" id="v-next" aria-label="${schedSpan === 'week' ? 'Next week' : 'Next month'}">${ARROW(1)}</button></div>`;
     subScreen(calendarCoin(), body, `<button class="vbtn mic" id="v-smic" aria-label="Say your schedule">${MIC}</button>
       <div class="vseg"><button id="v-wk" class="${schedSpan === 'week' ? 'on' : ''}">Week</button><button id="v-mo" class="${schedSpan === 'month' ? 'on' : ''}">Month</button></div>`);
-    const sayDay = (d) => { const st = dayState(by[d]); return say(`${dayWord(d)}, ${(by[d] || []).map(e => `${spokenTime(e.start)} to ${spokenTime(e.end)}${sayBrk(e)}`).join(', ') || P(lang, 'schedOff')}${st ? `, ${st.say}` : ''}.`); };
+    const sayDay = (d) => { const st = dayState(by[d]); return say(`${dayWord(d)}, ${(by[d] || []).map(e => `${spokenTime(e.start)} to ${spokenTime(e.end)}${sayBrk(e)}${e.plan ? `, ${P(lang, 'planFor')} ${e.plan}` : ''}`).join(', ') || P(lang, 'schedOff')}${st ? `, ${st.say}` : ''}.`); };
     root.querySelectorAll('[data-d]').forEach(b => {
       const d = b.dataset.d;
       b.onclick = () => { closeActs(); stopSpeaking(); sayDay(d); };
@@ -712,7 +712,17 @@ export function startVoiceHome({ root, api, token, me, cfg, toast, signOut, shar
     ask(k, c.next.length > 1 ? 'out' : null);
   }
   // V1.1: after finishing for the day, "What did you work on today?" by voice. Skip goes home.
-  function workAsk() {
+  // V0.22.4 (Matanataki): the work written on the schedule is read out first. Yes saves it; no asks for the shift in their own words.
+  async function workAsk() {
+    let plan = ''; if (cfg.noVat) try { plan = (await api('/clock/plan')).plan; } catch {}
+    if (!plan) return tellShift();
+    confirmScreen(`${P(lang, 'planAsk')}: ${plan}. ${P(lang, 'planDid')}`, async (yes) => {
+      if (!yes) return tellShift();
+      try { await api('/clock/note', { method: 'POST', json: { planned: true } }); await say(P(lang, 'workSaved')); } catch (e) { toast(e.message); }
+      home();
+    });
+  }
+  function tellShift() {
     screen(`<div class="vtitle">${CLK}</div><button class="vbtn mic" id="v-wmic" aria-label="Answer">${MIC}</button>
       <div class="vrow"><button class="vsmall coin big" id="v-hear" aria-label="Hear again">${HEAR}</button><button class="vsmall coin big" id="v-skip" aria-label="Skip">${SKIP}</button></div>`);
     q('#v-hear').onclick = () => say(P(lang, 'workAsk'));

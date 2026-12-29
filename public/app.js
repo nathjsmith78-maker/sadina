@@ -17,6 +17,7 @@ let cfg = null, me = null, tab = 'home', drafts = [], questions = [], noteText =
 // V0.13 (review note 16): the Notes box and the Receipts box each keep their own words.
 const boxText = () => tab === 'receipts' ? rcptText : noteText;
 const setBoxText = (v) => { if (tab === 'receipts') rcptText = v; else noteText = v; };
+const rxName = () => (cfg?.noVat ? 'Petty Cash' : 'Receipts');   // V0.22.4: what Matanataki calls the Receipts page
 const KIND = { reimbursement: 'Reimbursement (my money)', petty_cash_out: 'Petty cash – paid out', petty_cash_in: 'Petty cash – cash in', event: 'Calendar event', rock_update: 'Rock update' };
 const STATUSES = ['Not started', 'On track', 'Off track', 'Done'];
 const PAID_WITH = ['Personal card', 'Personal cash', 'Personal bank transfer'];
@@ -201,7 +202,7 @@ async function renderHome() {
     ${mgr && team.length ? `<div class="teamrow" aria-label="Your team">${cfg.noVat ? '' : `<small>${can.admin() ? 'Everyone' : 'Your team'}: tap someone to see their timesheets, schedule, receipts and notes</small>`}<div class="tavs">${teamOrgs.flatMap(o => team.filter(u => (u.org || 'No organisation') === o)).map(u => `<button class="tav" data-person="${esc(u.id)}">${avatar(u)}<span>${esc(u.firstName || u.name.split(' ')[0])}</span>${teamOrgs.length > 1 || (cfg.noVat && can.admin()) ? `<i class="torg">${esc((u.org || 'No organisation').replace(/\s+(Pte|Ltd|Limited|Co-?operative|Community).*$/i, ''))}</i>` : ''}</button>`).join('')}</div></div>` : ''}
     ${tile('notes', noteCoin(), 'Notes', me.notes?.open ? `${me.notes.open} to do` : '', 0)}
     ${tile('time', clockCoin(), 'Schedule &amp; timesheets', esc(t), 0)}
-    ${tile('receipts', receiptCoin(), 'Receipts', '', waiting('receipts'))}
+    ${tile('receipts', receiptCoin(), rxName(), '', waiting('receipts'))}
     ${mgr && strip?.type === 'general' ? (cfg.noVat ? '' : tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0)) + tile('daily', reportCoin(), 'Daily report', `Payments, staff hours, comments${strip.comments ? ` · ${strip.comments} today` : ''}`, 0) : ''}
     ${mgr && strip?.type !== 'general' ? (cfg.noVat ? '' : tile('vat', vatCoin(), 'VAT', 'Today, this week, month to date', 0)) + tile('daily', reportCoin(), 'Daily report', strip && !strip.hasTakings ? 'Takings not entered yet' : 'Costs against takings, day by day', 0) : ''}
     ${!mgr && me.dailyType === 'general' ? tile('daily', reportCoin(), 'Today\'s report', 'Add a comment for the manager', 0) : ''}</div>`;
@@ -466,7 +467,7 @@ async function renderFiles() {
     ${can.signOff() ? `<button class="btn alt" id="so" style="width:100%;margin-top:10px">✓ Sign off ${esc(signLabel)}</button><button class="btn alt sm" id="so-open" style="width:100%;margin-top:6px">Reopen ${esc(signLabel)}</button><div id="so-out" class="mute"></div>` : ''}</div>
     <div class="card flist">
       ${row(clockCoin(), 'Schedule', '/export/time?only=schedule')}${row(clockCoin(), 'Timesheets', '/export/time?only=timesheet')}
-      ${row(receiptCoin(), 'Receipts', '/export/receipts')}${row(noteCoin(), 'To-do list', '/export/todos')}</div>
+      ${row(receiptCoin(), rxName(), '/export/receipts')}${row(noteCoin(), 'To-do list', '/export/todos')}</div>
     <button class="btn" id="f-all" style="width:100%;min-height:56px;font-size:calc(18px*var(--fs,1))">${SHARE_SVG} Share all: full workbook</button>
     ${me.perms?.editPeople ? `<div class="card"><b>Company logo</b><div class="mute">Goes at the top of every spreadsheet and PDF for ${esc(me.org || 'your organisation')}.</div>
       ${cfg.logo ? `<img class="logoprev" src="/api/logo?${fileQ()}&v=${esc(cfg.logo.v)}" alt="Company logo">` : ''}
@@ -527,7 +528,7 @@ function shotsTray() {
 }
 function renderReceipts() {
   const target = activeReceiptDraft();
-  $('#view').innerHTML = backBar('Receipts') + `<div class="cap">
+  $('#view').innerHTML = backBar(rxName()) + `<div class="cap">
     ${shots.length ? shotsTray() : `<div class="photorow"><label class="bigphoto">${cameraCoin()}<span>Take a photo</span><input id="cam" type="file" accept="image/*" capture="environment" hidden></label>
     <label class="bigphoto">${photosCoin()}<span>From photos</span><input id="pick" type="file" accept="image/*" multiple hidden></label></div>`}
     ${target ? `<div class="mute" style="margin-top:8px"><b>Tell me about the ${esc(target.party || 'receipt')} receipt:</b> what it was for and how you paid.</div>` + noteBlock('&quot;Team dinner shopping, paid with my card&quot;', true)
@@ -594,7 +595,7 @@ const shiftActs = (id, attr = 'shift') => `<span class="sacts"><button class="sa
 const PENCIL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M14 6l4 4"/></svg>';
 const BIN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
 const evLine = (x) => x.category === 'Shift'
-  ? `<div class="wev shift"><span class="stime"><b>${esc(x.start || '')}${x.end ? '–' + esc(x.end) : ''}</b> Shift</span>${shiftActs(x.id)}</div>`
+  ? `<div class="wev shift"><span class="stime"><b>${esc(x.start || '')}${x.end ? '–' + esc(x.end) : ''}</b> Shift${x.plan ? `<span class="splan">${esc(x.plan)}</span>` : ''}</span>${shiftActs(x.id)}</div>`
   : `<div class="wev ${x.category === 'To-do' ? 'todo' : ''}"><b>${esc(x.start || '')}${x.end ? '–' + esc(x.end) : ''}</b> ${esc(x.title)}${x.category === 'To-do' ? ' ★' : ''}</div>`;
 const short = (t) => { if (!t) return ''; const h = +t.slice(0, 2), m = t.slice(3); return `${h % 12 || 12}${m === '00' ? '' : ':' + m}${h < 12 ? 'a' : 'p'}`; };   // 13:00 → 1p, 21:30 → 9:30p (fits a calendar square)
 function scheduleView(m, ev, days) {
@@ -641,6 +642,7 @@ function timesheetView(m) {
   const rowsHtml = rows.map(d => `<tr class="tap ${wait(d.ask) ? 'waiting' : ''}" data-tsme="${d.day}"><td>${esc(dname(d.day))}</td><td>${timesCell(d)}</td><td class="n">${workedCell(d)}</td>
       <td class="n tsacts">${has(d) ? `<button class="tbtn" data-tscp="${d.day}" aria-label="Copy ${esc(dname(d.day))}">⧉</button>` : ''}<button class="tbtn" data-hours="${d.day}" aria-label="Add or change hours on ${esc(dname(d.day))}">✎</button></td></tr>
       ${tsMeOpen === d.day ? `<tr><td colspan="4">${dayDetailHtml(d)}</td></tr>` : ''}${copyRow(d)}
+      ${cfg.noVat && (d.shift?.plan || (has(d) && !d.notes.length)) ? `<tr><td colspan="4">${d.shift?.plan ? `<div class="mute tsnote">Planned: ${esc(d.shift.plan)}</div>` : ''}${has(d) && !d.notes.length ? `<button class="btn alt sm" data-didwork="${d.day}">＋ What did you work on?</button>` : ''}</td></tr>` : ''}
       ${d.notes.length || d.changed.length || d.ask?.status === 'declined' ? `<tr><td colspan="4">${d.notes.length ? `<div class="mute tsnote">${esc(d.notes.map(n => n.text).join(' / '))}</div>` : ''}${d.changed.map(c => `<div class="mute tsnote">✎ ${esc(c)}</div>`).join('')}${d.ask?.status === 'declined' ? `<div class="mute tsnote">✕ ${esc(d.ask.decidedBy || 'A manager')} said no to ${esc(d.ask.start)}–${esc(d.ask.end)}.</div>` : ''}</td></tr>` : ''}`).join('');
   const days = spanDays(), wk0 = days[0];
   const weekChips = timeSpan === 'week' && rows.some(has) ? [-2, -1, 1, 2].map(k => isoAdd(wk0, 7 * k)).filter(t => t <= cfg.today) : [];
@@ -668,6 +670,7 @@ function timeEditor() {
     : t.days ? `<div class="dayset">${t.note ? `<div class="dwarn">${esc(t.note)}</div>` : ''}<div class="mute">${t.days.length} days, ${esc(dname(t.days[0]))} to ${esc(dname(t.days[t.days.length - 1]))}. Tap a day to leave it out.</div><div class="chips">${t.days.map(d => `<button class="chip ${t.off?.includes(d) ? '' : 'on'}" data-dset="${d}">${esc(dname(d))}</button>`).join('')}</div></div>`
       : `<div class="row"><div><label>${hours ? 'Day' : 'Date'}</label><input id="te-date" type="date" value="${esc(t.date || cfg.today)}" ${hours ? `max="${esc(cfg.today)}"` : ''}></div></div>`}
     ${t.plan ? '' : `<div class="row"><div><label>${hours ? 'Started' : 'Start'}</label><input id="te-start" type="time" value="${esc(t.start || '08:00')}"></div><div><label>${hours ? 'Finished' : 'End'}</label><input id="te-end" type="time" value="${esc(t.end || '16:00')}"></div></div>`}
+    ${!hours && !t.plan && cfg.noVat ? `<label>What will you be working on? (you can leave it blank)</label><textarea id="te-plan" rows="2" maxlength="300" placeholder="For example: planting at the nursery">${esc(t.work || '')}</textarea>` : ''}
     ${hours ? `<label>Why? (for your manager)</label><input id="te-note" value="${esc(t.note || '')}" placeholder="Forgot to clock out">` : ''}
     <div class="row" style="margin-top:10px"><button class="btn" id="te-save">${hours ? (selfFix() ? 'Save my hours' : 'Send to my manager') : t.plan ? `Save ${t.plan.filter(x => !x.off).length} to the schedule` : t.days ? `Save ${t.days.length - (t.off?.length || 0)} shifts` : 'Save shift'}</button><button class="btn alt" id="te-cancel">Cancel</button></div>
     ${!hours && t.id && t.date ? `<div class="copyday"><b>Copy ${esc(dname(t.date))} to</b><div class="chips">${[...Array(7)].map((_, i) => { const d = isoAdd(t.date, i + 1); return `<button class="chip" data-mycpd="${d}">${esc(new Date(d + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' }))}</button>`; }).join('')}</div>
@@ -691,12 +694,13 @@ function wireSchedule(m, ev) {
   wireMyCopy();
   $('#add-shift')?.addEventListener('click', () => { timeEdit = { what: 'shift', date: (timeSpan === 'month' && monthDay) || cfg.today }; renderTime(); });
   document.querySelectorAll('[data-mday]').forEach(b => b.onclick = () => { monthDay = monthDay === b.dataset.mday ? null : b.dataset.mday; renderTime(); });
-  document.querySelectorAll('[data-shift]').forEach(b => b.onclick = () => { const e = ev.find(x => x.id === b.dataset.shift); timeEdit = { what: 'shift', id: e.id, date: e.date, start: e.start, end: e.end }; myCopyDay = null; renderTime(); });
+  document.querySelectorAll('[data-shift]').forEach(b => b.onclick = () => { const e = ev.find(x => x.id === b.dataset.shift); timeEdit = { what: 'shift', id: e.id, date: e.date, start: e.start, end: e.end, work: e.plan || '' }; myCopyDay = null; renderTime(); });
   document.querySelectorAll('[data-shiftdel]').forEach(b => b.onclick = async () => { const e = ev.find(x => x.id === b.dataset.shiftdel); if (!e || !confirm(`Take off the shift on ${dname(e.date)}, ${e.start}–${e.end}?`)) return;
     try { await api('/shifts/' + e.id, { method: 'DELETE' }); toast('Shift taken off'); if (timeEdit?.id === e.id) timeEdit = null; } catch (err) { toast(err.message); } renderTime(); });
   const d = spanDays(); $('#share-sched').onclick = () => pageFile(`/export/time?only=schedule&from=${d[0]}&to=${d[d.length - 1]}`, 'Getting your schedule ready');
 }
 function wireTimesheet(m) {
+  document.querySelectorAll('[data-didwork]').forEach(b => b.onclick = () => { timeEdit = null; workAsk = { day: b.dataset.didwork }; workPlan = null; drawWorkAsk(); });   // V0.22.4
   $('#add-hours')?.addEventListener('click', () => { timeEdit = { what: 'hours', date: cfg.today }; tsCopyDay = null; renderTime(); });
   document.querySelectorAll('[data-tsme]').forEach(r => r.onclick = (e) => { if (e.target.closest('[data-hours],[data-tscp]')) return; tsMeOpen = tsMeOpen === r.dataset.tsme ? null : r.dataset.tsme; renderTime(); });
   document.querySelectorAll('[data-hours]').forEach(b => b.onclick = (e) => { e.stopPropagation(); const d = m.past.find(x => x.day === b.dataset.hours) || { day: b.dataset.hours };
@@ -720,8 +724,8 @@ function wireTimeEdit() {
   const t = timeEdit, hint = (x) => { const h = $('#tw-hint'); if (h) h.textContent = x; };
   $('#time-edit').scrollIntoView({ block: 'center', behavior: 'smooth' });
   $('#tw').oninput = (e) => { t.words = e.target.value; };
-  const keep = () => { if ($('#te-date')) t.date = $('#te-date').value; if ($('#te-start')) { t.start = $('#te-start').value; t.end = $('#te-end').value; } if ($('#te-note')) t.note = $('#te-note').value; };
-  ['#te-date', '#te-start', '#te-end', '#te-note'].forEach(k => $(k)?.addEventListener('change', keep));
+  const keep = () => { if ($('#te-date')) t.date = $('#te-date').value; if ($('#te-start')) { t.start = $('#te-start').value; t.end = $('#te-end').value; } if ($('#te-note')) t.note = $('#te-note').value; if ($('#te-plan')) t.work = $('#te-plan').value; };
+  ['#te-date', '#te-start', '#te-end', '#te-note', '#te-plan'].forEach(k => $(k)?.addEventListener('change', keep));
   const fill = (r) => {
     if (r.transcript) { t.words = r.transcript; $('#tw').value = r.transcript; }
     if (r.voiceId) t.voiceId = r.voiceId;
@@ -773,17 +777,18 @@ function wireTimeEdit() {
     try {
       if (t.what === 'shift' && t.days) {
         const days = t.days.filter(d => !t.off.includes(d)); if (!days.length) return toast('Pick at least one day');
-        const r = await withBusy(`Adding ${days.length} shifts`, () => api('/shifts/bulk', { method: 'POST', json: { days, start: t.start, end: t.end } }));
+        const r = await withBusy(`Adding ${days.length} shifts`, () => api('/shifts/bulk', { method: 'POST', json: { days, start: t.start, end: t.end, plan: t.work || '' } }));
         toast(`✓ ${r.added} shift${r.added === 1 ? '' : 's'} added${r.skipped ? ` (${r.skipped} already there)` : ''}`);
         if (timeSpan === 'week' && !spanDays().includes(days[0])) { timeSpan = 'month'; localStorage.setItem('sadina_timespan', 'month'); }
         if (timeSpan === 'month') { const t0 = new Date(cfg.today + 'T12:00:00'), d0 = new Date(days[0] + 'T12:00:00'); monthOffset = (d0.getFullYear() - t0.getFullYear()) * 12 + d0.getMonth() - t0.getMonth(); }
       } else if (t.what === 'shift') {
-        await api(t.id ? '/shifts/' + t.id : '/shifts', { method: t.id ? 'PATCH' : 'POST', json: { date: t.date, start: t.start, end: t.end } });
+        await api(t.id ? '/shifts/' + t.id : '/shifts', { method: t.id ? 'PATCH' : 'POST', json: { date: t.date, start: t.start, end: t.end, ...(cfg.noVat ? { plan: t.work || '' } : {}) } });
         toast(t.id ? 'Shift changed' : `Shift added: ${dname(t.date)} ${t.start}–${t.end}`);
       } else {
         const r = await api('/time/requests', { method: 'POST', json: { day: t.date, start: t.start, end: t.end, note: t.note || '', voiceId: t.voiceId || null } });
         if (selfFix()) { await api(`/time/requests/${r.id}/decide`, { method: 'POST', json: { accept: true } }); toast('Hours saved'); }
         else toast('Sent to your manager. You will be told when they answer.');
+        if (cfg.noVat) workAsk = { day: t.date };   // V0.22.4: then ask what they worked on
       }
       timeEdit = null; renderTime();
     } catch (e) { toast(e.message); }
@@ -791,12 +796,30 @@ function wireTimeEdit() {
 }
 // After finishing for the day: "What did you do with the time?" Typed or spoken, saved with the timesheet.
 let workRec = null, workTypes = null, workType = '';   // V0.21.3: the type of work, picked from the organisation's list
+// V0.22.4 (Matanataki): if the schedule says what the day was for, ask that first: "Yes, I worked on that" or "Something different".
+let workPlan = null;
 function drawWorkAsk() {
   const el = $('#workask'); if (!el) return;
-  if (!workAsk) { el.innerHTML = ''; workType = ''; return; }
+  if (!workAsk) { el.innerHTML = ''; workType = ''; workPlan = null; return; }
+  const day = (typeof workAsk === 'object' && workAsk.day) || cfg.today, onDay = day === cfg.today ? '' : ` on ${dname(day)}`;
+  if (cfg.noVat && !workAsk.placeFor) {
+    if (workPlan?.day !== day) { workPlan = { day, text: null }; const mine = workPlan; api('/clock/plan?day=' + day).then(r => { mine.text = r.plan; }).catch(() => { mine.text = ''; }).then(() => { if (workPlan === mine) { drawWorkAsk(); if (onDay) $('#workask')?.scrollIntoView({ block: 'center', behavior: 'smooth' }); } }); }
+    if (workPlan.text === null) { el.innerHTML = ''; return; }
+    if (workPlan.text && !workPlan.other) {
+      const q = `Did you work on what was planned${onDay}?`;
+      el.innerHTML = `<div class="ask"><div class="q"><span>${esc(q)}</span>${isText() ? '' : `<button class="hear" id="wp-hear" aria-label="Hear the question">${speakerCoin()}</button>`}</div>
+        <div class="wplan">${esc(workPlan.text)}</div>
+        <button class="btn" id="wp-yes" style="width:100%;margin-top:8px">✓ Yes, I worked on that</button><button class="btn alt" id="wp-other" style="width:100%;margin-top:6px">Something different</button><button class="forgot" id="wp-skip">Skip</button></div>`;
+      $('#wp-hear')?.addEventListener('click', () => speak(`${q} ${workPlan.text}`, true));
+      $('#wp-other').onclick = () => { workPlan.other = true; drawWorkAsk(); };
+      $('#wp-skip').onclick = () => { workAsk = false; drawWorkAsk(); };
+      $('#wp-yes').onclick = async () => { $('#wp-yes').disabled = true; try { await api('/clock/note', { method: 'POST', json: { planned: true, day } }); workAsk = false; workPlan = null; toast('✓ Saved with your timesheet'); renderTime(); } catch (e) { toast(e.message); if ($('#wp-yes')) $('#wp-yes').disabled = false; } };
+      return;
+    }
+  }
   if (!workTypes) { workTypes = []; api('/worktypes').then(r => { workTypes = r.types; drawWorkAsk(); }).catch(() => {}); }
   // V0.20.1 (review 0.20): "Tell me about your shift"; then "Where were you working?" if the place was not in it
-  const placeFor = typeof workAsk === 'object' ? workAsk.placeFor : null, qn = placeFor ? 'Where were you working?' : 'Tell me about your shift';
+  const placeFor = typeof workAsk === 'object' ? workAsk.placeFor : null, qn = placeFor ? 'Where were you working?' : `Tell me about your shift${onDay}`;
   el.innerHTML = `<div class="ask"><div class="q"><span>${qn}</span>${isText() ? '' : `<button class="hear" id="wa-hear" aria-label="Hear the question">${speakerCoin()}</button>`}</div>
     ${placeFor ? '' : `<div class="mute">Type of work, where you worked and what you did.</div>${workTypes?.length ? `<div class="chips wtchips" style="margin:6px 0">${workTypes.map(t => `<button class="chip ${t === workType ? 'on' : ''}" data-wt="${esc(t)}">${esc(t)}</button>`).join('')}</div>` : ''}`}
     <div class="notebox" style="min-height:${placeFor ? 56 : 96}px"><textarea id="wa-text" placeholder="${placeFor ? 'For example: the kitchen' : isText() ? 'Type a line or two' : 'Tap the mic and say it, or type'}"></textarea></div>
@@ -811,7 +834,7 @@ function drawWorkAsk() {
   $('#wa-skip').onclick = () => { workAsk = false; drawWorkAsk(); };
   $('#wa-save').onclick = async () => {
     const text = $('#wa-text').value.trim(); if (!text) return toast(placeFor ? 'Say or type where you worked' : 'Say or type what you worked on');
-    try { if (placeFor) return await sendPlace({ json: { text, lang: curLang() } }); const r = await api('/clock/note', { method: 'POST', json: { text, lang: curLang(), type: workType } }); done(r, `✓ Saved${r.type ? ' as ' + r.type : ''} with your timesheet`); } catch (e) { toast(e.message); }
+    try { if (placeFor) return await sendPlace({ json: { text, lang: curLang() } }); const r = await api('/clock/note', { method: 'POST', json: { text, lang: curLang(), type: workType, day } }); done(r, `✓ Saved${r.type ? ' as ' + r.type : ''} with your timesheet`); } catch (e) { toast(e.message); }
   };
   $('#wa-mic')?.addEventListener('click', async () => {
     const b = $('#wa-mic');
@@ -823,7 +846,7 @@ function drawWorkAsk() {
         workRec = () => new Promise(res => { mr.onstop = async () => {
           stream.getTracks().forEach(t => t.stop());
           const blob = recBlob(chunks, mr); if (tooShort(blob)) return res();
-          const fd = new FormData(); fd.append('audio', blob, 'work.webm'); fd.append('lang', curLang()); if (!placeFor && workType) fd.append('type', workType);
+          const fd = new FormData(); fd.append('audio', blob, 'work.webm'); fd.append('lang', curLang()); if (!placeFor) fd.append('day', day); if (!placeFor && workType) fd.append('type', workType);
           if (cfg.providers.stt.provider === 'mock' && window.__mockTranscript) fd.append('mockTranscript', window.__mockTranscript);
           try { if (placeFor) await withBusy('Writing it down', () => sendPlace({ body: fd })); else { const r = await withBusy('Writing it down', () => api('/clock/note', { method: 'POST', body: fd })); done(r, '✓ Saved: ' + (r.type ? r.type + ' · ' : '') + r.text.slice(0, 60)); } } catch (e) { toast(e.message); }
           res();
@@ -1078,7 +1101,7 @@ async function loadClock() {
   $('#ck-no')?.addEventListener('click', () => { clockConfirm = null; loadClock(); });
   $('#ck-yes')?.addEventListener('click', async () => {
     const k = clockConfirm; clockConfirm = null;
-    try { const r = await api('/clock', { method: 'POST', json: { kind: k } }); toast('✓ ' + r.said); if (k === 'out') { workAsk = true; return renderTime(); } speak(r.said); } catch (e) { toast(e.message); }
+    try { const r = await api('/clock', { method: 'POST', json: { kind: k } }); toast('✓ ' + r.said); if (k === 'out') { workAsk = true; workPlan = null; return renderTime(); } speak(r.said); } catch (e) { toast(e.message); }
     loadClock();
   });
 }
@@ -1379,7 +1402,7 @@ async function drawMoney() {
     <div class="mute" style="margin:6px 2px 8px">All time: ${total} ${ledgerKind === 'petty' ? 'paid out' : 'claimed'}${bal != null ? ` · float balance ${money(bal)}` : ''} · ${spent.filter(e => e.needsReview && !e.reviewed).length} to check</div>
     ${mineOnly && !(cfg.noVat && cfg.started) && (me.role === 'admin' || (['manager', 'ceo'].includes(me.role) && me.org)) ? `<div style="text-align:right;margin:-2px 0 8px"><button class="btn bad sm" id="lg-clearmine">🗑 Clear all my receipts</button></div>` : ''}
     ${list.map(e => card(e)).join('') || '<p class="mute">Nothing yet.</p>'}
-    <div class="row" style="justify-content:center;gap:10px">${pageShare('rx-me', 'Receipts')}${can.review() ? pageShare('rx-team', esc(me.org || 'Team')) : ''}</div>
+    <div class="row" style="justify-content:center;gap:10px">${pageShare('rx-me', rxName())}${can.review() ? pageShare('rx-team', esc(me.org || 'Team')) : ''}</div>
     ${can.approve() && !cfg.noVat ? `<button class="btn alt sm pshare" id="vat-toggle" aria-expanded="${vatOpen}">VAT ${vatOpen ? '▴' : '▾'}</button>${vatOpen ? simpleVat(vr, v) : ''}` : ''}`;
   el.querySelectorAll('[data-lk]').forEach(b => b.onclick = () => { ledgerKind = b.dataset.lk; drawMoney(); });
   el.querySelectorAll('[data-lw]').forEach(b => b.onclick = () => { ledgerWho = b.dataset.lw; drawMoney(); });
@@ -1576,7 +1599,7 @@ function problemCards() {
     <textarea id="pb-text" rows="3" placeholder="What went wrong? What did you expect?" style="margin-top:8px"></textarea>
     <label class="btn alt sm" style="margin-top:6px;display:inline-block">📷 Add a screenshot<input type="file" id="pb-img" accept="image/*" hidden></label> <span class="mute" id="pb-imgname"></span>
     <button class="btn" id="pb-send" style="width:100%;margin-top:8px">Send report</button>
-    <div class="mute" style="margin-top:6px">SaDina adds which screen you were on (${esc(SCREEN_NAME[lastScreen] || lastScreen)}), the version, your phone, and the last error.</div>
+    <div class="mute" style="margin-top:6px">SaDina adds which screen you were on (${esc((lastScreen === 'receipts' ? rxName() : SCREEN_NAME[lastScreen]) || lastScreen)}), the version, your phone, and the last error.</div>
     <div id="pb-mine"></div></div>
   ${me.role === 'admin' ? `<div class="card"><b>Problems</b> <span id="pb-count"></span><div class="mute">Reports from the team, newest first. Mark one fixed and the person gets a chat message.</div><div id="pb-all"><div class="mute">Loading…</div></div></div>` : ''}`;
 }
@@ -1585,7 +1608,7 @@ async function wireProblems() {
   img.onchange = () => { $('#pb-imgname').textContent = img.files[0] ? '✓ ' + img.files[0].name : ''; };
   $('#pb-send').onclick = async () => {
     const text = $('#pb-text').value.trim(); if (!text) return toast('Say or type what went wrong');
-    const fd = new FormData(); fd.append('text', text); fd.append('screen', SCREEN_NAME[lastScreen] || lastScreen); fd.append('ua', navigator.userAgent); fd.append('lastError', lastProblem); fd.append('size', `${innerWidth}x${innerHeight}`);
+    const fd = new FormData(); fd.append('text', text); fd.append('screen', (lastScreen === 'receipts' ? rxName() : SCREEN_NAME[lastScreen]) || lastScreen); fd.append('ua', navigator.userAgent); fd.append('lastError', lastProblem); fd.append('size', `${innerWidth}x${innerHeight}`);
     if (img.files[0]) fd.append('image', img.files[0]);
     const b = $('#pb-send'); b.disabled = true; b.textContent = 'Sending…';
     try { await api('/problems', { method: 'POST', body: fd }); toast('Sent. Thank you!'); $('#pb-text').value = ''; img.value = ''; $('#pb-imgname').textContent = ''; } catch (e) { toast(e.message); }
@@ -1807,7 +1830,7 @@ async function renderMetrics() {
       ${m.neverUsed.length ? `<div style="margin-top:8px"><b>Not used in this period</b><div class="mute">${m.neverUsed.map(p => `${esc(p.name)}${p.org ? ` (${esc(p.org)})` : ''}`).join(', ')}</div></div>` : ''}</div>
     <div class="card"><b>Countries</b>${m.countries.map(c => `<div class="mrow"><span>${c.flag} ${esc(c.name)} <small class="mute">${c.people} ${c.people === 1 ? 'person' : 'people'} · ${c.signIns} sign-ins</small></span><b>${hm(c.minutes)}</b><i style="width:${Math.round(c.minutes / maxCountry * 100)}%"></i></div>`).join('') || '<div class="mute">None recorded yet.</div>'}
       <div class="mute" style="margin-top:6px">From the internet address, looked up on SaDina's own server (GeoLite2 data by MaxMind). A VPN shows the VPN's country. Visits before tracking began have no country, so they aren't in this list.</div></div>
-    <div class="card"><b>Parts of SaDina used</b>${m.screens.map(s => `<div class="mrow"><span>${esc(AREA_NAME[s.screen] || s.screen)} <small class="mute">${s.people} ${s.people === 1 ? 'person' : 'people'}</small></span><b>${hm(s.minutes)}</b><i style="width:${Math.round(s.minutes / maxScreen * 100)}%"></i></div>`).join('') || '<div class="mute">Nothing yet.</div>'}</div>
+    <div class="card"><b>Parts of SaDina used</b>${m.screens.map(s => `<div class="mrow"><span>${esc((s.screen === 'receipts' ? rxName() : AREA_NAME[s.screen]) || s.screen)} <small class="mute">${s.people} ${s.people === 1 ? 'person' : 'people'}</small></span><b>${hm(s.minutes)}</b><i style="width:${Math.round(s.minutes / maxScreen * 100)}%"></i></div>`).join('') || '<div class="mute">Nothing yet.</div>'}</div>
     <details class="card dsec" ${m.failedByName.length ? '' : ''}><summary>Recent sign-ins <span class="mute">${m.recent.length}</span>${t.failed ? ` <span class="bad">${t.failed} failed</span>` : ''}</summary>
       ${m.recent.map(l => `<div class="drow"><div><b>${esc(l.name || '?')}</b> ${l.ok ? '' : `<span class="bad">failed${l.reason ? ': ' + esc(l.reason) : ''}</span>`}<div class="mute">${esc(when(l.at))} · ${l.flag} ${esc(l.countryName)} · ${esc(l.device || '')}</div></div></div>`).join('') || '<div class="mute">None recorded yet. Sign-ins are recorded from this version on.</div>'}
       ${m.failedByName.length ? `<div style="margin-top:6px"><b>Failed sign-ins by name</b><div class="mute">${m.failedByName.map(f => `${esc(f.name)}: ${f.count}`).join(' · ')}</div></div>` : ''}</details>
@@ -1997,12 +2020,14 @@ function wireDayEdit(userId, after) {
   });
 }
 // V0.18 (review 13): the Schedule the same way. Tap a day, change its shifts there: times, break, take one off, add one.
+let shiftPlans = false;   // V0.22.4: Matanataki's shifts have room for the work planned
 function shiftEditHtml(day, shifts) {
   const brk = (v) => `<select data-bmin>${[[0, 'No break'], [15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '1 hour']].map(([m, l]) => `<option value="${m}" ${Number(v || 0) === m ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+  const planRow = (e) => shiftPlans ? `<label class="shplan">What will they be working on? (you can leave it blank)<textarea data-wk rows="2" maxlength="300">${esc(e?.plan || '')}</textarea></label>` : '';
   const row = (e) => `<div class="shrow" ${e ? `data-shid="${esc(e.id)}"` : 'data-shnew'}><div class="terow"><span>Start</span><input type="time" step="300" data-st value="${esc(e?.start || '')}"><button class="x" data-shx aria-label="Take this shift off">✕</button></div>
     <div class="terow"><span>End</span><input type="time" step="300" data-en value="${esc(e?.end || '')}"><span class="x" style="visibility:hidden"></span></div>
     <div class="terow"><span>Break at</span><input type="time" step="300" data-bs value="${esc(e?.breakStart || '')}"><span class="x" style="visibility:hidden"></span></div>
-    <div class="terow"><span>Break length</span>${brk(e?.breakMin || (e?.breakStart ? 30 : 0))}<span class="x" style="visibility:hidden"></span></div></div>`;
+    <div class="terow"><span>Break length</span>${brk(e?.breakMin || (e?.breakStart ? 30 : 0))}<span class="x" style="visibility:hidden"></span></div>${planRow(e)}</div>`;
   return `<div class="dayx shedit" data-shedit="${esc(day)}"><b>${esc(dname(day))}</b>${shifts.map(row).join('')}${shifts.length ? '' : row(null)}
     <div data-shnewrows></div><button class="btn alt sm" data-addshift>+ Add a shift</button>
     <div class="row" style="margin-top:8px"><button class="btn sm" data-shsave>Save</button><button class="btn alt sm" data-shcancel>Cancel</button></div>
@@ -2024,7 +2049,7 @@ function wireShiftEdit(userId, after) {
       try {
         for (const r of rows) {
           const v = (k) => r.querySelector(k).value, start = v('[data-st]'), end = v('[data-en]'), bs = v('[data-bs]'), bm = Number(v('[data-bmin]')) || 0;
-          const br = bs && bm ? { break_start: bs, break_min: bm } : { break_start: null, break_min: null };
+          const br = bs && bm ? { break_start: bs, break_min: bm } : { break_start: null, break_min: null }; if (shiftPlans) br.plan = v('[data-wk]');
           if (r.dataset.remove) await api('/shifts/' + r.dataset.shid, { method: 'DELETE' });
           else if (r.dataset.shid) await api('/shifts/' + r.dataset.shid, { method: 'PATCH', json: { date: day, start, end, ...br } });
           else if (start || end) await api('/shifts', { method: 'POST', json: { userId, date: day, start, end, ...br } });
@@ -2038,12 +2063,14 @@ function wireShiftEdit(userId, after) {
 const ARROW_SVG = (dir) => `<svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="29" fill="#FF6A1A" stroke="#7E392F" stroke-width="4"/><path d="${dir < 0 ? 'M37 18 L23 32 L37 46' : 'M27 18 L41 32 L27 46'}" fill="none" stroke="#FFE21A" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 const arrowNav = (prevId, nextId, label, { nextOff = false, what = 'week' } = {}) => `<div class="arrownav"><button class="rarrow" id="${prevId}" aria-label="${what === 'month' ? 'Month before' : 'Week before'}">${ARROW_SVG(-1)}</button><b>${esc(label)}</b><button class="rarrow" id="${nextId}" aria-label="${what === 'month' ? 'Month after' : 'Week after'}" ${nextOff ? 'disabled' : ''}>${ARROW_SVG(1)}</button></div>`;
 const coinTab = (k, coin, label, on, attr) => `<button role="tab" ${attr}="${k}" class="${on ? 'on' : ''} cointab" aria-selected="${on}"><span class="tcoin">${coin}</span>${label}</button>`;
+const planLine = (list, day) => { const p = [...new Set((list || []).filter(e => e.date === day && e.plan).map(e => e.plan))].join('; '); return p ? `<br>Planned: ${esc(p)}` : ''; };
 async function renderPerson() {
   if (!can.review() || !personId) return go('home');
   const q = personSpan === 'week' ? `?week=${personWeek || cfg.today}` : personMonth ? `?month=${personMonth}` : '';
   let r; try { r = await api(`/people/${encodeURIComponent(personId)}/records${q}`); } catch (e) { toast(e.message); return go(personBack === 'person' ? 'home' : personBack); }
   if (tab !== 'person') return;
   if (personSpan === 'week') personWeek = r.from; else personMonth = r.month;
+  shiftPlans = !!cfg.noVat && /matanataki/i.test(r.person.org || '');
   const P = r.person, T = r.totals, $$ = (n) => `$${Number(n || 0).toFixed(2)}`;
   // V0.17.2: Notes, the fourth tab: what is on their list (★ main list first), and what they have ticked off lately
   let notesHtml = '';
@@ -2059,17 +2086,17 @@ async function renderPerson() {
   const atEnd = personTab === 'schedule' ? false : personSpan === 'week' ? r.to >= cfg.today : r.month >= cfg.today.slice(0, 7);   // V0.18: the Schedule goes into later weeks too
   const spanLabel = personSpan === 'week' ? `${dname(r.from)} – ${dname(r.to)}` : monthName(r.month, true);
   const nowLine = { none: 'Not clocked in today', in: `In since ${r.now.firstIn}`, break: 'On a break', out: `Finished today at ${r.now.lastOut} · ${r.now.worked}` }[r.now.state] || '';
-  const tabsHtml = coinTab('timesheet', clockCoin(), 'Timesheet', personTab === 'timesheet', 'data-pt') + coinTab('schedule', calendarCoin(), 'Schedule', personTab === 'schedule', 'data-pt') + coinTab('receipts', receiptCoin(), 'Receipts', personTab === 'receipts', 'data-pt') + coinTab('notes', noteCoin(), 'Notes', personTab === 'notes', 'data-pt');   // V0.17.2: Notes, the fourth tab
+  const tabsHtml = coinTab('timesheet', clockCoin(), 'Timesheet', personTab === 'timesheet', 'data-pt') + coinTab('schedule', calendarCoin(), 'Schedule', personTab === 'schedule', 'data-pt') + coinTab('receipts', receiptCoin(), rxName(), personTab === 'receipts', 'data-pt') + coinTab('notes', noteCoin(), 'Notes', personTab === 'notes', 'data-pt');   // V0.17.2: Notes, the fourth tab
   // V0.17.2: a week's timesheet shows all seven days, Monday to Sunday, like the schedule (not only days with clock times)
   const tsDays = personSpan === 'week' ? [...Array(7)].map((_, k) => { const day = isoAdd(r.from, k); return r.timesheet.find(d => d.day === day) || { day, empty: true }; }) : r.timesheet;
   const mayFixHere = me.perms?.overrideClock && (personId !== me.id || ['ceo', 'admin'].includes(me.role));
   const tsOpen = (d) => personOpenRc === 'ts:' + d.day ? (mayFixHere && d.day <= cfg.today && !d.locked ? dayDetailHtml(d) + dayEditHtml(d) : dayDetailHtml(d) + (d.locked ? '<div class="mute">This month is signed off. Reopen it in Downloads &amp; shares to change it.</div>' : '')) : '';
-  const ts = tsDays.map(d => (d.empty ? `<div class="drow tap ${d.day === cfg.today ? 'today' : ''}" data-tsday="${esc(d.day)}"><div><b>${esc(dname(d.day))}</b><div class="mute">${(r.schedule || []).filter(e => e.date === d.day && e.category === 'Shift').map(e => `Rostered ${esc(e.start)}–${esc(e.end)} · `).join('')}not clocked in</div></div><div class="dright"><b>–</b><span class="chev">›</span></div></div>` : `<div class="drow tap" data-tsday="${esc(d.day)}"><div><b>${esc(dname(d.day))}</b><div class="mute">${d.shift ? `Rostered ${esc(d.shift.start)}–${esc(d.shift.end)} · ` : ''}in ${esc(d.firstIn || '–')} · out ${esc(d.lastOut || (d.state === 'in' || d.state === 'break' ? 'still in' : '–'))}${d.breakMinutes ? ` · break ${d.breakMinutes}m` : ''}${d.changed ? ' · changed by a manager' : ''}</div>
+  const ts = tsDays.map(d => (d.empty ? `<div class="drow tap ${d.day === cfg.today ? 'today' : ''}" data-tsday="${esc(d.day)}"><div><b>${esc(dname(d.day))}</b><div class="mute">${(r.schedule || []).filter(e => e.date === d.day && e.category === 'Shift').map(e => `Rostered ${esc(e.start)}–${esc(e.end)} · `).join('')}not clocked in${planLine(r.schedule, d.day)}</div></div><div class="dright"><b>–</b><span class="chev">›</span></div></div>` : `<div class="drow tap" data-tsday="${esc(d.day)}"><div><b>${esc(dname(d.day))}</b><div class="mute">${d.shift ? `Rostered ${esc(d.shift.start)}–${esc(d.shift.end)} · ` : ''}in ${esc(d.firstIn || '–')} · out ${esc(d.lastOut || (d.state === 'in' || d.state === 'break' ? 'still in' : '–'))}${d.breakMinutes ? ` · break ${d.breakMinutes}m` : ''}${d.changed ? ' · changed by a manager' : ''}${planLine(r.schedule, d.day)}</div>
       ${d.flags.map(f => `<div class="st bad">${esc(f)}</div>`).join('')}${d.notes.length ? `<div class="mute">📝 ${esc(d.notes.join(' / '))}</div>` : ''}</div><div class="dright"><b>${esc(d.worked)}</b><span class="chev">›</span></div></div>`) + tsOpen(d.empty ? { ...d, events: [] } : d)).join('') || `<div class="mute">No clock times this ${personSpan}.</div>`;
   // Schedule: a week is seven days, Monday first, empty days shown; a month is a calendar you tap a day in
   const byDay = {}; for (const e of r.schedule) (byDay[e.date] ||= []).push(e);
   // V0.17.3: a shift shows its break, and ✓ once a manager has confirmed it (⏳ while it waits)
-  const item = (e) => `<div class="sitem ${e.category === 'Shift' ? 'shift' : ''}"><span class="stime"><b>${esc(e.start)}${e.end ? '–' + esc(e.end) : ''}</b> ${esc(e.title || e.category)}${e.breakStart ? ` <span class="mute">· break ${esc(e.breakStart)} (${e.breakMin} min)</span>` : ''}${e.category === 'Shift' ? (e.confirmed ? ` <span class="sconf ok" title="Confirmed by ${esc(e.confirmed.by)}">✓</span>` : ' <span class="sconf wait" title="Waiting to be confirmed">⏳</span>') : ''}</span>${e.category === 'Shift' ? shiftActs(e.id, 'pshift') : ''}</div>`;
+  const item = (e) => `<div class="sitem ${e.category === 'Shift' ? 'shift' : ''}"><span class="stime"><b>${esc(e.start)}${e.end ? '–' + esc(e.end) : ''}</b> ${esc(e.title || e.category)}${e.breakStart ? ` <span class="mute">· break ${esc(e.breakStart)} (${e.breakMin} min)</span>` : ''}${e.category === 'Shift' ? (e.confirmed ? ` <span class="sconf ok" title="Confirmed by ${esc(e.confirmed.by)}">✓</span>` : ' <span class="sconf wait" title="Waiting to be confirmed">⏳</span>') : ''}${e.plan ? `<span class="splan">${esc(e.plan)}</span>` : ''}</span>${e.category === 'Shift' ? shiftActs(e.id, 'pshift') : ''}</div>`;
   const toConfirm = (r.schedule || []).filter(e => e.category === 'Shift' && !e.confirmed), mayConfirm = personId !== me.id || ['ceo', 'admin'].includes(me.role);
   let sc;
   const shiftsOn = (d) => (byDay[d] || []).filter(e => e.category === 'Shift');
@@ -2406,7 +2433,7 @@ async function renderGeneral(r) {
         ${p.receiptId ? ` · <a href="/api/receipts/${encodeURIComponent(p.receiptId)}/image?${fileQ()}" target="_blank" rel="noopener">receipt photo</a>` : p.source === 'receipt' ? ' · <span class="bad">no photo</span>' : ''}</div></div>
         ${p.source === 'manual' ? `<button class="xbtn" data-dl="${esc(p.id)}" aria-label="Remove">✕</button>` : ''}</div>`).join('') || '<div class="mute">No payments yet. Receipts sent in by staff show here by themselves.</div>'}
       <div class="ledger" style="margin-top:8px">${r.paidBy.map(([k, l]) => `<span>${esc(l)}</span><b>${money2(r.totals.byMethod[k])}</b>`).join('')}<span><b>Total spent</b></span><b>${money2(r.totals.total)}</b></div>
-      <div class="dform"><div class="mute">Add a payment that has no receipt in SaDina (paid by company card, by bank, or bought on credit). Personal money goes through Receipts, so it is approved and paid back.</div>
+      <div class="dform"><div class="mute">Add a payment that has no receipt in SaDina (paid by company card, by bank, or bought on credit). Personal money goes through ${rxName()}, so it is approved and paid back.</div>
         <input id="gp-to" placeholder="Paid to"><input id="gp-what" placeholder="What for"><div class="row"><select id="gp-cat">${opt(me.cats || [])}</select><select id="gp-how">${r.manualPaidBy.map(k => `<option value="${k}" ${k === 'company' ? 'selected' : ''}>${esc(label[k])}</option>`).join('')}</select></div>
         <div class="row"><input id="gp-amt" inputmode="decimal" placeholder="Amount $"><input id="gp-no" placeholder="Receipt / invoice #"></div><button class="btn alt sm" id="gp-add">＋ Add payment</button></div></details>
     <details class="card dsec" ${r.reimburse.length ? 'open' : ''}><summary>Reimburse personal funds <span class="mute">${money2(g.toReimburse)} owed</span></summary>
@@ -2555,7 +2582,7 @@ async function drawTeam() {
     <div class="row fixrow"><select id="fx-kind"><option value="">Add a missing time…</option>${Object.entries(KL).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select><input type="time" id="fx-time"></div>
     <label>Reason</label><input id="fx-why" placeholder="Forgot to clock out">
     <div class="row" style="margin-top:8px"><button class="btn sm" id="fx-save">Save changes</button><button class="btn alt sm" id="fx-cancel">Cancel</button></div></div>`;
-  const people = t.people.map(p => { const [c, l] = chip(p); return `<div class="person"><div class="top"><div><b>${esc(p.name)}</b><div class="mute">${p.shift ? `Shift ${esc(p.shift.start)}–${esc(p.shift.end)} · ` : ''}${p.firstIn ? 'in ' + esc(p.firstIn) : ''}${p.lastOut ? ' · out ' + esc(p.lastOut) : ''}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''}${p.openTodos ? ` · ${p.openTodos} to-dos` : ''}</div></div>
+  const people = t.people.map(p => { const [c, l] = chip(p); return `<div class="person"><div class="top"><div><b>${esc(p.name)}</b><div class="mute">${p.shift ? `Shift ${esc(p.shift.start)}–${esc(p.shift.end)} · ${p.shift.plan ? esc(p.shift.plan) + ' · ' : ''}` : ''}${p.firstIn ? 'in ' + esc(p.firstIn) : ''}${p.lastOut ? ' · out ' + esc(p.lastOut) : ''}${p.breakMinutes ? ` · break ${p.breakMinutes} min` : ''}${p.openTodos ? ` · ${p.openTodos} to-dos` : ''}</div></div>
       <div style="text-align:right"><span class="pill ${c}">${l}</span><div><b>${esc(p.worked)}</b></div></div></div>
       ${p.flags.filter(f => f.level !== 'info').map(f => `<div class="flag">⚑ ${esc(f.msg)}</div>`).join('')}${p.events.filter(e => e.note).map(e => `<div class="mute">✎ ${esc(KL[e.kind])} ${esc(e.local)}: ${esc(e.note)}</div>`).join('')}
       <div class="row" style="margin-top:4px;gap:6px">${me.perms?.overrideClock && (p.id !== me.id || ['ceo', 'admin'].includes(me.role)) && fixing !== p.id ? `<button class="btn alt sm" data-fix="${p.id}">✎ Fix times</button>` : ''}<button class="btn alt sm" data-shifts="${p.id}">✎ Shifts</button></div>${fixing === p.id ? fixForm(p) : ''}</div>`; }).join('');
@@ -2564,12 +2591,13 @@ async function drawTeam() {
     <details class="rd card" ${teamAdd ? 'open' : ''} id="sh-box"><summary><b>＋ Add a shift</b></summary>
       <div class="row"><div><label>Person</label><select id="sh-who">${users.filter(u => u.active).map(u => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select></div><div><label>Date</label><input id="sh-date" type="date" value="${esc(t.day)}"></div></div>
       <div class="row"><div><label>Start</label><input id="sh-start" type="time" value="08:00"></div><div><label>End</label><input id="sh-end" type="time" value="16:00"></div></div>
+      ${cfg.noVat ? `<label>What will they be working on? (you can leave it blank)</label><textarea id="sh-plan" rows="2" maxlength="300" placeholder="For example: planting at the nursery"></textarea>` : ''}
       <button class="btn" id="sh-add" style="width:100%;margin-top:8px">Add shift</button>
       <button class="btn alt" id="sh-open" style="width:100%;margin-top:6px">✎ Change this person's shifts</button></details>
     ${pageShare('tx-team', 'Team schedule')}`;
   $('#tm-day').onchange = (e) => { teamDay = e.target.value; drawTeam(); };
   $('#sh-box').ontoggle = (e) => { teamAdd = e.target.open; };
-  $('#sh-add').onclick = async () => { try { await api('/shifts', { method: 'POST', json: { userId: $('#sh-who').value, date: $('#sh-date').value, start: $('#sh-start').value, end: $('#sh-end').value } }); toast('Shift added'); drawTeam(); } catch (e) { toast(e.message); } };
+  $('#sh-add').onclick = async () => { try { await api('/shifts', { method: 'POST', json: { userId: $('#sh-who').value, date: $('#sh-date').value, start: $('#sh-start').value, end: $('#sh-end').value, plan: $('#sh-plan')?.value || '' } }); toast('Shift added'); drawTeam(); } catch (e) { toast(e.message); } };
   $('#tx-team').onclick = () => pageFile('/export/time?scope=team', 'Building the team timesheet');
   el.querySelectorAll('[data-fix]').forEach(b => b.onclick = () => { fixing = b.dataset.fix; drawTeam(); });
   const toShifts = (id) => openPerson(id, 'time', { tab: 'schedule', week: t.day, day: t.day });
@@ -2589,7 +2617,7 @@ async function drawTeam() {
     if (!changes.length) return toast('Nothing changed');
     try { const r = await api('/clock/override', { method: 'POST', json: { userId: p.id, day: t.day, reason: $('#fx-why').value, changes } }); fixing = null; toast(`Saved. ${p.name.split(' ')[0]} worked ${r.worked}.`); drawTeam(); } catch (e) { toast(e.message); }
   });
-  if (t.now && !fixing) teamTimer = setInterval(() => { if (tab === 'time' && !fixing && !document.querySelector('#view input:focus, #view select:focus')) drawTeam(); else if (tab !== 'time') clearInterval(teamTimer); }, 30000);
+  if (t.now && !fixing) teamTimer = setInterval(() => { if (tab === 'time' && !fixing && !document.querySelector('#view input:focus, #view select:focus, #view textarea:focus') && !$('#sh-plan')?.value) drawTeam(); else if (tab !== 'time') clearInterval(teamTimer); }, 30000);
 }
 const renderTeam = drawTeam;
 // V0.13.2: the VAT estimate made simple. VAT on the receipts and their total, for the months picked on Downloads and shares,
@@ -2640,7 +2668,7 @@ function showWelcome(start = 0) {   // V0.13.1: Settings, Profile and language o
   const PROF = [['full', micCoin() + noteCoin(), 'Voice and text', 'Talk or type, whichever works'], ['voice', micCoin(), 'Voice only', 'Big buttons, nothing to read']];   // V1.1: same cartoon coins as everywhere else; no Text only
   const steps = [
     { pic: seacoin({ cls: '' }), line: `Bula ${esc(me.name.split(' ')[0])}! SaDina keeps your work records for you.`, sub: 'Your hours, receipts and notes, all in one place.' },
-    { pic: `<div class="w3">${chatCoin({ cls: '' })}${noteCoin({ cls: '' })}${clockCoin({ cls: '' })}${receiptCoin({ cls: '' })}</div>`, line: 'What you can do', sub: '<b>Team chat</b>: message anyone.<br><b>Notes</b>: say it, SaDina makes your to-do list.<br><b>Schedule</b>: clock in and out.<br><b>Receipts</b>: snap a photo.' },
+    { pic: `<div class="w3">${chatCoin({ cls: '' })}${noteCoin({ cls: '' })}${clockCoin({ cls: '' })}${receiptCoin({ cls: '' })}</div>`, line: 'What you can do', sub: '<b>Team chat</b>: message anyone.<br><b>Notes</b>: say it, SaDina makes your to-do list.<br><b>Schedule</b>: clock in and out.<br><b>' + rxName() + '</b>: snap a photo.' },
     { pic: '', line: 'How do you like to use SaDina?', sub: '', choose: 'profile' },
     ...(cfg.englishOnly ? [] : [{ pic: '', line: 'Which language?', sub: 'You can change it any time.', choose: 'lang' }]),
   ];
@@ -2690,7 +2718,7 @@ function showLogin(msg, login = '') {
   const people = recent(), voice = savedVoice();
   $('#view').innerHTML = `<div class="login-logo">${seacoin({ cls: '' })}<b>SaDina</b></div>
     <div class="card"><b style="font-size:calc(20px*var(--fs,1))">Log in</b>
-    ${people.length ? `<div class="people">${people.map(p => `<button class="chip ${p.login === login ? 'on' : ''}" data-person="${esc(p.id)}">${p.voice ? '🎤 ' : ''}${esc(p.name)}</button>`).join('')}</div>` : ''}
+    ${people.length ? `<div class="people">${people.map(p => `<span class="pchip"><button class="chip ${p.login === login ? 'on' : ''}" data-person="${esc(p.id)}">${p.voice ? '🎤 ' : ''}${esc(p.name)}</button><button class="pchipx" data-forget="${esc(p.id)}" aria-label="Take ${esc(p.name)} off this list">✕</button></span>`).join('')}</div>` : ''}
     <label>Email or name</label><input id="l-name" type="text" inputmode="email" autocomplete="username" autocapitalize="off" value="${esc(login)}" placeholder="you@example.com">
     <label>Password</label><div class="pwbox"><input id="l-pin" type="password" autocomplete="current-password" autocapitalize="off">${PW_EYE}</div>
     <button class="btn" id="l-go" style="margin-top:12px;width:100%">Log in</button>
@@ -2701,6 +2729,12 @@ function showLogin(msg, login = '') {
     if (p.voice && voice[p.id]) { localStorage.setItem('mpl_token', voice[p.id]); return boot(); }
     if (p.voice) return showLogin(`${p.name} needs a new phone link from the admin (More, People, Phone link).`);
     showLogin(msg, p.login);
+  });
+  // V0.22.4: the ✕ takes a name off this phone's list. The person's account is not touched, and signing in here again puts the name back.
+  document.querySelectorAll('[data-forget]').forEach(b => b.onclick = () => {
+    const p = people.find(x => x.id === b.dataset.forget), typed = $('#l-name').value.trim();
+    if (p.voice && !confirm(`Take ${p.name} off this phone? They sign in with a phone link, so they will need a new one to use SaDina here again.`)) return;
+    forget(p.id); if (p.voice) keepVoice(p.id, null); showLogin(msg, typed === p.login ? '' : typed);
   });
   if (login) $('#l-pin').focus();
   const go = async () => {
