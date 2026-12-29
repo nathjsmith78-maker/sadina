@@ -1730,6 +1730,33 @@ try {
     assert.equal(raw.prepare('SELECT lang FROM voice_notes WHERE id=?').get((await say(koto, 'Bula')).voiceId).lang, 'fj', 'the cafe keeps its languages');
     assert.equal((await call('POST', '/me/prefs', { token: vaks, json: { textSize: 'l' } })).status, 200); assert.equal(raw.prepare('SELECT lang FROM users WHERE id=?').get(me.user.id).lang, 'fj', 'her own language is kept for later'); raw.close();
   });
+  await t('V0.22.4: work planned on a shift, "as planned" on the timesheet, and Petty Cash; for Matanataki only', async () => {
+    const v = (await call('GET', '/me', { token: vaks })).body.user.id, k = (await call('GET', '/me', { token: koto })).body.user.id, D = (n) => { const d = new Date(today + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+    const mine = async (tok, d) => (await call('GET', '/entries?kind=event', { token: tok })).body.filter(e => e.date === d && e.category === 'Shift');
+    const plan = async (tok, d) => (await call('GET', '/clock/plan?day=' + d, { token: tok })).body.plan;
+    // a manager's shift with the work on it; blank is fine; copied with the shift; put on many days at once
+    const d1 = D(40), a = (await call('POST', '/shifts', { token: ceo, json: { userId: v, date: d1, start: '08:00', end: '16:00', plan: '  Planting   at the nursery ' } })).body; assert.equal(a.plan, 'Planting at the nursery');
+    assert.ok(!(await call('POST', '/shifts', { token: ceo, json: { userId: v, date: D(41), start: '08:00', end: '16:00' } })).body.plan); assert.equal(await plan(vaks, D(41)), '');
+    await call('POST', '/shifts/copy', { token: ceo, json: { userId: v, source: 'day', date: d1, targets: [D(42)] } }); assert.equal(await plan(vaks, D(42)), 'Planting at the nursery');
+    await call('POST', '/shifts/bulk', { token: vaks, json: { days: [D(43), D(44)], start: '09:00', end: '12:00', plan: 'Fencing' } }); assert.equal(await plan(vaks, D(44)), 'Fencing');
+    // writing in the work only keeps the manager's tick; changing the times does not; the work stays when it is not sent
+    await call('PATCH', '/shifts/' + a.id, { token: vaks, json: { plan: 'Weeding' } }); let e = (await mine(vaks, d1))[0]; assert.equal(e.plan, 'Weeding'); assert.ok(e.confirmed);
+    await call('PATCH', '/shifts/' + a.id, { token: vaks, json: { start: '09:00' } }); e = (await mine(vaks, d1))[0]; assert.equal(e.plan, 'Weeding'); assert.ok(!e.confirmed);
+    await call('PATCH', '/shifts/' + a.id, { token: ceo, json: { plan: '' } }); assert.equal(await plan(vaks, d1), '');
+    // new times said by voice keep the work
+    await call('POST', '/schedule/save', { token: vaks, json: { day: D(44), groups: [{ days: [D(44)], start: '10:00', end: '14:00' }] } }); e = await mine(vaks, D(44)); assert.equal(e.length, 1); assert.equal(e[0].start, '10:00'); assert.equal(e[0].plan, 'Fencing');
+    // the timesheet: as planned (once, no question about where), something different, and nothing planned
+    const y = D(-3); await call('POST', '/shifts', { token: ceo, json: { userId: v, date: y, start: '08:00', end: '16:00', plan: 'Seed sorting' } });
+    for (let i = 0; i < 2; i++) { const r = await call('POST', '/clock/note', { token: vaks, json: { planned: true, day: y } }); assert.equal(r.status, 200); assert.equal(r.body.askPlace, false); }
+    const day = (await call('GET', `/clock/mine?from=${y}&to=${y}`, { token: vaks })).body.past[0]; assert.equal(day.shift.plan, 'Seed sorting'); assert.deepEqual(day.notes.map(n => n.text), ['As planned: Seed sorting']);
+    await call('POST', '/clock/note', { token: vaks, json: { text: 'Fixed the pump', place: 'Shed', day: y } }); assert.equal((await call('GET', `/clock/mine?from=${y}&to=${y}`, { token: vaks })).body.past[0].notes.length, 2);
+    assert.equal((await call('POST', '/clock/note', { token: vaks, json: { planned: true, day: D(-9) } })).status, 400);
+    const rec = (await call('GET', `/people/${v}/records?week=${y}`, { token: ceo })).body; assert.equal(rec.schedule.find(x => x.date === y).plan, 'Seed sorting');
+    // the cafe: nothing new
+    const c = (await call('POST', '/shifts', { token: koto, json: { userId: k, date: d1, start: '08:00', end: '16:00', plan: 'Baking' } })).body; assert.ok(!c.plan); assert.equal(await plan(koto, d1), '');
+    assert.equal((await call('POST', '/clock/note', { token: koto, json: { planned: true, day: d1 } })).status, 400);
+    const file = async (tok) => (await fetch(B + '/export/receipts?format=csv', { headers: { authorization: 'Bearer ' + tok } })).headers.get('content-disposition'); assert.match(await file(vaks), /Petty_Cash/); assert.match(await file(koto), /Receipts/);
+  });
   console.log(`\n${ok} API tests passed`);
 } catch (e) { console.error('\nFAILED:', e.message, process.env.DEBUG_STACK ? e.stack : ''); process.exitCode = 1; }
 finally { srv.kill(); fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(dir + '-backups', { recursive: true, force: true }); }

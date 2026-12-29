@@ -1220,10 +1220,21 @@ const PORT = process.env.PORT || 3000;
 // ================= V1.0: clock in and out =================
 const nowLocal = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const dayEvents = (ws, userId, day) => db.all('SELECT id, kind, local, at, by_user AS byUser, note FROM clock_events WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day);
-const shiftsFor = (ws, userId, day) => db.listEntries(ws, { ownerId: userId, kind: 'event' }).filter(e => e.date === day && e.category === 'Shift').map(e => ({ start: e.start, end: e.end, title: e.title, id: e.id }));
+const shiftsFor = (ws, userId, day) => db.listEntries(ws, { ownerId: userId, kind: 'event' }).filter(e => e.date === day && e.category === 'Shift').map(e => ({ start: e.start, end: e.end, title: e.title, id: e.id, plan: e.plan || '' }));
+// V0.22.4 (Matanataki): what a person is down to work on that day, from their shifts (each thing once, in shift order)
+const planOf = (shifts) => [...new Set([...shifts].sort((a, b) => (a.start || '').localeCompare(b.start || '')).map(s => s.plan).filter(Boolean))].join('; ');
+const cleanPlan = (x) => String(x ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+function setPlan(ws, e, owner, text) {   // saved on the shift itself, and only for Matanataki
+  if (!isMat(owner.org)) return e;
+  const p = cleanPlan(text); if (!p && !e.plan) return e;
+  const s = db.getEntry(ws, e.id); s.plan = p; db.saveEntry(s); e.plan = p; return e;
+}
 // V0.20.1: the place goes in front of the words ("Kitchen: made the bread") everywhere the note is shown or exported
 const workNotes = (ws, userId, day) => db.all('SELECT id, text, at, place, work_type FROM clock_notes WHERE workspace_id=? AND user_id=? AND day=? ORDER BY at', ws, userId, day).map(n => ({ id: n.id, text: (n.work_type ? n.work_type + ' · ' : '') + withPlace(n.text, n.place), note: withPlace(n.text, n.place), at: n.at, place: n.place || null, type: n.work_type || '' }));
-const clockSummary = (ws, userId, day) => ({ ...summarise(dayEvents(ws, userId, day), shiftsFor(ws, userId, day), day === todayStr() ? nowLocal() : null, db.getSettings(ws)), notes: workNotes(ws, userId, day) });
+const clockSummary = (ws, userId, day) => { const shifts = shiftsFor(ws, userId, day), sm = summarise(dayEvents(ws, userId, day), shifts, day === todayStr() ? nowLocal() : null, db.getSettings(ws)), plan = planOf(shifts);
+  if (plan && sm.shift) sm.shift.plan = plan; return { ...sm, notes: workNotes(ws, userId, day) }; };
+// V0.22.4: what I was down to work on, asked when finishing for the day or after putting hours in
+app.get('/api/clock/plan', (req, res) => { const day = /^\d{4}-\d{2}-\d{2}$/.test(req.query.day || '') ? req.query.day : todayStr(); res.json({ day, plan: isMat(req.user.org) ? planOf(shiftsFor(req.ws, req.user.id, day)) : '' }); });
 app.get('/api/clock', (req, res) => {
   const day = todayStr(), sm = clockSummary(req.ws, req.user.id, day);
   res.json({ day, now: nowLocal(), ...sm, next: allowedNext(sm.events) });
@@ -1254,6 +1265,7 @@ app.post('/api/shifts', wrap(async (req, res) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(req.body.date || '') || !/^\d{2}:\d{2}$/.test(req.body.start || '') || !/^\d{2}:\d{2}$/.test(req.body.end || '')) throw bad(400, 'Give a date, a start and an end time.');
   if (req.body.end <= req.body.start) throw bad(400, 'The shift must end after it starts.');
   const e = createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: req.body.date, start: req.body.start, end: req.body.end, break_start: req.body.break_start, break_min: req.body.break_min, title: req.body.title || 'Shift', category: 'Shift', via: 'shift' });
+  setPlan(req.ws, e, u, req.body.plan);
   if (u.id !== req.user.id) { const s2 = db.getEntry(req.ws, e.id); s2.confirmed = { by: req.user.name, at: new Date().toISOString() }; db.saveEntry(s2); e.confirmed = s2.confirmed; }   // V0.18: a manager's shift is confirmed, as a manager's change is
   db.audit(req.ws, 'shift-add', e.id, { for: u.name, date: req.body.date, start: req.body.start, end: req.body.end }, req.user.name);
   res.json(e);
@@ -1270,7 +1282,7 @@ app.post('/api/shifts/bulk', wrap(async (req, res) => {
   let added = 0, skipped = 0;
   for (const d of days) {
     if (have.has(`${d} ${start} ${end}`)) { skipped++; continue; }
-    createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: d, start, end, title: 'Shift', category: 'Shift', via: 'shift' }); added++;
+    setPlan(req.ws, createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: d, start, end, title: 'Shift', category: 'Shift', via: 'shift' }), u, req.body.plan); added++;
   }
   db.audit(req.ws, 'shift-add-many', null, { for: u.name, from: days[0], to: days[days.length - 1], start, end, added, skipped }, req.user.name);
   res.json({ added, skipped });
@@ -1302,13 +1314,21 @@ app.post('/api/clock/note', upload.single('audio'), wrap(async (req, res) => {
     text = (await transcribe({ buffer: req.file.buffer, mime: req.file.mimetype, filename: file }, lang, req.body.mockTranscript, { names: sttNames(req) })).text;
     db.putVoice({ id: voiceId, workspaceId: req.ws, ownerId: req.user.id, file, lang, transcript: text, createdAt: new Date().toISOString() });
   }
-  if (!text) throw bad(400, 'Say or type what you worked on.');
   const day = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') ? req.body.day : todayStr();
-  const place = String(req.body.place || '').trim().slice(0, 60) || readPlace(text) || await placeFromModel(text) || '', id = crypto.randomUUID();
+  // V0.22.4 (Matanataki): "Yes, I worked on that". The words are the plan on the schedule; nothing more is asked. Tapped twice, saved once.
+  const planned = req.body.planned === true && isMat(req.user.org);
+  if (planned) {
+    const plan = planOf(shiftsFor(req.ws, req.user.id, day)); if (!plan) throw bad(400, 'Nothing was written on the schedule for that day.');
+    text = 'As planned: ' + plan;
+    const had = db.get('SELECT id FROM clock_notes WHERE workspace_id=? AND user_id=? AND day=? AND text=?', req.ws, req.user.id, day, text);
+    if (had) return res.json({ ok: true, id: had.id, text, day, place: null, askPlace: false, type: '', types: [], planned: true });
+  }
+  if (!text) throw bad(400, 'Say or type what you worked on.');
+  const place = planned ? '' : String(req.body.place || '').trim().slice(0, 60) || readPlace(text) || await placeFromModel(text) || '', id = crypto.randomUUID();
   const types = workTypesOf(db.getSettings(req.ws), req.user.org), type = pickWorkType(req.body.type, text, types);   // V0.21.3
   db.run('INSERT INTO clock_notes(id,workspace_id,user_id,day,text,at,voice_id,place,work_type) VALUES(?,?,?,?,?,?,?,?,?)', id, req.ws, req.user.id, day, text.slice(0, 1000), new Date().toISOString(), voiceId, place, type);
   db.audit(req.ws, 'work-note', req.user.id, { day, chars: text.length, voice: !!voiceId, place: place || null, type: type || null }, req.user.name);
-  res.json({ ok: true, id, text, day, place: place || null, askPlace: !place, type, types });
+  res.json({ ok: true, id, text, day, place: place || null, askPlace: !place && !planned, type, types });
 }));
 // V0.20.1: the answer to "Where were you working?", said or typed. The person's own note only.
 app.post('/api/clock/note/:id/place', upload.single('audio'), wrap(async (req, res) => {
@@ -1347,7 +1367,7 @@ app.get('/api/clock/mine', (req, res) => {
   if (from && to && from <= to) { for (let d = new Date(to + 'T12:00:00'), n = 0; n < 62; n++, d.setDate(d.getDate() - 1)) { const x = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; if (x < from) break; days.unshift(x); } }
   else if (!from) for (let i = 13; i >= 0; i--) { const d = new Date(today + 'T12:00:00'); d.setDate(d.getDate() - i); days.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`); }   // local dates, not UTC
   const past = days.map(day => ({ day, ...clockSummary(req.ws, req.user.id, day) })).filter(d => from || d.events.length || d.shift).reverse();   // V0.22: a chosen week or month shows every day, blank ones too
-  const shifts = db.listEntries(req.ws, { ownerId: req.user.id, kind: 'event' }).filter(e => e.category === 'Shift' && e.date >= today).sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start)).slice(0, 20).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end }));
+  const shifts = db.listEntries(req.ws, { ownerId: req.user.id, kind: 'event' }).filter(e => e.category === 'Shift' && e.date >= today).sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start)).slice(0, 20).map(e => ({ id: e.id, date: e.date, start: e.start, end: e.end, ...(e.plan ? { plan: e.plan } : {}) }));
   // V0.13: hours asked for and waiting for a manager, and the total for the 14 days
   const asks = days.length ? db.all("SELECT * FROM time_requests WHERE workspace_id=? AND user_id=? AND status IN ('open','declined','accepted') AND day>=? ORDER BY created_at", req.ws, req.user.id, days[0]) : [];
   for (const r of asks) if (!past.some(d => d.day === r.day) && (!days.length || r.day <= days[days.length - 1])) past.push({ day: r.day, ...clockSummary(req.ws, req.user.id, r.day) });
@@ -1734,6 +1754,7 @@ app.post('/api/shifts/copy', wrap(async (req, res) => {
     const day = isoAddDays(e.date, off);
     if (!touched.has(day)) { touched.add(day); for (const old of mine.filter(x => x.date === day)) { dropEntry(req.ws, old, req.user.name); replaced++; } }
     const c = createEntry(req.ws, u, { kind: 'event', clientId: crypto.randomUUID(), date: day, start: e.start, end: e.end, break_start: e.break_start, break_min: e.break_min, title: e.title || 'Shift', category: 'Shift', via: 'copy' });
+    setPlan(req.ws, c, u, e.plan);
     if (u.id !== req.user.id) { const s2 = db.getEntry(req.ws, c.id); s2.confirmed = { by: req.user.name, at: new Date().toISOString() }; db.saveEntry(s2); }
     added++;
   }
@@ -1752,9 +1773,10 @@ app.post('/api/schedule/save', wrap(async (req, res) => {
   // V0.17.3: one day changed from its pencil replaces that day only, even a day already gone
   const oneDay = /^\d{4}-\d{2}-\d{2}$/.test(req.body.day || '') && groups.length === 1 && groups[0].days.length === 1 && groups[0].days[0] === req.body.day ? req.body.day : null;
   const old = oneDay ? shiftsOn(req.ws, req.user.id, oneDay) : shiftsInRange(req.ws, req.user.id, groups);
+  const plans = {}; for (const d of new Set(old.map(e => e.date))) plans[d] = planOf(old.filter(e => e.date === d));   // V0.22.4: new times keep what was planned for the day
   for (const e of old) dropEntry(req.ws, e, req.user.name);
   let added = 0;
-  for (const g of groups) for (const d of g.days) { createEntry(req.ws, req.user, { kind: 'event', clientId: crypto.randomUUID(), date: d, start: g.start, end: g.end, break_start: g.breakStart, break_min: g.breakMin, title: 'Shift', category: 'Shift', voiceId, via: oneDay ? 'schedule-day' : 'schedule' }); added++; }
+  for (const g of groups) for (const d of g.days) { setPlan(req.ws, createEntry(req.ws, req.user, { kind: 'event', clientId: crypto.randomUUID(), date: d, start: g.start, end: g.end, break_start: g.breakStart, break_min: g.breakMin, title: 'Shift', category: 'Shift', voiceId, via: oneDay ? 'schedule-day' : 'schedule' }), req.user, plans[d]); added++; }
   // V0.17.3: a new schedule waits (⏳) until a manager confirms it (✓); the managers are told
   for (const r of reviewers(req.ws, req.user.org)) if (r.id !== req.user.id) db.notify(r.id, `${req.user.name}'s schedule is waiting for you to confirm it.`, 'clock');
   db.audit(req.ws, 'schedule-set', req.user.id, { added, replaced: old.length, parts: groups.map(g => `${g.days[0]}..${g.days[g.days.length - 1]} ${g.start}-${g.end}`) }, req.user.name);
@@ -2148,11 +2170,16 @@ app.patch('/api/shifts/:id', wrap(async (req, res) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end)) throw bad(400, 'Give a date, a start and an end time.');
   if (end <= start) throw bad(400, 'The shift must end after it starts.');
   const brk = 'break_start' in req.body ? { break_start: req.body.break_start, break_min: req.body.break_min } : { break_start: e.break_start, break_min: e.break_min };
-  const was = { date: e.date, start: e.start, end: e.end }; delete e.break_start; delete e.break_min; Object.assign(e, clean('event', { ...e, date, start, end, ...brk }, todayStr()));
+  const was = { date: e.date, start: e.start, end: e.end }, wasBrk = `${e.break_start || ''}/${e.break_min || ''}`, wasOk = e.confirmed, wasPlan = e.plan || '', mat = isMat(orgOf(e.ownerId)); delete e.break_start; delete e.break_min; Object.assign(e, clean('event', { ...e, date, start, end, ...brk }, todayStr()));
   e.confirmed = e.ownerId !== req.user.id ? { by: req.user.name, at: new Date().toISOString() } : null;   // V0.17.3: a manager's change is confirmed; the person's own waits again
+  // V0.22.4: writing in the work only leaves the times confirmed, and people are told about real changes only
+  if (mat && 'plan' in req.body) e.plan = cleanPlan(req.body.plan);
+  const sameTimes = was.date === date && was.start === start && was.end === end && wasBrk === `${e.break_start || ''}/${e.break_min || ''}`, newPlan = (e.plan || '') !== wasPlan;
+  if (mat && sameTimes && e.ownerId === req.user.id) e.confirmed = wasOk;
   refreshFlags(req.ws, e); db.saveEntry(e);
-  db.audit(req.ws, 'shift-change', e.id, { for: userName(e.ownerId), was, now: { date, start, end } }, req.user.name);
-  if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} changed your shift on ${was.date} to ${date} ${start}–${end}.`, 'clock');
+  db.audit(req.ws, 'shift-change', e.id, { for: userName(e.ownerId), was, now: { date, start, end }, ...(newPlan ? { plan: e.plan } : {}) }, req.user.name);
+  if (mat && sameTimes) { if (newPlan && e.plan && e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} wrote what you will be working on for ${date}: ${e.plan}`, 'clock'); }
+  else if (e.ownerId !== req.user.id) db.notify(e.ownerId, `${req.user.name} changed your shift on ${was.date} to ${date} ${start}–${end}.`, 'clock');
   res.json(decorate(e));
 }));
 // V0.17.3: a manager confirms someone's shifts (one, or every shift in a week). The person then sees ✓ instead of ⏳ on those days.
@@ -2428,7 +2455,7 @@ const C = (h, w, t) => ({ h, w, t });
 function scheduleSheet(ws, people, from, to, many) {
   const rows = [];
   for (const u of people) for (const e of db.listEntries(ws, { ownerId: u.id, kind: 'event' }).filter(e => e.date >= from && e.date <= to).sort((a, b) => (a.date + (a.start || '')).localeCompare(b.date + (b.start || ''))))
-    rows.push([...(many ? [u.name] : []), e.date, e.start || '', e.end || '', e.break_start ? `${e.break_start} (${e.break_min} min)` : '', hoursBetween(e.start, e.end) == null ? null : Math.max(0, hoursBetween(e.start, e.end) - (e.break_start ? (e.break_min || 0) / 60 : 0)), e.category || '', e.title || '', e.done === 'Y' ? 'Yes' : e.done === 'N' ? 'No' : '', e.category === 'Shift' ? (e.confirmed ? `Yes, ${e.confirmed.by}` : 'Waiting') : '']);
+    rows.push([...(many ? [u.name] : []), e.date, e.start || '', e.end || '', e.break_start ? `${e.break_start} (${e.break_min} min)` : '', hoursBetween(e.start, e.end) == null ? null : Math.max(0, hoursBetween(e.start, e.end) - (e.break_start ? (e.break_min || 0) / 60 : 0)), e.category || '', e.plan || e.title || '', e.done === 'Y' ? 'Yes' : e.done === 'N' ? 'No' : '', e.category === 'Shift' ? (e.confirmed ? `Yes, ${e.confirmed.by}` : 'Waiting') : '']);
   return { name: 'Schedule', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Start', 8), C('End', 8), C('Break', 14), C('Hours', 8, 'hours'), C('Category', 14), C('What', 40), C('Done', 8), C('Confirmed', 16)], rows, total: ['Hours'] };
 }
 function timesheetSheet(ws, people, from, to, many) {
@@ -2452,7 +2479,7 @@ function receiptsSheet(ws, people, many, from = '', to = '') {
   for (const u of people) for (const e of db.listEntries(ws, { ownerId: u.id }).filter(e => KIND_NAME[e.kind] && (!from || e.date >= from) && (!to || e.date <= to)).sort((a, b) => a.date.localeCompare(b.date)))
     rows.push([...(many ? [u.name] : []), e.date, KIND_NAME[e.kind], e.party || '', e.description || '', e.category || '', e.kind === 'reimbursement' ? e.paid_with || '' : '', e.kind === 'petty_cash_in' ? e.amount : null, e.kind !== 'petty_cash_in' ? e.amount : null, e.currency || 'FJD',
       ...(noVat ? [] : [isMat(u.org) ? null : e.vat_amount ?? null]), e.receipt_no || '', e.receiptId ? 'Yes' : 'No', e.state === 'paid' ? `Paid ${e.paidOn || ''}` : e.state === 'approved' ? 'Approved' : e.needsReview && !e.reviewed ? 'To check' : 'Submitted', e.approval ? e.approval.by : '']);
-  return { name: 'Receipts', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Type', 22), C('Paid to', 22), C('What', 30), C('Category', 18), C('Paid with', 16), C('Cash in', 11, 'money'), C('Spent', 11, 'money'), C('Currency', 9), ...(noVat ? [] : [C('VAT', 10, 'money')]), C('Receipt #', 12), C('Photo', 7), C('Status', 14), C('Approved by', 16)], rows, total: ['Cash in', 'Spent', ...(noVat ? [] : ['VAT'])] };
+  return { name: noVat ? 'Petty Cash' : 'Receipts', columns: [...(many ? [C('Name', 20)] : []), C('Date', 16, 'date'), C('Type', 22), C('Paid to', 22), C('What', 30), C('Category', 18), C('Paid with', 16), C('Cash in', 11, 'money'), C('Spent', 11, 'money'), C('Currency', 9), ...(noVat ? [] : [C('VAT', 10, 'money')]), C('Receipt #', 12), C('Photo', 7), C('Status', 14), C('Approved by', 16)], rows, total: ['Cash in', 'Spent', ...(noVat ? [] : ['VAT'])] };
 }
 function todoSheet(ws, people, many, from = '', to = '') {   // with dates: what was added in them, plus anything still open
   const rows = []; let n = 0;
@@ -2557,7 +2584,8 @@ app.get('/api/export/time', wrap(async (req, res) => {
 const pickedRange = (q) => /^\d{4}-\d{2}-\d{2}$/.test(q.from || '') && /^\d{4}-\d{2}-\d{2}$/.test(q.to || '') ? { from: q.from, to: q.to } : { from: '', to: '' };
 app.get('/api/export/receipts', wrap(async (req, res) => {
   const people = exportPeople(req), { from, to } = pickedRange(req.query); db.audit(req.ws, 'export-receipts', null, { n: people.length, from, to }, req.user.name);
-  await sendSheets(res, fileName('Receipts', people, req), { title: 'Receipts: expenditure ledger', subtitle: subtitle(people, req, from ? `${from} to ${to}` : ''), sheets: [receiptsSheet(req.ws, people, people.length > 1, from, to)] }, fmtOf(req));
+  const petty = people.length > 0 && people.every(u => isMat(u.org)) ? 'Petty Cash' : '';   // V0.22.4: Matanataki calls it Petty Cash
+  await sendSheets(res, fileName(petty ? 'Petty_Cash' : 'Receipts', people, req), { title: `${petty || 'Receipts'}: expenditure ledger`, subtitle: subtitle(people, req, from ? `${from} to ${to}` : ''), sheets: [receiptsSheet(req.ws, people, people.length > 1, from, to)] }, fmtOf(req));
 }));
 app.get('/api/export/todos', wrap(async (req, res) => {
   const people = exportPeople(req), { from, to } = pickedRange(req.query); db.audit(req.ws, 'export-todos', null, { n: people.length, from, to }, req.user.name);
@@ -2906,7 +2934,7 @@ app.get('/api/people/:id/records', auth.require('review'), wrap(async (req, res)
     totals: { hours: r2(timesheet.reduce((n, d) => n + d.workedMinutes, 0) / 60), daysWorked: timesheet.filter(d => d.workedMinutes > 0).length, flagged: timesheet.filter(d => d.flags.length).length,
       spent: byCurrency(receipts.filter(e => e.kind !== 'petty_cash_in')).FJD || 0, spentBy: byCurrency(receipts.filter(e => e.kind !== 'petty_cash_in')), cashIn: r2(receipts.filter(e => e.kind === 'petty_cash_in').reduce((n, e) => n + (Number(e.amount) || 0), 0)), toApprove: receipts.filter(e => e.state === 'submitted').length,
       shifts: events.filter(e => e.category === 'Shift').length },
-    timesheet, schedule: events.map(e => ({ id: e.id, date: e.date, start: e.start || '', end: e.end || '', category: e.category || '', title: e.title || '', breakStart: e.break_start || '', breakMin: e.break_min || 0, confirmed: e.confirmed || null })), receipts });
+    timesheet, schedule: events.map(e => ({ id: e.id, date: e.date, start: e.start || '', end: e.end || '', category: e.category || '', title: e.title || '', breakStart: e.break_start || '', breakMin: e.break_min || 0, plan: e.plan || '', confirmed: e.confirmed || null })), receipts });
 }));
 
 // ================= V0.14: company logo on spreadsheets and PDFs (managers and the admin) =================
